@@ -557,12 +557,15 @@ static struct parquet_data_ret *ringbus_parquet_data_ret_init(struct stream_data
 	}
 	memcpy(parquet_data_ret->ts, stream_data_out->ts, sizeof(uint64_t) * stream_data_out->row_len);
 
-	/* Don't copy ts column */
+	/* Don't copy ts column. schema[i] is the matched data column name;
+	 * payload_arr is 0-based without ts, so use payload_arr[i - 1]. */
 	for (uint32_t i = 1; i < stream_data_out->col_len; i++) {
 		for (uint32_t j = 0; j < cmd_data->schema_len; j++) {
 			if (strcmp(stream_data_out->schema[i], cmd_data->schema[j]) == 0) {
-				parquet_data_ret->schema[new_index] = stream_data_out->schema[i - 1];
-				parquet_data_ret->payload_arr[new_index] = stream_data_out->payload_arr[i - 1];
+				parquet_data_ret->schema[new_index] =
+				    stream_data_out->schema[i];
+				parquet_data_ret->payload_arr[new_index] =
+				    stream_data_out->payload_arr[i - 1];
 				new_index++;
 				break;
 			}
@@ -628,7 +631,8 @@ static struct stream_decoded_data *fuzz_search_result_cat(nng_msg **msgList,
 	}
 
 	ringbus_parquet_data_ret_free(parquet_data_ele);
-	parquet_data_free((parquet_data *)stream_data_out);
+
+	parquet_data_free((parquet_data *) stream_data_out);
 	ringbus_stream_data_in_free(stream_data);
 
 	return decoded_data;
