@@ -104,13 +104,16 @@ struct ws_pipe {
 	nni_aio    *txaio;
 	nni_aio    *rxaio;
 	nni_aio    *qsaio;
+	uint8_t     qsaio_cmd; // type of the ack in flight on qsaio
 	nni_pipe   *npipe;
 	conn_param *ws_param;
 	nng_stream *ws;
 	// must be atomic
 	nni_atomic_bool closed;
 	// MQTT V5
-	uint16_t    qrecv_quota;	//Not valid yet, due to NNG websocket limitation
+	// Receive Maximum quota for inbound QoS 1/2 PUBLISH (MQTT v5).
+	// Taken when one arrives, given back when its PUBACK/PUBCOMP is sent.
+	uint16_t    qrecv_quota;
 	uint32_t    qsend_quota;
 	reason_code err_code; // work with closed flag
 	// Deferred teardown for a pipe that died before nng took ownership.
@@ -168,6 +171,25 @@ wstran_pipe_send_cb(void *arg)
 	nni_mtx_unlock(&p->mtx);
 }
 
+// Sends a broker-generated QoS ack (PUBACK/PUBREC/PUBREL/PUBCOMP) on qsaio.
+// The WebSocket stream frees the msg once it is written, before
+// wstran_pipe_qos_send_cb runs, so remember its type here.
+// Caller holds p->mtx and has checked that qsaio is idle.
+static void
+wstran_pipe_qos_send(ws_pipe *p, nni_msg *qmsg)
+{
+	nni_iov iov[2];
+
+	iov[0].iov_len = nni_msg_header_len(qmsg);
+	iov[0].iov_buf = nni_msg_header(qmsg);
+	iov[1].iov_len = nni_msg_len(qmsg);
+	iov[1].iov_buf = nni_msg_body(qmsg);
+	p->qsaio_cmd   = nni_msg_cmd_type(qmsg);
+	nni_aio_set_msg(p->qsaio, qmsg);
+	nni_aio_set_iov(p->qsaio, 2, iov);
+	nng_stream_send(p->ws, p->qsaio);
+}
+
 static void
 wstran_pipe_qos_send_cb(void *arg)
 {
@@ -193,27 +215,22 @@ wstran_pipe_qos_send_cb(void *arg)
 	}
 
 	nni_mtx_lock(&p->mtx);
-	qmsg = nni_aio_get_msg(qsaio);
-	if (qmsg != NULL) {
-		if (p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
-			uint8_t type = nni_msg_cmd_type(qmsg);
-			(type == CMD_PUBCOMP || type == CMD_PUBACK) ? p->qrecv_quota++
-														: p->qrecv_quota;
-		}
+	// The ack ends an inbound QoS 1/2 flow: give its quota back. Use the
+	// type recorded at send time, as the stream has already freed the msg.
+	if (p->ws_param != NULL &&
+	    p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
+	    (p->qsaio_cmd == CMD_PUBACK || p->qsaio_cmd == CMD_PUBCOMP) &&
+	    p->qrecv_quota < NANO_MAX_QOS_PACKET) {
+		p->qrecv_quota++;
+	}
+	p->qsaio_cmd = 0;
+	if ((qmsg = nni_aio_get_msg(qsaio)) != NULL) {
 		nni_aio_set_msg(qsaio, NULL);
 		nni_msg_free(qmsg);
 	}
 
 	if (nni_lmq_get(&p->rslmq, &qmsg) == 0) {
-		nni_iov iov[2];
-		iov[0].iov_len = nni_msg_header_len(qmsg);
-		iov[0].iov_buf = nni_msg_header(qmsg);
-		iov[1].iov_len = nni_msg_len(qmsg);
-		iov[1].iov_buf = nni_msg_body(qmsg);
-		nni_aio_set_msg(p->qsaio, qmsg);
-		// send ACK down...
-		nni_aio_set_iov(p->qsaio, 2, iov);
-		nng_stream_send(p->ws, p->qsaio);
+		wstran_pipe_qos_send(p, qmsg);
 	}
 	nni_mtx_unlock(&p->mtx);
 	return;
@@ -225,7 +242,6 @@ wstran_pipe_recv_cb(void *arg)
 	bool     need_more = false;
 	bool     orphan    = false;
 	ws_pipe *p = arg;
-	nni_iov  iov[2];
 	int      rv = 0;
 	uint8_t  pos = 1;
 	uint8_t *ptr;
@@ -622,14 +638,7 @@ done:
 			prop = NULL;
 			nni_mqtt_pubres_header_encode(qmsg, ack_cmd);
 			if (!nni_aio_busy(p->qsaio)) {
-				iov[0].iov_len = nni_msg_header_len(qmsg);
-				iov[0].iov_buf = nni_msg_header(qmsg);
-				iov[1].iov_len = nni_msg_len(qmsg);
-				iov[1].iov_buf = nni_msg_body(qmsg);
-				nni_aio_set_msg(p->qsaio, qmsg);
-				// send ACK down...
-				nni_aio_set_iov(p->qsaio, 2, iov);
-				nng_stream_send(p->ws, p->qsaio);
+				wstran_pipe_qos_send(p, qmsg);
 			} else {
 				if (nni_lmq_full(&p->rslmq)) {
 					// Make space for the new message.
