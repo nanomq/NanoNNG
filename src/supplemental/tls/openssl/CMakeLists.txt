@@ -5,6 +5,31 @@ if(TLS_EXTERN_PRIVATE_KEY)
     message(NOTICE "TLS_EXTERN_PRIVATE_KEY IS ENABLED")
 endif(TLS_EXTERN_PRIVATE_KEY)
 
+if(CORNEX_PKI)
+    if(NOT NNG_TLS_ENGINE STREQUAL "open")
+        message(FATAL_ERROR "CORNEX_PKI requires NNG_TLS_ENGINE=open (got '${NNG_TLS_ENGINE}')")
+    endif()
+    if(TLS_EXTERN_PRIVATE_KEY)
+        message(FATAL_ERROR "CORNEX_PKI and TLS_EXTERN_PRIVATE_KEY are mutually exclusive")
+    endif()
+    if(NOT CORNEX_PKI_ROOT)
+        set(CORNEX_PKI_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../extern/cornex_pki")
+    endif()
+    message(NOTICE "CORNEX_PKI IS ENABLED (SDK root: ${CORNEX_PKI_ROOT})")
+    nng_defines(TLS_EXTERN_CORNEX_PKI)
+    nng_sources(cornex_pki.c)
+    nng_sources(cornex_pki.h)
+    nng_include_directories("${CORNEX_PKI_ROOT}/include")
+    if(CORNEX_PKI_ENGINE_PATH)
+        nng_defines(NANOMQ_CORNEX_PKI_ENGINE_PATH="${CORNEX_PKI_ENGINE_PATH}")
+    endif()
+    # Optional platform libraries are loaded only when a cloud TLS link is made.
+    # QNX implements dlopen in libc; Linux requires libdl.
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "QNX")
+        nng_link_libraries_public(${CMAKE_DL_LIBS})
+    endif()
+endif(CORNEX_PKI)
+
 if (NNG_TLS_ENGINE STREQUAL "open")
     message(NOTICE "
         ************************************************************
@@ -56,6 +81,19 @@ if (NNG_TLS_ENGINE STREQUAL "open")
         else()
             nng_link_libraries_public(OpenSSL::SSL OpenSSL::Crypto)
         endif()
+    endif()
+
+    if(CORNEX_PKI AND OPENSSL_INCLUDE_DIR)
+        # Arrow's SDK include directory also contains OpenSSL headers. Prefer
+        # the headers matching the selected libraries (the SDK may disable DSO).
+        set_property(TARGET nng PROPERTY NO_SYSTEM_FROM_IMPORTED TRUE)
+        target_include_directories(nng BEFORE PRIVATE "${OPENSSL_INCLUDE_DIR}")
+    endif()
+
+    # CORNEX_PKI 的前提：TLS 层必须是 OpenSSL 3.x（见 ADR-0001）。
+    # 误链 QNX 自带的 1.1.1 会让 engine 引用的 3.x 符号无法解析，这里提前拦住。
+    if(CORNEX_PKI AND OPENSSL_VERSION AND OPENSSL_VERSION VERSION_LESS 3.0)
+        message(FATAL_ERROR "CORNEX_PKI requires OpenSSL 3.x (found ${OPENSSL_VERSION})")
     endif()
 
     nng_defines(NNG_TLS_ENGINE_INIT=nng_tls_engine_init_open)

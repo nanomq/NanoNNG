@@ -571,7 +571,7 @@ conf_tls_parse_ver2_base(conf_tls *tls, cJSON *jso_tls)
 			// if cert_encrypted is true. conf_bridge_parse_cipher will decrypt it.
 		} else {
 			if (tls->enable)
-				log_warn("keyfile %s in config is null!", tls->keyfile);
+				log_warn("keyfile is not configured (identity may be supplied by PKI)");
 		}
 		if (tls->certfile) {
 			if (tls->cert_encrypted == false) {
@@ -582,7 +582,7 @@ conf_tls_parse_ver2_base(conf_tls *tls, cJSON *jso_tls)
 			// if cert_encrypted is true. conf_bridge_parse_cipher will decrypt it.
 		} else {
 			if (tls->enable)
-				log_warn("certfile %s in config is null!", tls->certfile);
+				log_warn("certfile is not configured (identity may be supplied by PKI)");
 		}
 
 		if (tls->cafile) {
@@ -594,7 +594,7 @@ conf_tls_parse_ver2_base(conf_tls *tls, cJSON *jso_tls)
 			// if cert_encrypted is true. conf_bridge_parse_cipher will decrypt it.
 		} else {
 			if (tls->enable)
-				log_warn("cafile %s in config is null!", tls->cafile);
+				log_warn("cafile is not configured (identity may be supplied by PKI)");
 		}
 	}
 

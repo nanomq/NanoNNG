@@ -4204,10 +4204,10 @@ print_bridge_conf(conf_bridge *bridge, const char *prefix)
 		    node->name, node->tls.enable ? "true" : "false");
 		if (node->tls.enable) {
 			log_info("%sbridge.mqtt.%s.tls:", prefix, node->name);
-			log_info("	key file:         %s", node->tls.keyfile);
+			log_info("	key file:         %s", conf_safe_str(node->tls.keyfile));
 			log_info(
-			    "	cert file:        %s", node->tls.certfile);
-			log_info("	cacert file:      %s", node->tls.cafile);
+			    "	cert file:        %s", conf_safe_str(node->tls.certfile));
+			log_info("	cacert file:      %s", conf_safe_str(node->tls.cafile));
 			log_info("	cert_encrypted:   %s",
 			    node->tls.cert_encrypted ? "true" : "false");
 			log_info("	encrypt_method:   %s",
@@ -4215,7 +4215,7 @@ print_bridge_conf(conf_bridge *bridge, const char *prefix)
 			                             : "");
 			log_info("	encrypted_key:     %s",
 			    node->tls.encrypted_key_b64 ? "true" : "false");
-			log_info("	sni:              %s", node->tls.sni);
+			log_info("	sni:              %s", conf_safe_str(node->tls.sni));
 		}
 		log_info("%sbridge.mqtt.%s.forwards: ", prefix, node->name);
 

@@ -1691,7 +1691,7 @@ nng_dialer_reload_tls(conf_bridge_node *node, nni_dialer *ndialer)
 #endif
 		}
 	} else {
-		log_warn("keyfile %s is null!", tls->keyfile);
+		log_warn("keyfile is not configured (identity may be supplied by PKI)");
 	}
 
 	nng_free(tls->cert, sizeof(tls->cert));
@@ -1712,7 +1712,7 @@ nng_dialer_reload_tls(conf_bridge_node *node, nni_dialer *ndialer)
 #endif
 		}
 	} else {
-		log_warn("certfile %s is null!", tls->certfile);
+		log_warn("certfile is not configured (identity may be supplied by PKI)");
 	}
 
 	nng_free(tls->ca, sizeof(tls->ca));
@@ -1733,7 +1733,7 @@ nng_dialer_reload_tls(conf_bridge_node *node, nni_dialer *ndialer)
 #endif
 		}
 	} else {
-		log_error("cafile %s is null!", tls->cafile);
+		log_error("cafile is not configured (identity may be supplied by PKI)");
 	}
 
 	if (ndialer != NULL) {
