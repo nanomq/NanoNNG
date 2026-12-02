@@ -18,7 +18,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
-#if defined(NNG_PLATFORM_DARWIN)
+#if defined(NNG_PLATFORM_DARWIN) || defined(NNG_PLATFORM_QNX)
 #include <net/if.h>
 #endif
 
@@ -281,16 +281,42 @@ nni_tcp_dial(nni_tcp_dialer *d, const nni_sockaddr *sa, nni_aio *aio)
 #elif defined(NNG_PLATFORM_LINUX)
 		if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, d->bind_interface,
 		        strlen(d->bind_interface) + 1) < 0) {
+#elif defined(NNG_PLATFORM_QNX)
+		// QNX uses struct ifreq, unlike Linux's interface-name string.
+		struct ifreq ifr;
+		memset(&ifr, 0, sizeof(ifr));
+		size_t name_len = strlen(d->bind_interface);
+		int bind_rv;
+		if (name_len == 0 || name_len >= sizeof(ifr.ifr_name)) {
+			errno = EINVAL;
+			bind_rv = -1;
+		} else {
+			memcpy(ifr.ifr_name, d->bind_interface, name_len + 1);
+			bind_rv = setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE,
+			    &ifr, sizeof(ifr));
+		}
+		if (bind_rv < 0) {
 #else
-		if (0) {	// not sure if Windows support interface binding as well
+		errno = ENOTSUP;
+		if (1) {
 #endif
-			log_error("bind to interface %s failed!", d->bind_interface);
+			log_error("bind to interface %s failed: errno=%d (%s)",
+			    d->bind_interface, errno, strerror(errno));
+#if defined(NNG_PLATFORM_QNX)
+			// Never send a QNX bridge through another network after an
+			// explicit interface binding fails. Retry via the existing dialer.
+			(void) close(fd);
+			nni_aio_finish_error(aio, NNG_ECONNREFUSED);
+			return;
+#else
 			// Disgused as NNG_ECONNREFUSED, therefore dialer_connect_cb would fire a normal reconnect
 			if (d->nodelay) {
 				// nodelay option also changes failover action of bounding
+				(void) close(fd);
 				nni_aio_finish_error(aio, NNG_ECONNREFUSED);
 				return;
 			}
+#endif
 		} else
 			log_info("bind to %s successfully!", d->bind_interface);
 	}
