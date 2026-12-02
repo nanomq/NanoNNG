@@ -77,8 +77,16 @@ print_hex(char *str, const uint8_t *data, size_t len)
 #include "nng/supplemental/tls/tls.h"
 #include <nng/supplemental/tls/engine.h>
 
+#if defined(TLS_EXTERN_PRIVATE_KEY) && defined(TLS_EXTERN_CORNEX_PKI)
+#error "TLS_EXTERN_PRIVATE_KEY and TLS_EXTERN_CORNEX_PKI are mutually exclusive"
+#endif
+
 #ifdef TLS_EXTERN_PRIVATE_KEY
 #include <nng/supplemental/tls/tee.h>
+#endif
+
+#ifdef TLS_EXTERN_CORNEX_PKI
+#include "cornex_pki.h"
 #endif
 
 #ifdef TLS_EXTERN_PRIVATE_KEY
@@ -417,6 +425,19 @@ open_conn_init(nng_tls_engine_conn *ec, void *tls, nng_tls_engine_config *cfg)
 		return (NNG_ENOMEM); // most likely
 	}
 
+#ifdef TLS_EXTERN_CORNEX_PKI
+	if (cfg->mode == NNG_TLS_MODE_CLIENT) {
+		int rv;
+		if (cfg->server_name == NULL || cfg->server_name[0] == '\0') {
+			log_error("NNG-TLS-CORNEX: TLS server name is required");
+			return (NNG_ECRYPTO);
+		}
+		if ((rv = nni_cornex_pki_apply(ec->ssl)) != 0) {
+			return (rv);
+		}
+	}
+#endif
+
 	log_info("NNG-TLS-CONN-INIT" "%s",
 			cfg->mode == NNG_TLS_MODE_SERVER ? "SSL Server Mode":"SSL Client Mode");
 
@@ -469,7 +490,9 @@ static void
 open_conn_close(nng_tls_engine_conn *ec)
 {
 	trace("start");
-	SSL_shutdown(ec->ssl);
+	if (ec->ssl != NULL) {
+		SSL_shutdown(ec->ssl);
+	}
 	trace("end");
 }
 
@@ -784,6 +807,17 @@ open_config_ca_chain(
 	size_t len;
 	trace("start");
 
+#ifdef TLS_EXTERN_CORNEX_PKI
+	// PKI 身份只用于 client（bridge 出站）；server（listener）仍走配置文件证书
+	if (cfg->mode == NNG_TLS_MODE_CLIENT) {
+		NNI_ARG_UNUSED(len);
+		NNI_ARG_UNUSED(certs);
+		NNI_ARG_UNUSED(crl);
+		log_warn("NNG-TLS-CFG-CACHAIN" "cacertfile ignored: Cornex PKI client uses the SDK certificate chain as trust anchor");
+		return (0);
+	}
+#endif
+
 #ifndef NANOMQ_TLS_VENDOR
 #define NANOMQ_TLS_VENDOR "VENDOR"
 #endif
@@ -904,6 +938,20 @@ open_config_own_cert(nng_tls_engine_config *cfg, const char *cert,
 	BIO *biocert = NULL;
 	X509 *xcert = NULL;
 	EVP_PKEY *pkey = NULL;
+
+#ifdef TLS_EXTERN_CORNEX_PKI
+	// PKI 身份只用于 client（bridge 出站）；server（listener）仍走配置文件证书，
+	// 因此这里只对 client 忽略 certfile/keyfile（D4/D6）。
+	if (cfg->mode == NNG_TLS_MODE_CLIENT) {
+		if (cert != NULL || key != NULL) {
+			log_warn("NNG-TLS-CFG-OWNCHAIN" "certfile/keyfile ignored: Cornex PKI client uses the TEE-backed identity");
+		}
+		NNI_ARG_UNUSED(cert);
+		NNI_ARG_UNUSED(key);
+		NNI_ARG_UNUSED(pass);
+		return (0);
+	}
+#endif
 
 #if NNG_OPENSSL_HAVE_PASSWORD
 	char *dup = NULL;
@@ -1257,7 +1305,7 @@ static nng_tls_engine open_engine = {
 	.config_ops  = &open_config_ops,
 	.conn_ops    = &open_conn_ops,
 	.name        = "open",
-	.description = "OpenSSL 1.1.1",
+	.description = "OpenSSL",
 	.fips_mode   = false, // commercial users only
 };
 
@@ -1282,12 +1330,22 @@ nng_tls_engine_init_open(void)
 		EVP_cleanup();
 		return (NNG_EINTERNAL);
 	}
+#ifdef TLS_EXTERN_CORNEX_PKI
+	if ((rv = nni_cornex_pki_init()) != 0) {
+		log_error("NNG-TLS-CORNEX" "PKI/TEE initialization failed: %d", rv);
+		return (rv);
+	}
+#endif
+
 	return (nng_tls_engine_register(&open_engine));
 }
 
 void
 nng_tls_engine_fini_open(void)
 {
+#ifdef TLS_EXTERN_CORNEX_PKI
+	nni_cornex_pki_fini();
+#endif
 	trace("start");
 	EVP_cleanup();
 	trace("end");
