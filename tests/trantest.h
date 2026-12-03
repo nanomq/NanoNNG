@@ -750,7 +750,8 @@ trantest_broker_start(trantest *tt, nng_listener listener)
 	// alloc and init nmq_conf
 	conf *nanomq_conf = NULL;
 	So((nanomq_conf = nng_zalloc(sizeof(conf))) != NULL);
-	conf_init(nanomq_conf);
+	conf_init_default(nanomq_conf);
+	So(conf_init_late(nanomq_conf) == 0);
 
 	// set sock.date and open sock.
 	tt->repsock.data = nanomq_conf;

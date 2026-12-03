@@ -755,6 +755,13 @@ NNG_DECL void conf_vsomeip_gateway_parse_ver2(vsomeip_gateway_conf *config);
 NNG_DECL void conf_dds_gateway_init(dds_gateway_conf *config);
 NNG_DECL void conf_dds_gateway_parse_ver2(dds_gateway_conf *config);
 NNG_DECL void conf_dds_gateway_destory(dds_gateway_conf *config);
+// Initialize an unpublished configuration without starting the NNG runtime.
+NNG_DECL void conf_init_default(conf *nanomq_conf);
+// Allocate resources before publishing the config. To configure NNG threads,
+// call on the startup thread with final settings, before any other NNG startup.
+// On failure, retry or release the configuration with conf_fini().
+NNG_DECL int  conf_init_late(conf *nanomq_conf);
+// Compatibility initializer for callers that need a ready-to-use config.
 NNG_DECL void conf_init(conf *nanomq_conf);
 NNG_DECL void print_conf(conf *nanomq_conf);
 NNG_DECL void conf_set_threads(conf *nanomq_conf);

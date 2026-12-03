@@ -182,6 +182,8 @@ test_auth_http_sub_pub_disabled(void)
 }
 
 #if defined(NANOMQ_TEST_CONF_DIR)
+uint64_t nni_init_get_effective(nng_init_parameter);
+
 // The tests above set the per-request enable flags by hand. These take
 // them from the config parser, the way the broker gets them. Every
 // request points at a closed port, so a request that is sent fails and
@@ -194,7 +196,7 @@ parse_auth_http_conf(const char *name)
 	if (cfg == NULL) {
 		return NULL;
 	}
-	conf_init(cfg);
+	conf_init_default(cfg);
 	char path[1024];
 	snprintf(path, sizeof(path), "%s/%s", NANOMQ_TEST_CONF_DIR, name);
 	cfg->conf_file = nng_strdup(path);
@@ -207,6 +209,31 @@ parse_auth_http_conf(const char *name)
 	return cfg;
 }
 
+static void
+test_auth_http_config_threads(void)
+{
+	conf *cfg = parse_auth_http_conf("nmq_auth_http_req_test.conf");
+	NUTS_ASSERT(cfg != NULL);
+	NUTS_TRUE(cfg->num_taskq_thread == 4);
+	NUTS_TRUE(cfg->max_taskq_thread == 3);
+	uint64_t effective = nni_init_get_effective(NNG_INIT_NUM_TASK_THREADS);
+	// Unset parameters have no entry. A registered value is only effective
+	// once the NNG task queue has started.
+	NUTS_TRUE(effective == UINT64_MAX || effective == 0);
+
+	NUTS_PASS(conf_init_late(cfg));
+	NUTS_TRUE(nni_init_get_effective(NNG_INIT_NUM_TASK_THREADS) == 3);
+	NUTS_TRUE(nni_init_get_effective(NNG_INIT_NUM_EXPIRE_THREADS) == 3);
+	NUTS_TRUE(cfg->auths.mtx != NULL);
+	NUTS_TRUE(cfg->http_server.cred_mtx != NULL);
+	NUTS_TRUE(cfg->auth_http.acl_cache_mtx != NULL);
+	NUTS_TRUE(cfg->auth_http.super_req.mtx != NULL);
+#ifdef ACL_SUPP
+	NUTS_TRUE(cfg->auth_http.acl_req.mtx != NULL);
+#endif
+	conf_fini(cfg);
+}
+
 // A super_req or acl_req configured in http_auth must be sent.
 void
 test_auth_http_sub_pub_parsed_conf(void)
@@ -215,6 +242,7 @@ test_auth_http_sub_pub_parsed_conf(void)
 	if (cfg == NULL) {
 		return;
 	}
+	NUTS_PASS(conf_init_late(cfg));
 	conf_auth_http *auth = &cfg->auth_http;
 
 	conn_param *conn_param = NULL;
@@ -248,6 +276,7 @@ test_auth_http_sub_pub_parsed_conf_disabled(void)
 	if (cfg == NULL) {
 		return;
 	}
+	NUTS_PASS(conf_init_late(cfg));
 
 	conn_param *conn_param = NULL;
 	conn_param_init(&conn_param);
@@ -325,6 +354,7 @@ NUTS_TESTS = {
 	{ "auth_http_sub_pub", test_auth_http_sub_pub },
 	{ "auth_http_sub_pub_disabled", test_auth_http_sub_pub_disabled },
 #if defined(NANOMQ_TEST_CONF_DIR)
+	{ "auth_http_config_threads", test_auth_http_config_threads },
 	{ "auth_http_sub_pub_parsed_conf",
 	    test_auth_http_sub_pub_parsed_conf },
 	{ "auth_http_sub_pub_parsed_conf_disabled",

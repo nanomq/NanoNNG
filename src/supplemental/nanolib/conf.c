@@ -637,13 +637,13 @@ conf_set_threads(conf *nanomq_conf)
 {
 	nng_init_set_parameter(NNG_INIT_NUM_RESOLVER_THREADS, 1);
 	// taskq and max_taskq
-	if (nanomq_conf->num_taskq_thread) {
+	if (nanomq_conf->num_taskq_thread > 0) {
 		nng_init_set_parameter(
 		    NNG_INIT_NUM_TASK_THREADS, nanomq_conf->num_taskq_thread);
 		nng_init_set_parameter(NNG_INIT_NUM_EXPIRE_THREADS,
 		    nanomq_conf->num_taskq_thread);
 	}
-	if (nanomq_conf->max_taskq_thread) {
+	if (nanomq_conf->max_taskq_thread > 0) {
 		nng_init_set_parameter(
 		    NNG_INIT_MAX_TASK_THREADS, nanomq_conf->max_taskq_thread);
 		nng_init_set_parameter(NNG_INIT_MAX_EXPIRE_THREADS,
@@ -671,7 +671,6 @@ conf_parse(conf *nanomq_conf)
 
 	conf *config = nanomq_conf;
 	conf_basic_parse(config, conf_path);
-	conf_set_threads(config);
 #ifdef ACL_SUPP
 	conf_acl_parse(&config->acl, conf_path);
 #endif
@@ -691,6 +690,11 @@ conf_parse(conf *nanomq_conf)
 	conf_auth_parse(&config->auths, conf_path);
 	conf_auth_http_parse(&config->auth_http, conf_path);
 
+	// Legacy callers may parse additional resources after conf_init().
+	if (config->auth_http.acl_cache_mtx != NULL &&
+	    conf_init_late(config) != 0) {
+		log_error("Failed to initialize parsed configuration resources");
+	}
 	log_clear_callback();
 
 }
@@ -1030,14 +1034,15 @@ conf_bridge_cache_validate(const conf_bridge *bridge)
 static void
 conf_rule_init(conf_rule *rule_en)
 {
-	rule_en->option = 0;
-	rule_en->rules  = NULL;
+	rule_en->option     = 0;
+	rule_en->rules      = NULL;
+	rule_en->rule_mutex = NULL;
 	memset(rule_en->rdb, 0, sizeof(void *) * 5);
 }
 #endif
 
-void
-conf_http_server_init(conf_http_server *http, uint16_t port)
+static void
+conf_http_server_defaults(conf_http_server *http, uint16_t port)
 {
 	http->enable              = false;
 	http->port                = port;
@@ -1050,16 +1055,21 @@ conf_http_server_init(conf_http_server *http, uint16_t port)
 	http->users_count         = 0;
 	http->users_present       = false;
 	http->cred_mtx            = NULL;
-	if (nng_mtx_alloc(&http->cred_mtx) != 0) {
-		log_error("Failed to allocate mutex for http_server config");
-		http->cred_mtx = NULL;
-	}
 	http->auth_type           = BASIC;
 	http->jwt.iss             = NULL;
 	http->jwt.private_key     = NULL;
 	http->jwt.public_key      = NULL;
 	http->jwt.private_keyfile = NULL;
 	http->jwt.public_keyfile  = NULL;
+}
+
+void
+conf_http_server_init(conf_http_server *http, uint16_t port)
+{
+	conf_http_server_defaults(http, port);
+	if (nng_mtx_alloc(&http->cred_mtx) != 0) {
+		log_error("Failed to allocate mutex for http_server config");
+	}
 }
 
 static void conf_http_users_free(conf_http_user **users, size_t count);
@@ -1327,7 +1337,7 @@ conf_http_server_cred_check(
 }
 
 void
-conf_init(conf *nanomq_conf)
+conf_init_default(conf *nanomq_conf)
 {
 	nanomq_conf->vin          = NULL;
 	nanomq_conf->hook_ipc_url = NULL;
@@ -1345,8 +1355,8 @@ conf_init(conf *nanomq_conf)
 
 	int ncpu = nni_plat_ncpu();
 
-	nanomq_conf->num_taskq_thread = ncpu * 2;
-	nanomq_conf->max_taskq_thread = ncpu * 2;
+	nanomq_conf->num_taskq_thread = 0; // Use NNG's compiled defaults.
+	nanomq_conf->max_taskq_thread = 0;
 	nanomq_conf->parallel         = ncpu * 2;
 
 	nanomq_conf->property_size = sizeof(uint8_t) * 32;
@@ -1377,7 +1387,7 @@ conf_init(conf *nanomq_conf)
 	conf_sqlite_init(&nanomq_conf->sqlite);
 	conf_tls_init(&nanomq_conf->tls);
 
-	conf_http_server_init(&nanomq_conf->http_server, 8081);
+	conf_http_server_defaults(&nanomq_conf->http_server, 8081);
 
 	nanomq_conf->websocket.enable     = false;
 	nanomq_conf->websocket.tls_enable = false;
@@ -1412,14 +1422,83 @@ conf_init(conf *nanomq_conf)
 	nanomq_conf->auth_http.cache_ttl           = 0;
 	nanomq_conf->auth_http.acl_cache_map       = NULL;
 	nanomq_conf->auth_http.acl_cache_mtx       = NULL;
-	nng_mtx_alloc(&nanomq_conf->auth_http.acl_cache_mtx);
 	nanomq_conf->auth_http.acl_cache_reset_aio = NULL;
 	nanomq_conf->ext_qos_db                    = NULL;
 
 	conf_preset_sessions_init(&nanomq_conf->pre_sessions);
 	conf_nng_proxy_init(&nanomq_conf->nng_proxy);
 	memset(nanomq_conf->exec_path, 0, 512);
-	nng_atomic_alloc(&nanomq_conf->lc);		// Marks current total connections
+	nanomq_conf->lc = NULL;
+}
+
+static int
+conf_ensure_mutex(nng_mtx **mtx)
+{
+	return (*mtx == NULL ? nng_mtx_alloc(mtx) : 0);
+}
+
+static int
+conf_bridge_init_mutexes(conf_bridge *bridge)
+{
+	for (size_t i = 0; i < bridge->count; i++) {
+		int rv = conf_ensure_mutex(&bridge->nodes[i]->mtx);
+		if (rv != 0) {
+			return (rv);
+		}
+	}
+	return (0);
+}
+
+static int
+conf_init_resources(conf *config)
+{
+	conf_auth_http *http = &config->auth_http;
+	conf_auth_http_req *requests[] = {
+		&http->auth_req, &http->super_req, &http->acl_req
+	};
+	int rv;
+
+	if ((rv = nni_init()) != 0 ||
+	    (config->lc == NULL && (rv = nng_atomic_alloc(&config->lc)) != 0) ||
+	    (rv = conf_ensure_mutex(&config->http_server.cred_mtx)) != 0 ||
+	    (rv = conf_ensure_mutex(&config->auths.mtx)) != 0 ||
+	    (rv = conf_ensure_mutex(&http->acl_cache_mtx)) != 0) {
+		return (rv);
+	}
+	for (size_t i = 0; i < NNI_NUM_ELEMENTS(requests); i++) {
+		if (requests[i]->url != NULL &&
+		    (rv = conf_ensure_mutex(&requests[i]->mtx)) != 0) {
+			return (rv);
+		}
+	}
+	if ((rv = conf_bridge_init_mutexes(&config->bridge)) != 0 ||
+	    (rv = conf_bridge_init_mutexes(&config->aws_bridge)) != 0) {
+		return (rv);
+	}
+#ifdef SUPP_RULE_ENGINE
+	return (conf_ensure_mutex(&config->rule_eng.rule_mutex));
+#else
+	return (0);
+#endif
+}
+
+int
+conf_init_late(conf *config)
+{
+	if (config == NULL) {
+		return (NNG_EINVAL);
+	}
+	conf_set_threads(config);
+	return (conf_init_resources(config));
+}
+
+void
+conf_init(conf *config)
+{
+	conf_init_default(config);
+	if (conf_init_resources(config) != 0) {
+		log_error("Failed to initialize configuration resources");
+	}
 }
 
 static void
@@ -1881,10 +1960,7 @@ conf_auth_init(conf_auth *auth)
 	auth->count     = 0;
 	auth->usernames = NULL;
 	auth->passwords = NULL;
-	if (nng_mtx_alloc(&auth->mtx) != 0) {
-		log_error("Failed to allocate mutex for auth config");
-		auth->mtx = NULL;
-	}
+	auth->mtx       = NULL;
 }
 
 static void
@@ -2717,7 +2793,6 @@ conf_rule_parse(conf_rule *rule, const char *path)
 		log_error("File %s open failed\n", path);
 		return;
 	}
-	nng_mtx_alloc(&(rule->rule_mutex));
 
 	char *value;
 	while (nano_getline(&line, &sz, fp) != -1) {
@@ -3711,7 +3786,6 @@ conf_bridge_node_parse_with_name(const char *path,const char *key_prefix, const 
 	}
 
 	conf_bridge_node *node = calloc(1, sizeof(conf_bridge_node));
-	nng_mtx_alloc(&node->mtx);
 	conf_bridge_node_init(node);
 	char * line         = NULL;
 	size_t sz           = 0;
@@ -4933,7 +5007,6 @@ conf_auth_http_req_parse(
 
 	req->headers =
 	    conf_parse_http_headers(path, key_prefix, &req->header_count);
-	nng_mtx_alloc(&req->mtx);
 	// auth_http skips a request whose enable flag is unset, and this
 	// format has no enable key: a request with a url is on.
 	req->enable = req->url != NULL;
@@ -5217,12 +5290,16 @@ conf_auth_http_acl_cache_destroy(conf_auth_http *conf)
 {
 	nng_aio_stop(conf->acl_cache_reset_aio);
 	
-	nng_mtx_lock(conf->acl_cache_mtx);
-	if (conf->acl_cache_map) {
+	if (conf->acl_cache_mtx != NULL) {
+		nng_mtx_lock(conf->acl_cache_mtx);
+	}
+	if (conf->acl_cache_map != NULL) {
 		nng_id_map_free(conf->acl_cache_map);
 		conf->acl_cache_map = NULL;
 	}
-	nng_mtx_unlock(conf->acl_cache_mtx);
+	if (conf->acl_cache_mtx != NULL) {
+		nng_mtx_unlock(conf->acl_cache_mtx);
+	}
 
 	nng_aio_free(conf->acl_cache_reset_aio);
 }

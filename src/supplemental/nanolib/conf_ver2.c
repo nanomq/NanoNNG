@@ -972,7 +972,6 @@ conf_auth_http_req_parse_ver2(conf_auth_http_req *config, cJSON *jso)
 	config->enable = config->url != NULL;
 	hocon_read_bool(config, enable, jso);
 	hocon_read_str(config, method, jso);
-	nng_mtx_alloc(&config->mtx);
 	if (nni_strcasecmp(config->method, "POST") != 0 &&
 	    nni_strcasecmp(config->method, "GET") != 0) {
 		nng_strfree(config->method);
@@ -1744,7 +1743,6 @@ conf_bridge_parse_ver2(conf *config, cJSON *jso)
 			continue;	// the defaults block, not a bridge node
 		}
 		conf_bridge_node *node = NNI_ALLOC_STRUCT(node);
-		nng_mtx_alloc(&node->mtx);
 		conf_bridge_node_init(node);
 		conf_bridge_node_parse(node, bridge_sqlite, node_item);
 		cvector_push_back(config->bridge.nodes, node);
@@ -1910,7 +1908,6 @@ conf_aws_bridge_parse_ver2(conf *config, cJSON *jso)
 	cJSON_ArrayForEach(bridge_aws_node, bridge_aws_nodes)
 	{
 		conf_bridge_node *node = NNI_ALLOC_STRUCT(node);
-		nng_mtx_alloc(&node->mtx);
 		conf_bridge_node_init(node);
 		node->name   = nng_strdup(bridge_aws_node->string);
 		node->enable = true;
@@ -2021,8 +2018,6 @@ conf_rule_parse_ver2(conf *config, cJSON *jso)
 	cJSON     *jso_rule_sqlite = hocon_get_obj("rules.sqlite", jso);
 	cJSON     *jso_rules       = NULL;
 	cJSON     *jso_rule        = NULL;
-
-	nng_mtx_alloc(&(cr->rule_mutex));
 
 	if (jso_rule_sqlite) {
 #ifndef NNG_SUPP_SQLITE
@@ -2374,7 +2369,6 @@ conf_parse_ver2(conf *config, bool is_reload)
 	if (NULL != jso) {
 		gvin = config->vin;
 		conf_basic_parse_ver2(config, jso);
-		conf_set_threads(config);
 		conf_sqlite_parse_ver2(config, jso);
 		conf_tls_parse_ver2(config, jso);
 		conf_mount_point_validate(config);
@@ -2399,6 +2393,11 @@ conf_parse_ver2(conf *config, bool is_reload)
 #endif
 
 		cJSON_Delete(jso);
+		// Legacy callers may parse additional resources after conf_init().
+		if (config->auth_http.acl_cache_mtx != NULL &&
+		    conf_init_late(config) != 0) {
+			log_error("Failed to initialize parsed configuration resources");
+		}
 	}
 	if (!is_reload)
 		log_clear_callback();
