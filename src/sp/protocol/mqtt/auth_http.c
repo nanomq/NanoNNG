@@ -224,9 +224,11 @@ send_request(conf_auth_http *conf, conf_auth_http_req *conf_req,
 	nng_http_client *client = NULL;
 	nng_http_conn *  conn   = NULL;
 	nng_url *        url    = NULL;
-	nng_aio *        aio    = NULL;
 	nng_http_req *   req    = NULL;
 	nng_http_res *   res    = NULL;
+	nng_aio *        connect_aio;
+	nng_aio *        write_aio;
+	nng_aio *        read_aio;
 	int              status = 0;
 	int              rv;
 
@@ -235,43 +237,48 @@ send_request(conf_auth_http *conf, conf_auth_http_req *conf_req,
 	    ((rv = nng_http_client_alloc(&client, url)) != 0) ||
 	    ((rv = nng_http_req_alloc(&req, url)) != 0) ||
 	    ((rv = nng_http_res_alloc(&res)) != 0) ||
-	    ((rv = nng_aio_alloc(&aio, NULL, NULL)) != 0)) {
+	    ((rv = nng_aio_alloc(&connect_aio, NULL, NULL)) != 0)) {
 		goto out;
 	}
 
-	// Start connection process...
-	nng_aio_set_timeout(aio, conf->connect_timeout * 1000);
-	nng_http_client_connect(client, aio);
-
-	// Wait for it to finish.
-	// TODO It could cause some problems.
-	nng_aio_wait(aio);
-	if ((rv = nng_aio_result(aio)) != 0) {
+	// Free each stage's AIO while its provider is still alive. A timeout
+	// callback can still be running after nng_aio_wait returns.
+	nng_aio_set_timeout(connect_aio, conf->connect_timeout * 1000);
+	nng_http_client_connect(client, connect_aio);
+	nng_aio_wait(connect_aio);
+	rv = nng_aio_result(connect_aio);
+	if (rv == 0) {
+		conn = nng_aio_get_output(connect_aio, 0);
+	}
+	nng_aio_free(connect_aio);
+	if (rv != 0) {
 		log_error("Connect failed: %s\n", nng_strerror(rv));
 		goto out;
 	}
 
-	// Get the connection, at the 0th output.
-	conn = nng_aio_get_output(aio, 0);
-	// Request is already set up with URL, and for GET via HTTP/1.1.
-	// The Host: header is already set up too.
+	if ((rv = nng_aio_alloc(&write_aio, NULL, NULL)) != 0) {
+		goto out;
+	}
 	set_data(req, conf_req, params);
-	// Send the request, and wait for that to finish.
-	nng_aio_set_timeout(aio, conf->timeout * 1000);
-	nng_http_conn_write_req(conn, req, aio);
-	nng_aio_wait(aio);
-
-	if ((rv = nng_aio_result(aio)) != 0) {
+	nng_aio_set_timeout(write_aio, conf->timeout * 1000);
+	nng_http_conn_write_req(conn, req, write_aio);
+	nng_aio_wait(write_aio);
+	rv = nng_aio_result(write_aio);
+	nng_aio_free(write_aio);
+	if (rv != 0) {
 		log_error("Write req failed: %s", nng_strerror(rv));
 		goto out;
 	}
 
-	// Read a response.
-	nng_aio_set_timeout(aio, conf->timeout * 1000);
-	nng_http_conn_read_res(conn, res, aio);
-	nng_aio_wait(aio);
-
-	if ((rv = nng_aio_result(aio)) != 0) {
+	if ((rv = nng_aio_alloc(&read_aio, NULL, NULL)) != 0) {
+		goto out;
+	}
+	nng_aio_set_timeout(read_aio, conf->timeout * 1000);
+	nng_http_conn_read_res(conn, res, read_aio);
+	nng_aio_wait(read_aio);
+	rv = nng_aio_result(read_aio);
+	nng_aio_free(read_aio);
+	if (rv != 0) {
 		log_error("Read response: %s", nng_strerror(rv));
 		goto out;
 	}
@@ -298,9 +305,6 @@ out:
 	}
 	if (client) {
 		nng_http_client_free(client);
-	}
-	if (aio) {
-		nng_aio_free(aio);
 	}
 	nng_mtx_unlock(conf_req->mtx);
 	return status;
