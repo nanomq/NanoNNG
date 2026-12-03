@@ -1,4 +1,5 @@
 #include "nng/protocol/mqtt/mqtt_parser.h"
+#include "nng/supplemental/http/http.h"
 #include "nng/supplemental/nanolib/conf.h"
 #include <nuts.h>
 
@@ -95,7 +96,7 @@ void test_auth_http_sub_pub(void)
 	conf_auth_http *conf = NULL;
 	conf_auth_http_init(&conf);
 	NUTS_TRUE(conf != NULL);
-	char *url = "http://10.1.0.1:8964/mqtt/acl";
+	char *url = "http://127.0.0.1:0/mqtt/acl";
 	conf->super_req.enable = false;
 	conf->acl_req.enable = true;
 	conf->enable = true;
@@ -263,8 +264,64 @@ test_auth_http_sub_pub_parsed_conf_disabled(void)
 }
 #endif
 
+#ifdef NNG_SUPP_HTTP
+static void
+test_auth_http_request_stages(void)
+{
+	nng_http_server  *server;
+	nng_http_handler *handler;
+	nng_url          *url;
+	nng_sockaddr      addr;
+	conn_param       *cp;
+	char              endpoint[64];
+	conf_http_header  content_type = { "Content-Type", "application/json" };
+	conf_http_header *headers[] = { &content_type };
+	conf_http_param   clientid = { "clientid", CLIENTID };
+	conf_http_param  *params[] = { &clientid };
+	conf_auth_http    conf = {
+		.enable = true,
+		.connect_timeout = 5,
+		.timeout = 0,
+		.auth_req = { .enable = true, .url = endpoint,
+		    .method = "POST", .headers = headers, .header_count = 1,
+		    .params = params, .param_count = 1 },
+	};
+
+	NUTS_ASSERT(nng_url_parse(&url, "http://127.0.0.1:0") == 0);
+	NUTS_ASSERT(nng_http_server_hold(&server, url) == 0);
+	nng_url_free(url);
+	NUTS_ASSERT(nng_http_handler_alloc_static(
+	                &handler, "/auth", "ok", 2, "text/plain") == 0);
+	NUTS_ASSERT(nng_http_handler_set_method(handler, "POST") == 0);
+	NUTS_ASSERT(nng_http_handler_collect_body(handler, true, 1024) == 0);
+	NUTS_ASSERT(nng_http_server_add_handler(server, handler) == 0);
+	NUTS_ASSERT(nng_http_server_start(server) == 0);
+	NUTS_ASSERT(nng_http_server_get_addr(server, &addr) == 0);
+	unsigned port = nuts_be16(addr.s_in.sa_port);
+
+	conn_param_init(&cp);
+	NUTS_ASSERT(cp != NULL);
+	NUTS_ASSERT(nng_mtx_alloc(&conf.auth_req.mtx) == 0);
+	snprintf(endpoint, sizeof(endpoint), "http://127.0.0.1:%u/auth", port);
+	// A zero I/O timeout fails the write after the dial succeeds.
+	NUTS_TRUE(nmq_auth_http_connect(cp, &conf) == NOT_AUTHORIZED);
+	conf.timeout = 5;
+	NUTS_PASS(nmq_auth_http_connect(cp, &conf));
+	// An unregistered path on the same server returns HTTP 404.
+	snprintf(endpoint, sizeof(endpoint), "http://127.0.0.1:%u/missing", port);
+	NUTS_TRUE(nmq_auth_http_connect(cp, &conf) == NOT_AUTHORIZED);
+
+	nng_mtx_free(conf.auth_req.mtx);
+	conn_param_free(cp);
+	nng_http_server_release(server);
+}
+#endif
+
 NUTS_TESTS = {
 	{ "auth_http_connect", test_auth_http_connect },
+#ifdef NNG_SUPP_HTTP
+	{ "auth_http_request_stages", test_auth_http_request_stages },
+#endif
 	{ "auth_http_sub_pub", test_auth_http_sub_pub },
 	{ "auth_http_sub_pub_disabled", test_auth_http_sub_pub_disabled },
 #if defined(NANOMQ_TEST_CONF_DIR)
