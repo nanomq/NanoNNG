@@ -4253,7 +4253,8 @@ print_bridge_conf(conf_bridge *bridge, const char *prefix)
 		log_info("%sbridge.sqlite.disk_cache_size: %ld", prefix,
 		    bridge->sqlite.disk_cache_size);
 		log_info("%sbridge.sqlite.mounted_file_path: %s", prefix,
-		    bridge->sqlite.mounted_file_path);
+		    bridge->sqlite.mounted_file_path ?
+		    bridge->sqlite.mounted_file_path : "(not configured)");
 		log_info("%sbridge.sqlite.flush_mem_threshold: %ld", prefix,
 		    bridge->sqlite.flush_mem_threshold);
 	}
