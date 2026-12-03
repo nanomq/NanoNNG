@@ -134,6 +134,7 @@ nni_http_client_fini(nni_http_client *c)
 	// schedule a cancel func to reap
 	if ((nni_aio_schedule(c->aio, http_dial_free, c)) != 0) {
 		log_error("cancel fn schedule failed!");
+		nni_mtx_unlock(&c->mtx);
 		return;
 	}
 	if (nni_aio_list_active(c->aio))
