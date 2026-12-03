@@ -94,7 +94,7 @@ get_test_conf(const char *conf_path)
 	if(nmq_conf == NULL) {
 		return NULL;
 	}
-	conf_init(nmq_conf);
+	conf_init_default(nmq_conf);
 	nmq_conf->conf_file = nng_strdup(conf_path);
 
 	return nmq_conf;
@@ -154,6 +154,7 @@ test_conf_parse(void)
 		return;
 	}
 	conf_parse(conf);
+	NUTS_PASS(conf_init_late(conf));
 	NUTS_TRUE(conf->url != NULL);
 	if (conf->url != NULL) {
 		NUTS_TRUE(strncmp(conf->url, "nmq-tcp://0.0.0.0:1883", 22) == 0);
@@ -180,6 +181,7 @@ test_conf_parse_ver2(void)
 		return;
 	}
 	conf_parse_ver2(conf, false);
+	NUTS_PASS(conf_init_late(conf));
 	NUTS_TRUE(conf->url != NULL);
 	if (conf->url != NULL) {
 		NUTS_TRUE(strncmp(conf->url, "nmq-tcp://0.0.0.0:1883", 22) == 0);
@@ -208,6 +210,7 @@ test_conf_wss_absent(void)
 		return;
 	}
 	conf_parse_ver2(cfg, false);
+	NUTS_PASS(conf_init_late(cfg));
 	NUTS_TRUE(cfg->tls.enable);
 	NUTS_TRUE(!cfg->websocket.tls_enable);
 	NUTS_TRUE(cfg->websocket.tls_url == NULL);
@@ -223,6 +226,7 @@ test_conf_wss_present(void)
 		return;
 	}
 	conf_parse_ver2(cfg, false);
+	NUTS_PASS(conf_init_late(cfg));
 	NUTS_TRUE(!cfg->websocket.enable);
 	NUTS_TRUE(cfg->websocket.tls_enable);
 	NUTS_TRUE(cfg->websocket.tls_url != NULL);
@@ -246,6 +250,7 @@ test_conf_wss_without_bind(void)
 		return;
 	}
 	conf_parse_ver2(cfg, false);
+	NUTS_PASS(conf_init_late(cfg));
 	NUTS_TRUE(!cfg->websocket.tls_enable);
 	NUTS_TRUE(cfg->websocket.tls_url == NULL);
 	conf_fini(cfg);
@@ -260,6 +265,7 @@ test_conf_wss_empty_bind(void)
 		return;
 	}
 	conf_parse_ver2(cfg, false);
+	NUTS_PASS(conf_init_late(cfg));
 	NUTS_TRUE(!cfg->websocket.tls_enable);
 	NUTS_TRUE(cfg->websocket.tls_url == NULL);
 	conf_fini(cfg);
@@ -276,6 +282,7 @@ test_conf_wss_stale_url(void)
 	cfg->websocket.tls_enable = true;
 	cfg->websocket.tls_url = nng_strdup("nmq-wss://127.0.0.1:8884/mqtt");
 	conf_parse_ver2(cfg, false);
+	NUTS_PASS(conf_init_late(cfg));
 	NUTS_TRUE(!cfg->websocket.tls_enable);
 	NUTS_TRUE(cfg->websocket.tls_url == NULL);
 	conf_fini(cfg);
@@ -371,6 +378,7 @@ test_conf_http_server_users_from_file(void)
 		return;
 	}
 	conf_parse_ver2(conf, false);
+	NUTS_PASS(conf_init_late(conf));
 	NUTS_TRUE(conf->http_server.users_present);
 	NUTS_TRUE(conf->http_server.users_count == 2);
 	conf_fini(conf);
@@ -385,6 +393,7 @@ test_conf_auth_http_req_enable(void)
 		return;
 	}
 	conf_parse_ver2(conf, false);
+	NUTS_PASS(conf_init_late(conf));
 	// A configured request is on unless it sets `enable = false`.
 	NUTS_TRUE(conf->auth_http.auth_req.enable);
 	NUTS_TRUE(!conf->auth_http.super_req.enable);
@@ -400,6 +409,7 @@ test_conf_auth_http_req_enable(void)
 		return;
 	}
 	conf_parse(conf);
+	NUTS_PASS(conf_init_late(conf));
 	// The old format has no enable key: a request with a url is on.
 	NUTS_TRUE(conf->auth_http.auth_req.enable);
 	NUTS_TRUE(!conf->auth_http.super_req.enable);
@@ -540,9 +550,10 @@ void
 test_conf_init(void)
 {
 	conf *nmq_conf = nng_zalloc(sizeof(conf));
-	NUTS_TRUE(nmq_conf != NULL);
+	NUTS_ASSERT(nmq_conf != NULL);
 
-	conf_init(nmq_conf);
+	conf_init_default(nmq_conf);
+	NUTS_PASS(conf_init_late(nmq_conf));
 
 	// Verify default values are set
 	NUTS_TRUE(nmq_conf->enable == true);
@@ -552,12 +563,39 @@ test_conf_init(void)
 	conf_fini(nmq_conf);
 }
 
-void
+static void
+test_conf_fini_defaults_only(void)
+{
+	conf *cfg = nng_zalloc(sizeof(*cfg));
+	NUTS_ASSERT(cfg != NULL);
+	conf_init_default(cfg);
+	NUTS_TRUE(cfg->auth_http.acl_cache_mtx == NULL);
+	conf_fini(cfg);
+}
+
+static void
+test_conf_init_compatibility(void)
+{
+	conf *cfg = nng_zalloc(sizeof(*cfg));
+	NUTS_ASSERT(cfg != NULL);
+	conf_init(cfg);
+	NUTS_TRUE(cfg->auths.mtx != NULL);
+	NUTS_TRUE(cfg->http_server.cred_mtx != NULL);
+	NUTS_TRUE(cfg->auth_http.acl_cache_mtx != NULL);
+	nng_mtx *cred_mtx = cfg->http_server.cred_mtx;
+
+	cfg->conf_file = nng_strdup(CONF_PATH);
+	conf_parse_ver2(cfg, false);
+	NUTS_TRUE(cfg->auth_http.auth_req.enable);
+	NUTS_TRUE(cfg->auth_http.auth_req.mtx != NULL);
+	NUTS_TRUE(cfg->http_server.cred_mtx == cred_mtx);
+	conf_fini(cfg);
+}
+
+static void
 test_conf_init_null(void)
 {
-	// Test with NULL conf - should handle gracefully or crash
-	// This documents expected behavior
-	// conf_init(NULL); // Would crash, don't test
+	NUTS_FAIL(conf_init_late(NULL), NNG_EINVAL);
 }
 
 void
@@ -627,6 +665,7 @@ test_conf_parse_ver2_tls_pkcs11(void)
 	conf *conf = get_test_conf(PKCS11_CONF_PATH);
 	NUTS_TRUE(conf != NULL);
 	conf_parse_ver2(conf, false);
+	NUTS_PASS(conf_init_late(conf));
 
 	NUTS_TRUE(NULL != conf->tls.url);
 	NUTS_TRUE(
@@ -656,6 +695,7 @@ test_conf_parse_ver2_tls_peer_cert_as_username(void)
 	conf *conf = get_test_conf(PEER_CERT_CONF_PATH);
 	NUTS_TRUE(conf != NULL);
 	conf_parse_ver2(conf, false);
+	NUTS_PASS(conf_init_late(conf));
 
 	NUTS_TRUE(conf->tls_list.count == 3);
 	for (size_t i = 0; i < conf->tls_list.count; i++) {
@@ -705,7 +745,11 @@ test_conf_bridge_cache_per_node(void)
 		return;
 	}
 	conf_parse_ver2(conf, false);
+	NUTS_PASS(conf_init_late(conf));
 
+	for (size_t i = 0; i < conf->bridge.count; i++) {
+		NUTS_TRUE(conf->bridge.nodes[i]->mtx != NULL);
+	}
 	// The defaults block is stored on the conf_bridge itself.
 	NUTS_TRUE(conf->bridge.sqlite.enable == true);
 	NUTS_TRUE(conf->bridge.sqlite.disk_cache_size == 4096);
@@ -881,6 +925,8 @@ NUTS_TESTS = {
    {"get time null params", test_get_time_null_params},
    {"conf init", test_conf_init},
    {"conf init null", test_conf_init_null},
+   {"conf fini defaults only", test_conf_fini_defaults_only},
+   {"conf init compatibility", test_conf_init_compatibility},
    {"conf fini null", test_conf_fini_null},
    {"get size bytes unit", test_get_size_bytes_unit},
    {"get time days", test_get_time_days},
