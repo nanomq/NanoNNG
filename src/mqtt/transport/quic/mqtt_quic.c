@@ -440,6 +440,13 @@ mqtt_quictran_pipe_nego_cb(void *arg)
 			ep->reason_code = rv;
 			if (rv != 0)
 				goto mqtt_error;
+			if (nni_mqtt_msg_get_packet_type(p->rxmsg) != NNG_MQTT_CONNACK) {
+				// AUTH is only valid inside an enhanced auth exchange
+				log_warn("Unexpected AUTH during connect!");
+				rv = MQTT_ERR_PROTOCOL;
+				ep->reason_code = rv;
+				goto mqtt_error;
+			}
 			property_free(ep->property);
 			ep->property = NULL;
 			property *prop = (void *)nni_mqtt_msg_get_connack_property(p->rxmsg);
