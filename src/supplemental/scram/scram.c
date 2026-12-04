@@ -637,10 +637,10 @@ scram_handle_client_final_msg(void *arg, const char *msg, int len)
 		goto cleanup;
 	}
 
-	size_t rlen = nmq_base64_decode(
+	size_t rlen = nmq_base64_decode_strict(
 	    proof, strlen(proof), (unsigned char *) client_proof, proofsz + 1);
-	
-	if (rlen == (size_t) -1 || rlen == 0) {
+
+	if (rlen != (size_t) proofsz) {
 		nng_free(client_sig, 0);
 		nng_free(client_key, 0);
 		nng_free(client_proof, 0);
