@@ -443,7 +443,8 @@ mqtt_quictran_pipe_nego_cb(void *arg)
 			property_free(ep->property);
 			ep->property = NULL;
 			property *prop = (void *)nni_mqtt_msg_get_connack_property(p->rxmsg);
-			if (property_dup((property **) &ep->property, prop) != 0)
+			if (prop != NULL &&
+			    property_dup((property **) &ep->property, prop) != 0)
 				goto mqtt_error;
 			if (ep->property != NULL) {
 				property_data *data;
