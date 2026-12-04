@@ -593,7 +593,7 @@ scram_handle_client_final_msg(void *arg, const char *msg, int len)
 	}
 
 	int proofsz = ctx->digestsz;
-	if (strlen(proof) * 3 / 4 > (size_t) proofsz) {
+	if (strlen(proof) + 1 > BASE64_ENCODE_OUT_SIZE(proofsz)) {
 		goto cleanup;
 	}
 
