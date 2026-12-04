@@ -68,6 +68,9 @@ test_handle_server_first_msg(void)
 	void *ctx = scram_ctx_create(pwd, strlen(pwd), 4096, SCRAM_SHA256, 0);
 	NUTS_ASSERT(NULL != ctx);
 
+	// The client final message covers the client first message.
+	NUTS_ASSERT(NULL != scram_client_first_msg(ctx, username));
+
 	char *client_final_msg =
 		scram_handle_server_first_msg(ctx, server_first_msg, strlen(server_first_msg));
 	NUTS_ASSERT(NULL != client_final_msg);
@@ -76,7 +79,6 @@ test_handle_server_first_msg(void)
 
 	nng_free(client_final_msg, 0);
 	scram_ctx_free(ctx);
-	(void)username;
 }
 
 void
