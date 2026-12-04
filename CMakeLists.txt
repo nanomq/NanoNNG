@@ -352,6 +352,7 @@ if (NNG_ENABLE_SCRAM)
     find_package(OpenSSL)
     if (NNG_ENABLE_QUIC)
     else ()
+        nng_find_package(OpenSSL)
         nng_link_libraries(OpenSSL::SSL OpenSSL::Crypto)
     endif (NNG_ENABLE_QUIC)
 
