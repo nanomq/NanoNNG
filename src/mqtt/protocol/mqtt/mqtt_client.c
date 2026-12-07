@@ -8,6 +8,7 @@
 //
 
 #include "core/nng_impl.h"
+#include "core/sockimpl.h"
 #include "sqlite_handler.h"
 #include "nng/protocol/mqtt/mqtt.h"
 #include "nng/supplemental/sqlite/sqlite3.h"
@@ -51,7 +52,6 @@ static void mqtt_ctx_init(void *arg, void *sock);
 static void mqtt_ctx_fini(void *arg);
 static void mqtt_ctx_send(void *arg, nni_aio *aio);
 static void mqtt_ctx_recv(void *arg, nni_aio *aio);
-static void mqtt_ctx_cancel_send(nni_aio *aio, void *arg, int rv);
 static void mqtt_cancel_send(nni_aio *aio, void *arg, int rv);
 
 typedef nng_mqtt_packet_type packet_type_t;
@@ -95,6 +95,7 @@ struct mqtt_sock_s {
 	bool            connected;	 	// a stupid tmp status of network
 	bool            retry_qos_0;	// define if flush QoS 0 msg to disk
 	nni_mtx         mtx;    		// more fine grained mutual exclusion
+	nni_cv          send_ready;
 	uint8_t         mqtt_ver;       // mqtt version.
 	nni_atomic_bool closed;
 	nni_atomic_int  next_packet_id; // next packet id to use
@@ -164,6 +165,7 @@ mqtt_sock_init(void *arg, nni_sock *sock)
 	s->nsock           = sock;
 
 	nni_mtx_init(&s->mtx);
+	nni_cv_init(&s->send_ready, &s->mtx);
 	mqtt_ctx_init(&s->master, s);
 
 	s->mqtt_ver  = MQTT_PROTOCOL_VERSION_v311;
@@ -241,6 +243,7 @@ mqtt_sock_fini(void *arg)
 	nng_mqtt_free_sqlite_opt(s->sqlite_opt);
 #endif
 	mqtt_ctx_fini(&s->master);
+	nni_cv_fini(&s->send_ready);
 	nni_mtx_fini(&s->mtx);
 }
 
@@ -436,10 +439,11 @@ mqtt_sock_close(void *arg)
 	nni_aio *    aio;
 	nni_msg *    msg;
 
+	nni_mtx_lock(&s->mtx);
 	nni_atomic_set_bool(&s->closed, true);
+	nni_cv_wake(&s->send_ready);
 	if (s->mqtt_pipe != NULL)
 		nni_atomic_set_bool(&s->mqtt_pipe->closed, true);
-	nni_mtx_lock(&s->mtx);
 	// clean ctx queue when pipe was closed.
 	while ((ctx = nni_list_first(&s->send_queue)) != NULL) {
 		// Pipe was closed.  just push an error back to the
@@ -594,18 +598,28 @@ mqtt_pipe_recv_msgq_putq(mqtt_pipe_t *p, nni_msg *msg)
 	return rv;
 }
 
+/* Called with the socket mutex held and an idle transport. */
+static void
+mqtt_pipe_send_msg(mqtt_pipe_t *p, nni_msg *msg)
+{
+	p->busy = true;
+	nni_aio_set_msg(&p->send_aio, msg);
+	nni_pipe_send(p->pipe, &p->send_aio);
+}
+
 // Should be called with mutex lock hold. and it will unlock mtx.
 // flag indicates if need to skip msg in sqlite 1: check sqlite 0: only aio
 static inline void
-mqtt_send_msg(nni_aio *aio, mqtt_ctx_t *arg, mqtt_sock_t *s)
+mqtt_send_msg(nni_aio *aio, mqtt_sock_t *s)
 {
-	mqtt_ctx_t *     ctx   = arg;
 	mqtt_pipe_t *    p     = s->mqtt_pipe;
 	uint16_t         ptype = 0, packet_id = 0;
 	uint8_t          qos   = 0;
 	nni_msg *        msg   = NULL;
 	nni_msg *        tmsg  = NULL;
 	nni_aio *        taio  = NULL;
+	bool             awaiting_ack = false;
+	int              result = 0;
 
 	if (p == NULL || nni_atomic_get_bool(&p->closed) ||
 	    nni_atomic_get_bool(&s->closed) || aio == NULL) {
@@ -654,29 +668,24 @@ mqtt_send_msg(nni_aio *aio, mqtt_ctx_t *arg, mqtt_sock_t *s)
 	case NNG_MQTT_UNSUBSCRIBE:
 		packet_id = nni_mqtt_msg_get_packet_id(msg);
 		taio = nni_id_get(&s->sent_unack, packet_id);
-		// pass proto_data to cached aio, either it is freed in ack or in cancel
-		nni_aio_set_prov_data(aio, nni_msg_get_proto_data(msg));
 		if (taio != NULL) {
 			log_warn("Warning : msg %d lost due to "
 			                "packetID duplicated!", packet_id);
 			nni_id_remove(&s->sent_unack, packet_id);
-			nni_aio_finish_error(taio, NNG_ECANCELED);
+			nni_aio_set_prov_data(taio, NULL);
 			nni_msg_free(nni_aio_get_msg(taio));
 #ifdef NNG_ENABLE_STATS
 			nni_stat_inc(&s->msg_send_drop, 1);
 #endif
 			nni_aio_set_msg(taio, NULL);
+			nni_aio_finish_error(taio, NNG_ECANCELED);
 		}
 		if (0 != nni_id_set(&s->sent_unack, packet_id, aio)) {
 			log_warn("QoS aio caching failed. Proceed to send directly");
-			nni_aio_finish_error(aio, NNG_ECANCELED);
+			result = NNG_ECANCELED;
 		} else {
 			int rv;
-			if (ctx != NULL)
-				rv = nni_aio_schedule(aio, mqtt_ctx_cancel_send, ctx);
-			else
-				rv = nni_aio_schedule(aio, mqtt_cancel_send, s);
-			if (rv != 0) {
+			if ((rv = nni_aio_schedule(aio, mqtt_cancel_send, s)) != 0) {
 				log_warn("Cancel_Func scheduling failed, send abort!");
 				nni_id_remove(&s->sent_unack, packet_id);
 				if (ptype == NNG_MQTT_SUBSCRIBE) {
@@ -698,11 +707,13 @@ mqtt_send_msg(nni_aio *aio, mqtt_ctx_t *arg, mqtt_sock_t *s)
 			// pass proto_data to cached aio, either it is freed in ack or in cancel
 			nni_aio_set_prov_data(aio, nni_msg_get_proto_data(msg));
 			nni_msg_clone(msg);
+			awaiting_ack = true;
 		}
 		break;
 
 	default:
 		nni_mtx_unlock(&s->mtx);
+		nni_aio_set_msg(aio, NULL);
 		nni_msg_free(msg);
 		log_warn("Malformed msg dropped!");
 #ifdef NNG_ENABLE_STATS
@@ -711,19 +722,14 @@ mqtt_send_msg(nni_aio *aio, mqtt_ctx_t *arg, mqtt_sock_t *s)
 		nni_aio_finish_error(aio, NNG_EPROTO);
 		return;
 	}
+	if (!awaiting_ack) {
+		nni_aio_set_msg(aio, NULL);
+	}
 	if (!p->busy) {
-		p->busy = true;
-		nni_aio_set_msg(&p->send_aio, msg);
 		nni_aio_bump_count(
 		    aio, nni_msg_header_len(msg) + nni_msg_len(msg));
-		nni_pipe_send(p->pipe, &p->send_aio);
-		nni_mtx_unlock(&s->mtx);
-		if (0 == qos && ptype != NNG_MQTT_SUBSCRIBE &&
-		    ptype != NNG_MQTT_UNSUBSCRIBE) {
-			nni_aio_set_msg(aio, NULL);
-			nni_aio_finish(aio, 0, 0);
-		}
-		return;
+		mqtt_pipe_send_msg(p, msg);
+		goto out;
 	}
 	if (s->retry_qos_0 || qos > 0) {
 		if (nni_lmq_full(&p->send_messages)) {
@@ -750,9 +756,8 @@ mqtt_send_msg(nni_aio *aio, mqtt_ctx_t *arg, mqtt_sock_t *s)
 	}
 out:
 	nni_mtx_unlock(&s->mtx);
-	if (0 == qos && ptype != NNG_MQTT_SUBSCRIBE &&
-	    ptype != NNG_MQTT_UNSUBSCRIBE) {
-		nni_aio_finish(aio, 0, 0);
+	if (!awaiting_ack && aio != NULL) {
+		nni_aio_finish(aio, result, 0);
 	}
 	return;
 }
@@ -770,19 +775,21 @@ mqtt_pipe_start(void *arg)
 	s->disconnect_code = SUCCESS;
 	s->dis_prop        = NULL;
 	s->connected       = true;
-	p->busy			   = false;
+	p->busy            = false;
+	nni_cv_wake1(&s->send_ready);
 
 	if ((c = nni_list_first(&s->send_queue)) != NULL) {
+		nni_aio *aio = c->saio;
 		nni_list_remove(&s->send_queue, c);
+		c->saio = NULL;
 #ifdef NNG_ENABLE_STATS
-		if (nni_aio_get_msg(c->saio) != NULL) {
+		if (nni_aio_get_msg(aio) != NULL) {
 			nni_stat_dec(&s->msg_bytes_cached,
-			    nng_msg_len(nni_aio_get_msg(c->saio)));
+			    nng_msg_len(nni_aio_get_msg(aio)));
 		}
 #endif
 		nni_pipe_recv(p->pipe, &p->recv_aio);
-		mqtt_send_msg(c->saio, c, s);
-		c->saio = NULL;
+		mqtt_send_msg(aio, s);
 		nni_sleep_aio(s->retry, &p->time_aio);
 		return (0);
 	}
@@ -1018,27 +1025,30 @@ mqtt_send_cb(void *arg)
 		nni_pipe_close(p->pipe);
 		return;
 	}
-	if (nni_atomic_get_bool(&s->closed) ||
+	nni_mtx_lock(&s->mtx);
+	if (s->mqtt_pipe != p || nni_atomic_get_bool(&s->closed) ||
 	    nni_atomic_get_bool(&p->closed)) {
 		// This occurs if the mqtt_pipe_close has been called.
 		// In that case we don't want any more processing.
+		nni_mtx_unlock(&s->mtx);
 		return;
 	}
-	nni_mtx_lock(&s->mtx);
-	p->busy     = false;
+	p->busy = false;
+	nni_cv_wake1(&s->send_ready);
 
 	// Check cached ctx in nni_list first
 	// these ctxs are triggered before the pipe is established
 	if ((c = nni_list_first(&s->send_queue)) != NULL) {
+		nni_aio *aio = c->saio;
 		log_debug("resend cached ctx");
 		nni_list_remove(&s->send_queue, c);
-#ifdef NNG_ENABLE_STATS
-		if (nni_aio_get_msg(c->saio) != NULL)
-			nni_stat_dec(&s->msg_bytes_cached,
-			    nng_msg_len(nni_aio_get_msg(c->saio)));
-#endif
-		mqtt_send_msg(c->saio, c, s);
 		c->saio = NULL;
+#ifdef NNG_ENABLE_STATS
+		if (nni_aio_get_msg(aio) != NULL)
+			nni_stat_dec(&s->msg_bytes_cached,
+			    nng_msg_len(nni_aio_get_msg(aio)));
+#endif
+		mqtt_send_msg(aio, s);
 		return;
 	}
 
@@ -1050,7 +1060,6 @@ mqtt_send_cb(void *arg)
 		return;
 	}
 
-	p->busy = false;
 	nni_mtx_unlock(&s->mtx);
 	return;
 }
@@ -1479,7 +1488,7 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 	nni_mqtt_proto_data *proto_data;
 
 	nni_mtx_lock(&s->mtx);
-	// deal with canceld QoS msg
+	// A disconnected send on the same context has a separate owner.
 	proto_data = nni_aio_get_prov_data(aio);
 	if (proto_data) {
 		uint8_t type = proto_data->fixed_header.common.packet_type;
@@ -1490,7 +1499,7 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 		else if (type == NNG_MQTT_UNSUBSCRIBE)
 			packet_id = proto_data->var_header.unsubscribe.packet_id;
 		taio = nni_id_get(&s->sent_unack, packet_id);
-		if (taio != NULL) {
+		if (taio == aio) {
 			log_warn("Warning : aio %p QoS action of msg %d is canceled due to "
 							"timeout!", taio,  packet_id);
 			if (nni_id_remove(&s->sent_unack, packet_id) != 0)
@@ -1524,37 +1533,12 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 			nni_msg_free(tmsg);
 			nni_aio_set_msg(taio, NULL);
 			nni_aio_set_prov_data(taio, NULL);
-		}
-		if (taio == aio)
 			nni_aio_finish_error(aio, NNG_ECANCELED);
-		else
-			log_error("canceling wrong aio!");
-	} else {
-		log_error("canceling failed!");
-	}
-
-	if (nni_aio_list_active(aio)) {
-		nni_aio_list_remove(aio);
+		} else if (taio != NULL) {
+			log_warn("canceling wrong aio!");
+		}
 	}
 	nni_mtx_unlock(&s->mtx);
-}
-
-static void
-mqtt_ctx_cancel_send(nni_aio *aio, void *arg, int rv)
-{
-	mqtt_ctx_t          *ctx = arg;
-	mqtt_sock_t         *s   = ctx->mqtt_sock;
-
-	log_debug("canceling aio %p", aio);
-	nni_mtx_lock(&s->mtx);
-	if (nni_list_active(&s->send_queue, ctx)) {
-		// shall never reach here in bridge mode
-		nni_list_remove(&s->send_queue, ctx);
-		nni_list_node_remove(&ctx->sqnode);
-	}
-	ctx->saio = NULL;
-	nni_mtx_unlock(&s->mtx);
-	mqtt_cancel_send(aio, s, rv);
 }
 
 static void
@@ -1706,7 +1690,7 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 		return;
 	}
-	mqtt_send_msg(aio, ctx, s);
+	mqtt_send_msg(aio, s);
 	return;
 }
 
@@ -1886,4 +1870,47 @@ int
 nng_mqttv5_client_open(nng_socket *sock)
 {
 	return (nni_proto_open(sock, &mqttv5_proto));
+}
+
+int
+nng_mqtt_client_send_qos0(nng_socket socket, nng_msg *msg)
+{
+	nni_sock *sock;
+	int rv;
+	if (msg == NULL || nni_msg_get_proto_data(msg) == NULL ||
+	    nni_mqtt_msg_get_packet_type(msg) != NNG_MQTT_PUBLISH ||
+	    nni_mqtt_msg_get_publish_qos(msg) != 0) {
+		return NNG_EINVAL;
+	}
+	if ((rv = nni_sock_find(&sock, socket.id)) != 0) {
+		return rv;
+	}
+	if (nni_sock_proto_ops(sock)->sock_send != mqtt_sock_send) {
+		nni_sock_rele(sock);
+		return NNG_ENOTSUP;
+	}
+	mqtt_sock_t *s = nni_sock_proto_data(sock);
+	rv = s->mqtt_ver == MQTT_PROTOCOL_VERSION_v311 ?
+	    nni_mqtt_msg_encode(msg) : nni_mqttv5_msg_encode(msg);
+	if (rv != MQTT_SUCCESS) {
+		nni_sock_rele(sock);
+		return NNG_EPROTO;
+	}
+
+	nni_mtx_lock(&s->mtx);
+	while (!nni_atomic_get_bool(&s->closed) &&
+	    (s->mqtt_pipe == NULL || nni_atomic_get_bool(&s->mqtt_pipe->closed) ||
+	        nni_pipe_is_closed(s->mqtt_pipe->pipe) || s->mqtt_pipe->busy)) {
+		nni_cv_wait(&s->send_ready);
+	}
+	if (nni_atomic_get_bool(&s->closed)) {
+		rv = NNG_ECLOSED;
+	} else {
+		nni_msg_set_timestamp(msg, nni_clock());
+		mqtt_pipe_send_msg(s->mqtt_pipe, msg);
+		rv = 0;
+	}
+	nni_mtx_unlock(&s->mtx);
+	nni_sock_rele(sock);
+	return rv;
 }

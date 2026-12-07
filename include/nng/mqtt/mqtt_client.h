@@ -554,6 +554,14 @@ NNG_DECL property_type_enum mqtt_property_get_value_type(uint8_t prop_id);
 NNG_DECL property_data *mqtt_property_get_value(property *prop, uint8_t prop_id);
 NNG_DECL void      mqtt_property_append(property *prop_list, property *last);
 
+// Wait for the TCP MQTT client's transport to be ready for a QoS 0 PUBLISH.
+// Use a message from nng_mqtt_msg_alloc(). Success transfers ownership to
+// the transport. On error the caller owns the message. When discarding a
+// PUBLISH built with the topic/payload setters, free its copied buffers with
+// nng_mqtt_msg_free_publish_buf() before nng_msg_free(), even on early errors.
+// Closing the socket wakes waiting senders with NNG_ECLOSED.
+NNG_DECL int nng_mqtt_client_send_qos0(nng_socket, nng_msg *);
+
 // Note that MQTT sockets can be connected to at most a single server.
 // Creating the client does not connect it.
 NNG_DECL int nng_mqtt_client_open(nng_socket *);
