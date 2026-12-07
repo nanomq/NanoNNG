@@ -202,6 +202,7 @@ wstran_pipe_qos_send_cb(void *arg)
 		nni_msg *msg;
 		log_warn(" send aio error %s", nng_strerror(rv));
 		nni_mtx_lock(&p->mtx);
+		p->qsaio_cmd = 0;
 		if ((msg = nni_aio_get_msg(p->qsaio)) != NULL) {
 			nni_msg_free(msg);
 			nni_aio_set_msg(p->qsaio, NULL);
@@ -236,6 +237,34 @@ wstran_pipe_qos_send_cb(void *arg)
 	return;
 }
 
+// Caller holds p->mtx. qsaio_cmd tracks the active ACK through its callback.
+static void
+wstran_pipe_submit_ack(ws_pipe *p, nni_msg *ack)
+{
+	if (p->qsaio_cmd == 0) {
+		wstran_pipe_qos_send(p, ack);
+		return;
+	}
+	if (nni_lmq_full(&p->rslmq)) {
+		size_t cap = nni_lmq_cap(&p->rslmq);
+		if (cap <= NANO_MAX_QOS_PACKET) {
+			if (nni_lmq_resize(&p->rslmq, cap * 2) != 0) {
+				log_warn("QoS Ack msg lost!");
+				nni_msg_free(ack);
+				return;
+			}
+		} else {
+			nni_msg *old;
+			(void) nni_lmq_get(&p->rslmq, &old);
+			log_warn("QoS Ack msg lost!");
+			nni_msg_free(old);
+		}
+	}
+	if (nni_lmq_put(&p->rslmq, ack) != 0) {
+		nni_msg_free(ack);
+	}
+}
+
 static void
 wstran_pipe_recv_cb(void *arg)
 {
@@ -248,6 +277,7 @@ wstran_pipe_recv_cb(void *arg)
 	uint64_t len = 0;
 	nni_msg *smsg = NULL, *msg = NULL, *conn_msg = NULL;
 	nni_msg **msg_vec = NULL;
+	size_t    ack_count = 0;
 	nni_aio *raio = p->rxaio;
 	nni_aio *uaio = NULL;
 
@@ -399,14 +429,21 @@ wstran_pipe_recv_cb(void *arg)
 			break;
 		}
 
+		// The split point and body length have already been validated.
+		// Allocate the final body size and copy the packet just once.
 		nni_msg *new;
-		if ((rv = nni_msg_alloc(&new, 0)) != 0) {
+		if ((rv = nni_msg_alloc(&new, (size_t) len)) != 0) {
 			p->err_code = SERVER_UNAVAILABLE;
 			goto reset;
 		}
 		p->count++;
-		// parse fixed header (safe because pkt_len bytes are present)
-		ws_msg_adaptor(baseptr + index, new);
+		if ((rv = nni_msg_header_append(new, baseptr + index, pos)) != 0) {
+			nni_msg_free(new);
+			p->err_code = SERVER_UNAVAILABLE;
+			goto reset;
+		}
+		memcpy(nni_msg_body(new), baseptr + index + pos, (size_t) len);
+		nni_msg_set_cmd_type(new, baseptr[index] & 0xf0);
 		nni_msg_set_conn_param(new, p->ws_param);
 		// Filter terminal ACKs before they consume a reserved delivery slot.
 		uint8_t cmd = nni_msg_cmd_type(new);
@@ -524,9 +561,8 @@ done:
 		goto reset;
 	}
 	for (size_t i = 0; i < cvector_size(msg_vec); i++) {
-		bool     ack  = false;
 		nni_msg  *vmsg = msg_vec[i];
-		// Secure delivery before generating this packet's QoS response.
+		// Transfer this packet to its provisional receive slot.
 		if (smsg == NULL) {
 			smsg = vmsg;
 		} else if ((rv = nni_lmq_put(&p->recvlmq, vmsg)) != 0) {
@@ -577,7 +613,6 @@ done:
 					p->err_code = PROTOCOL_ERROR;
 					goto skip;
 				}
-				ack = true;
 			}
 		} else if (cmd == CMD_PUBREC) {
 			if ((rv = nni_mqtt_pubres_decode(vmsg, &packet_id, &reason_code, &prop,
@@ -587,7 +622,6 @@ done:
 				goto skip;
 			}
 			ack_cmd = CMD_PUBREL;
-			ack     = true;
 		} else if (cmd == CMD_PUBREL) {
 			if ((rv = nni_mqtt_pubres_decode(vmsg, &packet_id, &reason_code, &prop,
 			        p->ws_param->pro_ver)) != 0) {
@@ -596,7 +630,6 @@ done:
 				goto skip;
 			}
 			ack_cmd = CMD_PUBCOMP;
-			ack     = true;
 		} else if (cmd == CMD_UNSUBSCRIBE) {
 			// extract sub id
 			// Remove Subid RAP Topic stored
@@ -617,54 +650,28 @@ done:
 			}
 		}
 
-		if (ack == true) {
-			// alloc a msg here costs memory. However we must do it for the
-			// sake of compatibility with nng.
+		if (ack_cmd != 0) {
 			nni_msg *qmsg;
-			if ((rv = nni_msg_alloc(&qmsg, 0)) != 0) {
+			bool id_only = reason_code == 0 && prop == NULL;
+			if ((rv = nni_msg_alloc(&qmsg, id_only ? 2 : 0)) != 0) {
 				property_free(prop);
-				prop = NULL;
-				ack = false;
 				log_error("ERROR: OOM in WebSocket");
 				p->err_code = SERVER_UNAVAILABLE;
 				goto reset;
 			}
-			// TODO set reason code or property here if necessary
 			nni_msg_set_cmd_type(qmsg, ack_cmd);
-			nni_mqtt_msgack_encode(qmsg, packet_id, reason_code,
-			    prop, p->ws_param->pro_ver);
-			// Encoding copies the properties; it does not take ownership.
-			property_free(prop);
-			prop = NULL;
-			nni_mqtt_pubres_header_encode(qmsg, ack_cmd);
-			if (!nni_aio_busy(p->qsaio)) {
-				wstran_pipe_qos_send(p, qmsg);
+			if (id_only) {
+				uint8_t *body = nni_msg_body(qmsg);
+				NNI_PUT16(body, packet_id);
 			} else {
-				if (nni_lmq_full(&p->rslmq)) {
-					// Make space for the new message.
-					if (nni_lmq_cap(&p->rslmq) <= NANO_MAX_QOS_PACKET) {
-						if (nni_lmq_resize(&p->rslmq,
-						        nni_lmq_cap(&p->rslmq) * 2) == 0) {
-							if (nni_lmq_put(&p->rslmq, qmsg) != 0)
-								nni_msg_free(qmsg);
-						} else {
-							log_warn("QoS Ack msg lost!");
-							nni_msg_free(qmsg);
-						}
-					} else {
-						nni_msg *old;
-						(void) nni_lmq_get(&p->rslmq, &old);
-						log_warn("QoS Ack msg lost!");
-						nni_msg_free(old);
-						if (nni_lmq_put(&p->rslmq, qmsg) != 0)
-							nni_msg_free(qmsg);
-					}
-				} else {
-					if (nni_lmq_put(&p->rslmq, qmsg) != 0)
-						nni_msg_free(qmsg);
-				}
+				nni_mqtt_msgack_encode(qmsg, packet_id, reason_code,
+				    prop, p->ws_param->pro_ver);
+				property_free(prop);
 			}
-			ack = false;
+			nni_mqtt_pubres_header_encode(qmsg, ack_cmd);
+			// Reuse the processed vector slots for ACKs. On failure reset
+			// frees these alongside the unprocessed inbound packets.
+			msg_vec[ack_count++] = qmsg;
 		}
 	}
 
@@ -690,14 +697,13 @@ skip:
 	}
 	nni_aio_set_output(uaio, 0, p);
 	nni_aio_finish(uaio, p->err_code, 0);
-	nni_mtx_unlock(&p->mtx);
-	if (msg_vec) {
-		for (size_t i = 0; i < cvector_size(msg_vec); i++) {
-			if (msg_vec[i] != NULL)
-				nni_msg_free(msg_vec[i]);
-		}
-		cvector_free(msg_vec);
+	// The first packet is handed off and the rest are committed to
+	// recvlmq. It drains before another batch can enter this callback.
+	for (size_t i = 0; i < ack_count; i++) {
+		wstran_pipe_submit_ack(p, msg_vec[i]);
 	}
+	nni_mtx_unlock(&p->mtx);
+	cvector_free(msg_vec);
 	return;
 reset:
 	p->gotrxhead  = 0;
