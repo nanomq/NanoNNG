@@ -112,11 +112,12 @@ test_rejected_connack_fails_negotiation(void)
 }
 
 static nng_msg *
-qos0_publish(uint8_t payload)
+publish_msg(uint8_t qos, uint8_t payload)
 {
 	nng_msg *msg;
 	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
 	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PUBLISH);
+	nng_mqtt_msg_set_publish_qos(msg, qos);
 	NUTS_PASS(nng_mqtt_msg_set_publish_topic(msg, "out/test"));
 	NUTS_PASS(nng_mqtt_msg_set_publish_payload(msg, &payload, 1));
 	return msg;
@@ -126,7 +127,7 @@ static void
 test_qos0_send_rejects_invalid_arguments(void)
 {
 	nng_socket sock;
-	nng_msg   *msg = qos0_publish(1);
+	nng_msg   *msg = publish_msg(0, 1);
 
 #ifdef NNG_HAVE_PAIR1
 	NUTS_OPEN(sock);
@@ -181,7 +182,7 @@ test_qos0_send_wakes_on_close(void)
 	NUTS_PASS(nng_mqtt_client_open(&sock));
 	for (unsigned i = 0; i < 2; i++) {
 		senders[i].sock = sock;
-		senders[i].msg  = qos0_publish((uint8_t) i);
+		senders[i].msg  = publish_msg(0, (uint8_t) i);
 		NUTS_PASS(nng_atomic_alloc(&senders[i].state));
 		nng_atomic_set(senders[i].state, 0);
 		NUTS_PASS(nng_thread_create(
@@ -224,6 +225,15 @@ read_exact(nng_stream *stream, nng_aio *aio, uint8_t *buf, size_t len)
 }
 
 static void
+read_connect(connack_server *server, nng_aio *wire)
+{
+	uint8_t buf[128];
+	read_exact(server->stream, wire, buf, 2);
+	NUTS_ASSERT(buf[0] == 0x10 && buf[1] < sizeof(buf));
+	read_exact(server->stream, wire, buf, buf[1]);
+}
+
+static void
 test_qos0_sends_in_order_after_connect(void)
 {
 	connack_server server = { .connack = { 0x20, 0x02, 0, 0 } };
@@ -237,7 +247,7 @@ test_qos0_sends_in_order_after_connect(void)
 
 	connack_server_open(&server);
 	sender.sock = server.socket;
-	sender.msg  = qos0_publish(0);
+	sender.msg  = publish_msg(0, 0);
 	NUTS_PASS(nng_atomic_alloc(&sender.state));
 	nng_atomic_set(sender.state, 0);
 	NUTS_PASS(nng_thread_create(&thread, send_while_disconnected, &sender));
@@ -249,15 +259,13 @@ test_qos0_sends_in_order_after_connect(void)
 	nng_atomic_free(sender.state);
 	for (uint8_t i = 1; i < 3; i++) {
 		NUTS_PASS(nng_mqtt_client_send_qos0(
-		    server.socket, qos0_publish(i)));
+		    server.socket, publish_msg(0, i)));
 	}
 
 	nng_aio_wait(server.accept_aio);
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
 	nng_aio_set_timeout(aio, 2000);
-	read_exact(server.stream, aio, buf, 2);
-	NUTS_ASSERT(buf[0] == 0x10 && buf[1] < sizeof(buf));
-	read_exact(server.stream, aio, buf, buf[1]);
+	read_connect(&server, aio);
 	for (uint8_t i = 0; i < 3; i++) {
 		publish[sizeof(publish) - 1] = i;
 		read_exact(server.stream, aio, buf, sizeof(publish));
@@ -265,6 +273,89 @@ test_qos0_sends_in_order_after_connect(void)
 	}
 	nng_aio_free(aio);
 	connack_server_close(&server);
+}
+
+static void
+wake_on_disconnect(nng_pipe pipe, nng_pipe_ev ev, void *arg)
+{
+	(void) pipe;
+	(void) ev;
+	nng_aio_cancel(arg);
+}
+
+static void
+test_qos1_timeout_preserves_queued_send(void)
+{
+	connack_server server = { .connack = { 0x20, 0x02, 0, 0 } };
+	nng_aio *unacked, *queued, *wire;
+	uint8_t publish[15]; // Header, "out/test", packet ID and one payload byte.
+	uint8_t ack[] = { 0x40, 2, 0, 0 };
+	int rv;
+
+	connack_server_open(&server);
+	NUTS_PASS(nng_aio_alloc(&unacked, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&queued, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(wire, 3000);
+	NUTS_PASS(nng_dialer_set_ms(server.dialer, NNG_OPT_RECONNMINT, 20));
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	nng_aio_wait(server.accept_aio);
+	read_connect(&server, wire);
+
+	nng_aio_set_timeout(unacked, 1500);
+	nng_aio_set_msg(unacked, publish_msg(1, 'A'));
+	nng_send_aio(server.socket, unacked);
+	read_exact(server.stream, wire, publish, sizeof(publish));
+	NUTS_ASSERT(publish[0] == 0x32 && publish[14] == 'A');
+	NUTS_PASS(nng_pipe_notify(server.socket, NNG_PIPE_EV_REM_POST,
+	    wake_on_disconnect, wire));
+	nng_sleep_aio(3000, wire);
+	nng_stream_close(server.stream);
+	nng_aio_wait(wire);
+	NUTS_ASSERT(nng_aio_result(wire) == NNG_ECANCELED);
+	NUTS_PASS(nng_pipe_notify(server.socket, NNG_PIPE_EV_REM_POST, NULL, NULL));
+	nng_stream_free(server.stream);
+	server.stream = NULL;
+	NUTS_ASSERT(nng_aio_busy(unacked));
+
+	// No second CONNACK until A has timed out while B shares its context.
+	nng_aio_set_timeout(queued, 1000);
+	nng_aio_set_msg(queued, publish_msg(1, 'B'));
+	nng_send_aio(server.socket, queued);
+	uint64_t deadline = nuts_clock() + 3000;
+	while (nng_aio_busy(unacked) && nuts_clock() < deadline) {
+		NUTS_SLEEP(1);
+	}
+	NUTS_ASSERT(!nng_aio_busy(unacked));
+	NUTS_TRUE(nng_aio_result(unacked) == NNG_ECANCELED);
+	NUTS_ASSERT(nng_aio_busy(queued));
+
+	nng_aio_set_timeout(server.accept_aio, 3000);
+	nng_stream_listener_accept(server.listener, server.accept_aio);
+	nng_aio_wait(server.accept_aio);
+	NUTS_ASSERT(nng_aio_result(server.accept_aio) == 0 && server.stream != NULL);
+	read_connect(&server, wire);
+	NUTS_CASE("queued B is published after reconnect without another send");
+	rv = nuts_stream_wait(nuts_stream_recv_start(
+	    server.stream, publish, sizeof(publish)));
+	NUTS_PASS(rv);
+	if (rv != 0) {
+		goto done;
+	}
+	NUTS_ASSERT(publish[0] == 0x32 && publish[14] == 'B');
+	ack[2] = publish[12];
+	ack[3] = publish[13];
+	NUTS_PASS(nuts_stream_wait(
+	    nuts_stream_send_start(server.stream, ack, sizeof(ack))));
+	nng_aio_wait(queued);
+	NUTS_PASS(nng_aio_result(queued));
+
+done:
+	connack_server_close(&server);
+	nng_msg_free(nng_aio_get_msg(queued));
+	nng_aio_free(unacked);
+	nng_aio_free(queued);
+	nng_aio_free(wire);
 }
 
 NUTS_TESTS = {
@@ -275,5 +366,7 @@ NUTS_TESTS = {
 	{ "QoS 0 send wakes on close", test_qos0_send_wakes_on_close },
 	{ "QoS 0 sends in order after connect",
 	    test_qos0_sends_in_order_after_connect },
+	{ "QoS 1 timeout preserves an offline queued send",
+	    test_qos1_timeout_preserves_queued_send },
 	{ NULL, NULL },
 };
