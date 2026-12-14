@@ -18,6 +18,7 @@
 #include "nng/exchange/exchange.h"
 #include "nng/exchange/exchange_client.h"
 #include "nng/exchange/stream/stream.h"
+#include "nng/exchange/stream/raw_stream.h"
 #include "supplemental/mqtt/mqtt_msg.h"
 #include "nng/protocol/reqrep0/rep.h"
 #if defined(SUPP_PARQUET)
@@ -554,7 +555,34 @@ fuzz_search_result_cat(nng_msg **msgs, uint32_t count, uint8_t type,
 	return decoded;
 }
 
-/* A query owns deep copies, so a concurrent flush may release the ringbus. */
+/* Called under s->mtx, which also serializes enqueue and drain. Keep the
+ * references while the caller processes the records outside the lock. */
+static int
+exchange_snapshot_locked(exchange_sock_t *s, uint64_t start, uint64_t end,
+    uint32_t *count, nng_msg ***msgs)
+{
+	int rv;
+	if (s->ex_node == NULL || s->ex_node->ex->rb_count != 1) {
+		return NNG_ESTATE;
+	}
+	if (start == end) {
+		*count = 1;
+		rv = exchange_client_get_msgs_by_key(s, start, 1, msgs);
+		if (rv == 0) {
+			nni_msg_set_untyped_data((*msgs)[0], (void *) (uintptr_t) start);
+		}
+	} else {
+		rv = exchange_client_get_msgs_fuzz(s, start, end, count, msgs);
+	}
+	if (rv == 0) {
+		for (uint32_t i = 0; i < *count; i++) {
+			nni_msg_clone((*msgs)[i]);
+		}
+	}
+	return rv;
+}
+
+/* Release the snapshot references even when a codec fails. */
 static void
 query_msgs_free(nng_msg **msgs, uint32_t count)
 {
@@ -564,11 +592,51 @@ query_msgs_free(nng_msg **msgs, uint32_t count)
 }
 
 static int
+query_prepare_messages(nng_msg **msgs, uint32_t count, uint8_t type)
+{
+	/* Broker messages already have a payload pointer and are read-only.
+	 * Lazy MQTT decode modifies the message, so give it a private wire
+	 * copy before a concurrent drain can start decoding the original. */
+	for (uint32_t i = 0; i < count; i++) {
+		nng_msg *src = msgs[i];
+		uint32_t len;
+		if (nng_msg_payload_ptr(src) != NULL ||
+		    (type == RAW_STREAM_ID &&
+		        nng_mqtt_msg_get_publish_payload(src, &len) != NULL)) {
+			continue;
+		}
+		nng_msg *copy;
+		if (nng_msg_alloc(&copy, 0) != 0) {
+			return NNG_ENOMEM;
+		}
+		if (nng_msg_header_append(copy, nng_msg_header(src),
+		        nng_msg_header_len(src)) != 0 ||
+		    nng_msg_append(copy, nng_msg_body(src), nng_msg_len(src)) != 0) {
+			nng_msg_free(copy);
+			return NNG_ENOMEM;
+		}
+		nng_msg_set_cmd_type(copy, nng_msg_get_cmd_type(src));
+		nng_msg_set_timestamp(copy, nng_msg_get_timestamp(src));
+		msgs[i] = copy;
+		nng_msg_free(src);
+	}
+	return 0;
+}
+
+static int
 query_snapshot(exchange_sock_t *s, uint64_t start, uint64_t end,
     uint32_t *count, nng_msg ***msgs)
 {
-	return ringBuffer_search_msgs_fuzz_snapshot(
-	    s->ex_node->ex->rbs[0], start, end, count, msgs);
+	nni_mtx_lock(&s->mtx);
+	int rv = exchange_snapshot_locked(s, start, end, count, msgs);
+	if (rv == 0 &&
+	    (rv = query_prepare_messages(*msgs, *count, s->ex_node->ex->streamType)) != 0) {
+		query_msgs_free(*msgs, *count);
+		*msgs = NULL;
+		*count = 0;
+	}
+	nni_mtx_unlock(&s->mtx);
+	return rv;
 }
 
 static int
@@ -636,16 +704,13 @@ query_send_sync(exchange_sock_t *s, struct cmd_data *cmd, int rc[2])
 		}
 		stream_decoded_data_free(decoded);
 	} else {
-		rc[1] = EXCHANGE_ERR_NONE;
+		rc[1] = rb_status == NNG_ENOMEM ? EXCHANGE_ERR_RB_DECODE : EXCHANGE_ERR_NONE;
 	}
 	if (nng_sendmsg(*s->pair0_sock, reply, 0) != 0) nng_msg_free(reply);
 }
 
 static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int rc[2])
 {
-	uint32_t count = 0;
-	int ret = 0;
-	nng_msg **msgList = NULL;
 	struct stream_decoded_data *ringbus_decoded_data = NULL;
 
 #if defined(SUPP_PARQUET)
@@ -718,7 +783,9 @@ static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int 
 	}
 #endif
 
-	ret = query_snapshot(s, cmd_data->start_key, cmd_data->end_key, &count, &msgList);
+	uint32_t count = 0;
+	nng_msg **msgList = NULL;
+	int ret = query_snapshot(s, cmd_data->start_key, cmd_data->end_key, &count, &msgList);
 	if (ret == 0 && count != 0 && msgList != NULL) {
 		ringbus_decoded_data = fuzz_search_result_cat(msgList, count, s->ex_node->ex->streamType, cmd_data);
 		if (ringbus_decoded_data == NULL) {
@@ -727,7 +794,7 @@ static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int 
 		}
 		query_msgs_free(msgList, count);
 	} else {
-		rc[1] = EXCHANGE_ERR_NONE;
+		rc[1] = ret == NNG_ENOMEM ? EXCHANGE_ERR_RB_DECODE : EXCHANGE_ERR_NONE;
 		log_warn("ringbus failed! count: %d", count);
 	}
 
@@ -950,59 +1017,48 @@ exchange_sock_close(void *arg)
 	return;
 }
 
-/* Check if the msg is already in rbmsgmap, if not, add it to rbmsgmap */
+/* The socket mutex serializes changes to the ring and its index. */
 static inline int
 exchange_client_handle_msg(exchange_node_t *ex_node, nni_msg *msg, nni_aio *aio)
 {
-	int ret = 0;
-	uint64_t key;
-	nni_msg *tmsg = NULL;
-
-	key  = nni_msg_get_timestamp(msg);
+	nni_id_map *index = &ex_node->sock->rbmsgmap;
+	uint64_t key = nni_msg_get_timestamp(msg);
 	nni_aio_set_prov_data(aio, NULL);
 
-	tmsg = nni_id_get(&ex_node->sock->rbmsgmap, key);
-	if (tmsg != NULL) {
-		log_error("[***]msg already in rbmsgmap, overwirte is not allowed");
-		log_debug("[%s]msg already in rbmsgmap, overwirte is not allowed", ex_node->ex->topic);
+	if (ex_node->ex->rb_count != 1 || nni_id_get(index, key) != NULL) {
+		log_error("Exchange requires a single ring and unique message keys");
 		return -1;
 	}
 
-	// Currently only allow single ringbus
-	if (ex_node->ex->rb_count == 1)
-		ret = nni_id_set(&ex_node->sock->rbmsgmap, key, msg);
-	else
-		ret = NNG_EINVAL;
-	if (ret != 0) {
-		log_error("[***]rbmsgmap set failed");
-		log_debug("[%s]rbmsgmap set failed", ex_node->ex->topic);
+	ringBuffer_t *rb = ex_node->ex->rbs[0];
+	nni_id_map next_batch;
+	nni_id_map *dest = index;
+	if (rb->size == rb->cap && rb->fullOp != RB_FULL_NONE) {
+		/* Every rollover removes the entire old batch. Reserve the new
+		 * index entry before enqueue takes ownership of the message. */
+		nni_id_map_init(&next_batch, 0, 0, true);
+		dest = &next_batch;
+	}
+	if (nni_id_set(dest, key, msg) != 0) {
+		log_error("Failed to index exchange message");
 		return -1;
 	}
 
-	ret = exchange_handle_msg(ex_node->ex, key, msg, aio);
-	if (ret != 0) {
-		log_error("[***]exchange_handle_msg failed!\n");
-		log_debug("[%s]exchange_handle_msg failed!\n", ex_node->ex->topic);
-		/* Enqueue failed, so the caller still owns msg. Drop our tentative
-		 * index entry before returning it through the failed send AIO. */
-		nni_id_remove(&ex_node->sock->rbmsgmap, key);
-		return -1;
-	}
-	nng_msg **msgs = nng_aio_get_prov_data(aio);
-	if (msgs != NULL) {
-		/* Clean up rbmsgmap */
-		nng_msg *tmsg = nng_aio_get_msg(aio);
-		int *msgs_lenp = (int *)nng_msg_get_proto_data(tmsg);
-		if (msgs_lenp != NULL) {
-			for (int i = 0; i < *msgs_lenp; i++) {
-				if (msgs[i] != NULL) {
-					uint64_t tkey = nni_msg_get_timestamp(msgs[i]);
-					nni_id_remove(&ex_node->sock->rbmsgmap, tkey);
-				}
-			}
+	int rv = exchange_handle_msg(ex_node->ex, key, msg, aio);
+	if (dest == &next_batch) {
+		if (rv == 0 || rb->size == 0) {
+			/* Some persistence failures also empty the ring. */
+			nni_id_map_fini(index);
+			*index = next_batch;
+		} else {
+			nni_id_map_fini(&next_batch);
 		}
 	}
-
+	if (rv != 0) {
+		nni_id_remove(index, key);
+		log_error("Failed to enqueue exchange message");
+		return -1;
+	}
 	return 0;
 }
 
@@ -1148,25 +1204,23 @@ exchange_sock_recv(void *arg, nni_aio *aio)
 				nni_aio_finish_error(aio, NNG_EINVAL);
 				return;
 			}
-		} else if (tss[2] == 1
-#if defined(SUPP_STREAM_PLUGIN)
-		    || tss[2] == 3
-#endif
-		) {
+		} else if (tss[2] == NNG_EXCHANGE_RECV_SNAPSHOT) {
+			if (exchange_snapshot_locked(s, tss[0], tss[1], &count, &list) != 0) {
+				nni_mtx_unlock(&s->mtx);
+				nni_aio_finish_error(aio, NNG_EINVAL);
+				return;
+			}
+		} else if (tss[2] == 1 || tss[2] == NNG_EXCHANGE_RECV_DRAIN_CHECKED) {
 			/* clean up and return */
 			/* Only one exchange with one ringBuffer now */
 			nng_mtx_lock(s->ex_node->ex->rbs[0]->ring_lock);
-#if defined(SUPP_STREAM_PLUGIN)
-			/* Shutdown must distinguish a legitimately empty ring from an
-			 * actual receive or storage failure. Preserve legacy behavior
-			 * when the plugin feature is compiled out. */
-			if (tss[2] == 3 && s->ex_node->ex->rbs[0]->size == 0) {
+			if (tss[2] == NNG_EXCHANGE_RECV_DRAIN_CHECKED &&
+			    s->ex_node->ex->rbs[0]->size == 0) {
 				nng_mtx_unlock(s->ex_node->ex->rbs[0]->ring_lock);
 				nni_mtx_unlock(&s->mtx);
 				nni_aio_finish_error(aio, NNG_ENOENT);
 				return;
 			}
-#endif
 			ret = ringBuffer_get_and_clean_msgs(s->ex_node->ex->rbs[0], &count, &list);
 			if (ret != 0) {
 				log_warn("ringBuffer_get_and_clean_msgs failed!");
@@ -1176,6 +1230,7 @@ exchange_sock_recv(void *arg, nni_aio *aio)
 				return;
 			}
 			nng_mtx_unlock(s->ex_node->ex->rbs[0]->ring_lock);
+			nni_id_map_fini(&s->rbmsgmap);
 		} else if (tss[2] == 2) {
 			/* Change MQ fullOp to tss[1] */
 			/* Only one exchange with one ringBuffer now */
@@ -1294,8 +1349,7 @@ exchange_client_get_msgs_by_key(void *arg, uint64_t key, uint32_t count, nng_msg
 	exchange_sock_t *s = arg;
 
 	nni_id_map *rbmsgmap = &s->rbmsgmap;
-	uint32_t key2 = key & 0XFFFFFFFF;
-	tmsg = nni_id_get(rbmsgmap, key2);
+	tmsg = nni_id_get(rbmsgmap, key);
 	if (tmsg == NULL || list == NULL) {
 		log_error("tmsg is NULL or list is NULL\n");
 		return -1;

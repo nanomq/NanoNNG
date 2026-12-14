@@ -689,13 +689,15 @@ struct conf_web_hook {
 	nng_mtx  *ex_mtx; // mutex for saios
 	nng_aio  *ex_aio; // Await flush
 	bool      ex_busy; // Is busy in flush
+#if defined(SUPP_STREAM_PLUGIN)
+	bool      ex_lmq_size_configured; // preserve explicit zero for legacy behavior
+#endif
+#if defined(SUPP_STREAM_PLUGIN) || defined(SUPP_AI_STREAM)
+	bool      ex_flush_failed; // asynchronous archival failure observed
+#endif
 	nng_aio **saios;  // Aios for sending message
 	nng_lmq  *ex_lmq; // Lmq for await flush
 	size_t    ex_lmq_size; // Capacity of ex lmq
-#if defined(SUPP_STREAM_PLUGIN)
-	bool      ex_lmq_size_configured; // preserve explicit zero for legacy behavior
-	bool      ex_flush_failed; // asynchronous archival failure observed
-#endif
 
 	// TODO not support yet
 	conf_tls tls;

@@ -77,7 +77,8 @@ stream_msg_try_decode(nng_msg *m)
 	        cmd != CMD_PUBLISH_V5_RECV)) {
 		return NNG_EINVAL;
 	}
-	if (nni_msg_get_proto_data(m) == NULL &&
+	/* A plain ring message can carry an untyped key, never MQTT state. */
+	if (nni_msg_get_proto_ops(m) == NULL &&
 	    nng_mqtt_msg_proto_data_alloc(m) != 0) {
 		return NNG_ENOMEM;
 	}
@@ -98,7 +99,8 @@ stream_msg_payload(void *msg, uint32_t *out_len)
 		return NULL;
 	}
 	payload = nng_msg_payload_ptr(m);
-	if (payload == NULL) {
+	bool cached = payload != NULL;
+	if (!cached) {
 		if (stream_msg_try_decode(m) != 0) {
 			return NULL;
 		}
@@ -114,7 +116,9 @@ stream_msg_payload(void *msg, uint32_t *out_len)
 		return NULL;
 	}
 	plen = (uint32_t) (len - (ptr - body));
-	nng_msg_set_payload_ptr(m, payload);
+	if (!cached) {
+		nng_msg_set_payload_ptr(m, payload);
+	}
 	if (out_len != NULL) {
 		*out_len = plen;
 	}
@@ -352,7 +356,7 @@ void stream_sys_fini(void)
 	nni_mtx_unlock(&stream_lock);
 }
 
-#ifndef PARQUET_H
+#ifndef SUPP_PARQUET
 parquet_data *parquet_data_alloc(char **schema, parquet_data_packet ***payload_arr,
     uint64_t *ts, uint32_t col_len, uint32_t row_len)
 {

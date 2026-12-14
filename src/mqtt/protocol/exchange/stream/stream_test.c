@@ -9,6 +9,8 @@
 #include "nng/exchange/stream/raw_stream.h"
 #include "nng/mqtt/mqtt_client.h"
 #include "nng/nng.h"
+/* Both public headers can be used together in memory-only Stream builds. */
+#include "nng/supplemental/nanolib/parquet.h"
 #include <nuts.h>
 #include <string.h>
 
@@ -478,6 +480,30 @@ void test_raw_stream_register_unregister(void)
 	stream_sys_fini();
 }
 
+static void
+test_raw_typed_publish(void)
+{
+	nng_msg *msg;
+	uint8_t payload[] = { 'a', 0, 'b' };
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PUBLISH);
+	NUTS_PASS(nng_mqtt_msg_set_publish_topic(msg, "raw/binary"));
+	NUTS_PASS(nng_mqtt_msg_set_publish_payload(msg, payload, sizeof(payload)));
+	NUTS_PASS(nng_mqtt_msg_encode(msg));
+
+	void *msgs[] = { msg };
+	uint64_t key = 42;
+	struct stream_data_in input = { msgs, &key, 1 };
+	parquet_data *data = raw_encode(&input);
+	parquet_data_ret view;
+	NUTS_PASS(parquet_data_view(data, &view));
+	NUTS_ASSERT(view.row_len == 1 && view.col_len == 1);
+	NUTS_ASSERT(view.payload_arr[0][0]->size == sizeof(payload));
+	NUTS_TRUE(memcmp(view.payload_arr[0][0]->data, payload, sizeof(payload)) == 0);
+	parquet_data_free(data);
+	nng_msg_free(msg);
+}
+
 static nng_msg *
 test_make_wire_publish(const char *topic, const char *payload, uint8_t cmd)
 {
@@ -513,6 +539,9 @@ test_stream_msg_payload_v3_and_skip(void)
 	uint8_t *p;
 	nng_msg *m = test_make_wire_publish("t/v3", "hello-v3", CMD_PUBLISH);
 
+	/* A ring key in an untyped message is not an MQTT protocol object. */
+	nng_msg_set_proto_data(m, NULL, (void *) (uintptr_t) 42);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_proto_version(m) == 0);
 	p = stream_msg_payload(m, &plen);
 	NUTS_ASSERT(p != NULL);
 	NUTS_TRUE(plen == 8);
@@ -692,6 +721,7 @@ test_unregister_waits_for_callback(void)
 #endif
 
 NUTS_TESTS = {
+	{ "raw typed MQTT publish", test_raw_typed_publish },
 	{ "payload invalid bounds and decode", test_payload_invalid_bounds_and_decode },
 #if defined(SUPP_STREAM_PLUGIN)
 	{ "unregister waits for callback", test_unregister_waits_for_callback },

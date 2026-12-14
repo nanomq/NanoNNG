@@ -30,7 +30,7 @@ static inline int ringBuffer_get_msgs(ringBuffer_t *rb, unsigned int *count, nng
 	for (i = rb->head; i < rb->size; i++) {
 		i = i % rb->cap;
 		nng_msg *msg = rb->msgs[i].data;
-		nng_msg_set_timestamp(msg, rb->msgs[i].key);
+		nni_msg_set_untyped_data(msg, (void *) (uintptr_t) rb->msgs[i].key);
 
 		newList[j] = msg;
 
@@ -1107,11 +1107,11 @@ int ringBuffer_search_msg_by_key(ringBuffer_t *rb, uint64_t key, nng_msg **msg)
 /*
  * binary search, only for ringbuffer head is 0
  */
-static int ringBuffer_search_msgs_fuzz_impl(ringBuffer_t *rb,
+int ringBuffer_search_msgs_fuzz(ringBuffer_t *rb,
 								uint64_t start,
 								uint64_t end,
 								uint32_t *count,
-								nng_msg ***list, bool snapshot)
+								nng_msg ***list)
 {
 	uint32_t low = 0;
 	uint32_t high = 0;
@@ -1132,12 +1132,6 @@ static int ringBuffer_search_msgs_fuzz_impl(ringBuffer_t *rb,
 	if (start > end ||
 		start > rb->msgs[rb->head + rb->size - 1].key ||
 		end < rb->msgs[rb->head].key) {
-		nng_mtx_unlock(rb->ring_lock);
-		return -1;
-	}
-
-	if (rb->head != 0) {
-		log_error("Ringbuffer head is not 0, can not use binary search\n");
 		nng_mtx_unlock(rb->ring_lock);
 		return -1;
 	}
@@ -1189,60 +1183,21 @@ static int ringBuffer_search_msgs_fuzz_impl(ringBuffer_t *rb,
 		return -1;
 	}
 
-	uint32_t copied = 0;
 	for (uint32_t i = start_index; i <= end_index; i++) {
 		nng_msg *msg = rb->msgs[i].data;
-		if (msg == NULL) goto fail;
-		if (snapshot) {
-			/* Copy only the wire body and header: the generic dup helper
-			 * does not preserve broker metadata or rebase payload_ptr. */
-			nng_msg *copy = NULL;
-			if (nng_msg_alloc(&copy, 0) != 0) goto fail;
-			if (nng_msg_header_append(copy, nng_msg_header(msg),
-			        nng_msg_header_len(msg)) != 0 ||
-			    nng_msg_append(copy, nng_msg_body(msg), nng_msg_len(msg)) != 0) {
-				nng_msg_free(copy);
-				goto fail;
-			}
-			nng_msg_set_cmd_type(copy, nng_msg_get_cmd_type(msg));
-			nng_msg_set_timestamp(copy, rb->msgs[i].key);
-			uintptr_t body = (uintptr_t) nng_msg_body(msg);
-			uintptr_t ptr = (uintptr_t) nng_msg_payload_ptr(msg);
-			if (ptr != 0 && ptr >= body && ptr - body <= nng_msg_len(msg)) {
-				nng_msg_set_payload_ptr(copy,
-				    (uint8_t *) nng_msg_body(copy) + (ptr - body));
-			}
-			newList[copied++] = copy;
-		} else {
-			newList[copied++] = msg;
+		if (msg == NULL) {
+			nng_free(newList, found * sizeof(*newList));
+			nng_mtx_unlock(rb->ring_lock);
+			return -1;
 		}
+		nni_msg_set_untyped_data(msg, (void *) (uintptr_t) rb->msgs[i].key);
+		newList[i - start_index] = msg;
 	}
 
 	*count = found;
 	*list = newList;
 	nng_mtx_unlock(rb->ring_lock);
 	return 0;
-fail:
-	if (snapshot) {
-		for (uint32_t i = 0; i < copied; i++) nng_msg_free(newList[i]);
-	}
-	nng_free(newList, found * sizeof(*newList));
-	nng_mtx_unlock(rb->ring_lock);
-	return -1;
-}
-
-int
-ringBuffer_search_msgs_fuzz(ringBuffer_t *rb, uint64_t start, uint64_t end,
-    uint32_t *count, nng_msg ***list)
-{
-	return ringBuffer_search_msgs_fuzz_impl(rb, start, end, count, list, false);
-}
-
-int
-ringBuffer_search_msgs_fuzz_snapshot(ringBuffer_t *rb, uint64_t start, uint64_t end,
-    uint32_t *count, nng_msg ***list)
-{
-	return ringBuffer_search_msgs_fuzz_impl(rb, start, end, count, list, true);
 }
 
 int ringBuffer_search_msgs_by_key(ringBuffer_t *rb, uint64_t key, uint32_t count, nng_msg ***list)
@@ -1270,13 +1225,10 @@ int ringBuffer_search_msgs_by_key(ringBuffer_t *rb, uint64_t key, uint32_t count
 		i = i % rb->cap;
 		if (rb->msgs[i].key == key) {
 			for (j = 0; j < count; j++) {
-				nng_msg *msg = rb->msgs[i].data;
-
-				if (msg != NULL) {
-					nng_msg_set_timestamp(msg, rb->msgs[i].key);
+				newList[j] = rb->msgs[i].data;
+				if (newList[j] != NULL) {
+					nni_msg_set_untyped_data(newList[j], (void *) (uintptr_t) rb->msgs[i].key);
 				}
-
-				newList[j] = msg;
 
 				i = (i + 1) % rb->cap;
 			}

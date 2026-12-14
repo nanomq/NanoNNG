@@ -9,6 +9,7 @@
 #include <string.h>
 #include "nng/exchange/stream/raw_stream.h"
 #include "nng/exchange/stream/stream.h"
+#include "nng/mqtt/mqtt_client.h"
 
 #if defined(SUPP_PARQUET)
 #include "nng/supplemental/nanolib/parquet.h"
@@ -101,7 +102,10 @@ static struct stream_data_out *output_stream_init(void *data)
 			return NULL;
 		}
 
-		if (input_stream->msgs != NULL) {
+		/* Typed MQTT messages can own a separate payload buffer and have
+		 * no broker command tag. Plain broker messages carry a body view. */
+		payload = nng_mqtt_msg_get_publish_payload(input_stream->msgs[i], &plen);
+		if (payload == NULL) {
 			payload = stream_msg_payload(input_stream->msgs[i], &plen);
 		}
 		output_stream->payload_arr[0][i]->size = plen;
