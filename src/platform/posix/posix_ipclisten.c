@@ -188,7 +188,8 @@ ipc_remove_stale(const char *path)
 	struct sockaddr_un sa;
 	size_t             sz;
 
-	if (path == NULL) {
+	struct stat before;
+	if (path == NULL || lstat(path, &before) != 0 || !S_ISSOCK(before.st_mode)) {
 		return (0);
 	}
 
@@ -210,7 +211,9 @@ ipc_remove_stale(const char *path)
 	// exceptional case, don't worry.
 	(void) fcntl(fd, F_SETFL, O_NONBLOCK);
 	if (connect(fd, (void *) &sa, sizeof(sa)) < 0) {
-		if (errno == ECONNREFUSED) {
+		struct stat after;
+		if (errno == ECONNREFUSED && lstat(path, &after) == 0 &&
+		    before.st_dev == after.st_dev && before.st_ino == after.st_ino) {
 			(void) unlink(path);
 		}
 	}

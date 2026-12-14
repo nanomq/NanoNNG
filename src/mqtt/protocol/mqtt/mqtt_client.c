@@ -1205,9 +1205,7 @@ mqtt_recv_cb(void *arg)
 			    nng_pipe, NNG_OPT_REMADDR, &addr);
 			arr = (uint8_t *) &addr.s_in.sa_addr;
 
-			if (arr == NULL) {
-				log_info("Fail to get IP addr from client pipe!");
-			} else {
+			if (rv == 0 && addr.s_family == NNG_AF_INET) {
 				sprintf(p->cparam->ip_addr_v4,
 				    "%d.%d.%d.%d", arr[0], arr[1], arr[2],
 				    arr[3]);

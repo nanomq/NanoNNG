@@ -1007,6 +1007,7 @@ void
 conf_init(conf *nanomq_conf)
 {
 	nanomq_conf->vin              = NULL;
+	nanomq_conf->uds_dir          = NULL;
 	nanomq_conf->hook_ipc_url     = NULL;
 	nanomq_conf->exchange_ipc_url = NULL;
 	nanomq_conf->cmd_ipc_url      = NULL;
@@ -5004,6 +5005,7 @@ conf_fini(conf *nanomq_conf)
 	nng_strfree(nanomq_conf->conf_file);
 	if (nanomq_conf->vin)
 		nng_strfree(nanomq_conf->vin);
+	nng_strfree(nanomq_conf->uds_dir);
 	nng_strfree(nanomq_conf->hook_ipc_url);
 	nng_strfree(nanomq_conf->cmd_ipc_url);
 	nng_strfree(nanomq_conf->exchange_ipc_url);

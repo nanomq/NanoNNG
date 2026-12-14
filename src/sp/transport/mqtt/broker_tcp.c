@@ -2067,8 +2067,15 @@ tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 	int         rv;
 	nni_sock   *sock = nni_listener_sock(nlistener);
 
-	// Check for invalid URL components.
-	if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
+	// Unix sockets carry MQTT bytes directly, without NNG pair framing.
+	bool    local = strcmp(url->u_scheme, "nmq-unix") == 0;
+	nng_url stream_url = *url;
+	if (local) {
+		if (url->u_path[0] != '/' || url->u_host[0] != '\0') {
+			return (NNG_EADDRINVAL);
+		}
+		stream_url.u_scheme = "ipc";
+	} else if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
 		return (NNG_EADDRINVAL);
 	}
 	if ((url->u_fragment != NULL) || (url->u_userinfo != NULL) ||
@@ -2082,7 +2089,9 @@ tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 
 	if (((rv = nni_aio_alloc(&ep->connaio, tcptran_accept_cb, ep)) != 0) ||
 	    ((rv = nni_aio_alloc(&ep->timeaio, tcptran_timer_cb, ep)) != 0) ||
-	    ((rv = nng_stream_listener_alloc_url(&ep->listener, url)) != 0)) {
+	    ((rv = nng_stream_listener_alloc_url(&ep->listener, &stream_url)) != 0) ||
+	    (local && (rv = nng_stream_listener_set_int(ep->listener,
+	                  NNG_OPT_IPC_PERMISSIONS, 0660)) != 0)) {
 		tcptran_ep_fini(ep);
 		return (rv);
 	}
@@ -2378,6 +2387,14 @@ static nni_sp_tran tcp6__tran_mqtt = {
 	.tran_fini     = tcptran_fini,
 };
 
+static nni_sp_tran unix_tran_mqtt = {
+	.tran_scheme   = "nmq-unix",
+	.tran_listener = &tcptran_listener_ops,
+	.tran_pipe     = &tcptran_pipe_ops,
+	.tran_init     = tcptran_init,
+	.tran_fini     = tcptran_fini,
+};
+
 static nni_sp_tran tcp_tran_mqtt = {
 	.tran_scheme   = "nmq-tcp",
 	.tran_listener = &tcptran_listener_ops,
@@ -2413,6 +2430,7 @@ nmq_mqtt_tcp_register(void)
 void
 nni_nmq_broker_tcp_register(void)
 {
+	nni_sp_tran_register(&unix_tran_mqtt);
 	nni_sp_tran_register(&tcp_tran_mqtt);
 	nni_sp_tran_register(&tcp4_tran_mqtt);
 	nni_sp_tran_register(&tcp6_tran_mqtt);

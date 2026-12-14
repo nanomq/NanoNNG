@@ -651,7 +651,7 @@ nano_pipe_start(void *arg)
 	}
 #endif
 	// Get IPv4 ADDR of client
-	nng_sockaddr addr;
+	nng_sockaddr addr = { 0 };
 	uint8_t     *arr;
 	nng_pipe     nng_pipe;
 	nng_pipe.id = npipe->p_id;
@@ -701,8 +701,10 @@ nano_pipe_start(void *arg)
 		p->conn_param->tls_subject = peer_subject;
 	}
 
-	log_debug("client connected! addr [%s port [%d]\n",
-	    p->conn_param->ip_addr_v4, addr.s_in.sa_port);
+	if (addr.s_family == NNG_AF_INET) {
+		log_debug("client connected! addr [%s] port [%d]\n",
+		    p->conn_param->ip_addr_v4, addr.s_in.sa_port);
+	}
 
 session_keeping:
 	// Clientid should not be NULL since broker will assign one

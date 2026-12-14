@@ -939,6 +939,14 @@ http_server_fini(nni_http_server *s)
 	NNI_FREE_STRUCT(s);
 }
 
+// Unix HTTP servers are identified by socket path, not host and port.
+static const char *
+http_server_address(const nni_url *url)
+{
+	return strcmp(url->u_scheme, "http+unix") == 0 ?
+	    url->u_path : url->u_hostname;
+}
+
 static int
 http_server_init(nni_http_server **serverp, const nni_url *url)
 {
@@ -974,12 +982,15 @@ http_server_init(nni_http_server **serverp, const nni_url *url)
 	// expands empty port numbers to 80 or 443 as appropriate.
 	s->port = atoi(url->u_port);
 
-	if ((s->hostname = nni_strdup(url->u_hostname)) == NULL) {
+	if ((s->hostname = nni_strdup(http_server_address(url))) == NULL) {
 		http_server_fini(s);
 		return (NNG_ENOMEM);
 	}
 
-	if ((rv = nng_stream_listener_alloc_url(&s->listener, &my_url)) != 0) {
+	if ((rv = nng_stream_listener_alloc_url(&s->listener, &my_url)) != 0 ||
+	    (strcmp(scheme, "ipc") == 0 &&
+	        (rv = nng_stream_listener_set_int(s->listener,
+	             NNG_OPT_IPC_PERMISSIONS, 0660)) != 0)) {
 		http_server_fini(s);
 		return (rv);
 	}
@@ -998,7 +1009,7 @@ nni_http_server_init(nni_http_server **serverp, const nni_url *url)
 	nni_mtx_lock(&http_servers_lk);
 	NNI_LIST_FOREACH (&http_servers, s) {
 		if ((!s->closed) && (atoi(url->u_port) == s->port) &&
-		    (strcmp(url->u_hostname, s->hostname) == 0)) {
+		    (strcmp(http_server_address(url), s->hostname) == 0)) {
 			*serverp = s;
 			s->refcnt++;
 			nni_mtx_unlock(&http_servers_lk);

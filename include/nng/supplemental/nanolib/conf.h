@@ -690,6 +690,7 @@ struct conf {
 	char       exec_fname[64];	// binary filename
 	char      *vin;
 	char      *cmd_ipc_url;
+	char      *uds_dir;         // Optional directory for local-only listeners
 	char      *hook_ipc_url;
 	char      *exchange_ipc_url;
 	char      *conf_file;		// config file path

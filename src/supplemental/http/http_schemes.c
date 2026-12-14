@@ -20,6 +20,10 @@ static struct {
 	const char *lower;
 } http_schemes[] = {
 	{
+	    .upper = "http+unix",
+	    .lower = "ipc",
+	},
+	{
 	    .upper = "http",
 	    .lower = "tcp",
 	},

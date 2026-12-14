@@ -1514,18 +1514,26 @@ mqtt_tcptran_dialer_init(void **dp, nng_url *url, nni_dialer *ndialer)
 	nni_sock *       sock = nni_dialer_sock(ndialer);
 	nng_url          myurl;
 
-	// Check for invalid URL components. only one dialer is allowed
-	if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
+	// The MQTT protocol and reconnect loop are shared with TCP. For Unix
+	// endpoints only the underlying byte stream changes.
+	if (url->u_fragment || url->u_userinfo || url->u_query) {
 		return (NNG_EADDRINVAL);
 	}
-	if ((url->u_fragment != NULL) || (url->u_userinfo != NULL) ||
-	    (url->u_query != NULL) || (strlen(url->u_hostname) == 0) ||
-	    (strlen(url->u_port) == 0)) {
-		return (NNG_EADDRINVAL);
-	}
-
-	if ((rv = mqtt_tcptran_url_parse_source(&myurl, &srcsa, url)) != 0) {
-		return (rv);
+	if (strcmp(url->u_scheme, "mqtt-unix") == 0) {
+		if (url->u_path[0] != '/' || url->u_host[0] != '\0') {
+			return (NNG_EADDRINVAL);
+		}
+		myurl          = *url;
+		myurl.u_scheme = "ipc";
+		srcsa.s_family = NNG_AF_UNSPEC;
+	} else {
+		if ((url->u_path[0] && strcmp(url->u_path, "/") != 0) ||
+		    !url->u_hostname[0] || !url->u_port[0]) {
+			return (NNG_EADDRINVAL);
+		}
+		if ((rv = mqtt_tcptran_url_parse_source(&myurl, &srcsa, url)) != 0) {
+			return (rv);
+		}
 	}
 
 	if ((rv = mqtt_tcptran_ep_init(&ep, url, sock)) != 0) {
@@ -1968,6 +1976,14 @@ static nni_sp_listener_ops mqtt_tcptran_listener_ops = {
 	.l_setopt = mqtt_tcptran_listener_setopt,
 };
 
+static nni_sp_tran mqtt_unix_tran = {
+	.tran_scheme   = "mqtt-unix",
+	.tran_dialer   = &mqtt_tcptran_dialer_ops,
+	.tran_pipe     = &mqtt_tcptran_pipe_ops,
+	.tran_init     = mqtt_tcptran_init,
+	.tran_fini     = mqtt_tcptran_fini,
+};
+
 static nni_sp_tran mqtt_tcp_tran = {
 	.tran_scheme   = "mqtt-tcp",
 	.tran_dialer   = &mqtt_tcptran_dialer_ops,
@@ -2006,6 +2022,7 @@ nng_mqtt_tcp_register(void)
 void
 nni_mqtt_tcp_register(void)
 {
+	nni_mqtt_tran_register(&mqtt_unix_tran);
 	nni_mqtt_tran_register(&mqtt_tcp_tran);
 	nni_mqtt_tran_register(&mqtt_tcp4_tran);
 	nni_mqtt_tran_register(&mqtt_tcp6_tran);
