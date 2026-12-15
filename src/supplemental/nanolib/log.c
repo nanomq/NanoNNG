@@ -161,7 +161,7 @@ convert_syslog_level(uint8_t level)
 }
 
 static void
-syslog_callback(log_event *ev)
+format_syslog_msg(log_event *ev, char *buf, size_t size)
 {
 #if (NNG_PLATFORM_WINDOWS || NNG_PLATFORM_DARWIN || NNG_PLATFORM_QNX)
 	int pid = nni_plat_getpid();
@@ -171,22 +171,30 @@ syslog_callback(log_event *ev)
 	pid_t pid = syscall(__NR_gettid);
 #endif
 
-	// Create buffer for the log prefix
-	char buf[256];
-	snprintf(buf, sizeof(buf), "[%i] %-5s %s:%d %s: ", pid,
+	// Keep file and function names out of the caller's format string.
+	int n = snprintf(buf, size, "[%i] %-5s %s:%d %s: ", pid,
 	    level_strings[ev->level], ev->file, ev->line, ev->func);
+	if (n < 0) {
+		buf[0] = '\0';
+	} else if ((size_t) n < size) {
+		// log_log starts a fresh argument list for each callback.
+		vsnprintf(buf + n, size - (size_t) n, ev->fmt, ev->ap);
+	}
+}
 
-	// Concatenate buf and ev->fmt
-	char final_fmt[512]; // Adjust size as needed
-	snprintf(final_fmt, sizeof(final_fmt), "%s%s", buf, ev->fmt);
+static void
+syslog_callback(log_event *ev)
+{
+	char msg[1280];
 
-	vsyslog(ev->level, ev->fmt, ev->ap);
+	format_syslog_msg(ev, msg, sizeof(msg));
+	syslog(convert_syslog_level(ev->level), "%s", msg);
 }
 
 void
 log_add_syslog(const char *log_name, uint8_t level, void *mtx)
 {
-	openlog(log_name, LOG_PID, LOG_DAEMON | convert_syslog_level(level));
+	openlog(log_name, LOG_PID, LOG_DAEMON);
 	log_add_callback(syslog_callback, NULL, level, mtx, NULL);
 }
 #ifndef NNG_PLATFORM_WINDOWS
@@ -215,32 +223,36 @@ uds_openlog(const char *uds_path, const char *ident, int option, int facility)
 	}
 }
 
-void
-uds_vsyslog(int priority, const char *format, va_list args)
+static size_t
+uds_prefix(char *buf, size_t size, int priority)
 {
-	char message[1024];
-	char final_message[1064];
+	int n = snprintf(buf, size, "<%d>%s%s", priority | log_facility,
+	    log_ident ? log_ident : "", log_ident ? ": " : "");
+	return n < 0 ? size : (size_t) n;
+}
 
-	vsnprintf(message, sizeof(message), format, args);
-
-	if (log_ident) {
-		snprintf(final_message, sizeof(final_message), "<%d>%s: %s",
-		    priority | log_facility, log_ident, message);
-	} else {
-		snprintf(final_message, sizeof(final_message), "<%d>%s",
-		    priority | log_facility, message);
-	}
-
-	size_t message_len = strlen(final_message);
-
+static void
+uds_send(const char *msg)
+{
 	if (syslog_socket >= 0) {
-		if (sendto(syslog_socket, final_message, message_len, 0,
+		if (sendto(syslog_socket, msg, strlen(msg), 0,
 		        (struct sockaddr *) &syslog_addr,
 		        sizeof(syslog_addr)) < 0) {
 			perror("sendto");
 		}
 	} else {
 		fprintf(stderr, "Syslog socket not open\n");
+	}
+}
+
+void
+uds_vsyslog(int priority, const char *format, va_list args)
+{
+	char msg[1064];
+	size_t n = uds_prefix(msg, sizeof(msg), priority);
+	if (n < sizeof(msg)) {
+		vsnprintf(msg + n, sizeof(msg) - n, format, args);
+		uds_send(msg);
 	}
 }
 
@@ -261,32 +273,18 @@ void uds_closelog(void) {
 static void
 uds_syslog_callback(log_event *ev)
 {
-
-#if (NNG_PLATFORM_WINDOWS || NNG_PLATFORM_DARWIN || NNG_PLATFORM_QNX)
-	int pid = nni_plat_getpid();
-#elif defined(__ZEPHYR__)
-	int pid = 0;
-#else
-	pid_t pid = syscall(__NR_gettid);
-#endif
-
-	// Create buffer for the log prefix
-	char buf[256];
-	snprintf(buf, sizeof(buf), "[%i] %-5s %s:%d %s: ", pid,
-	    level_strings[ev->level], ev->file, ev->line, ev->func);
-
-	// Concatenate buf and ev->fmt
-	char final_fmt[512]; // Adjust size as needed
-	snprintf(final_fmt, sizeof(final_fmt), "%s%s", buf, ev->fmt);
-
-	// Pass the modified format string to uds_vsyslog
-	uds_vsyslog(ev->level, final_fmt, ev->ap);
+	char msg[1064];
+	size_t n = uds_prefix(msg, sizeof(msg), convert_syslog_level(ev->level));
+	if (n < sizeof(msg)) {
+		format_syslog_msg(ev, msg + n, sizeof(msg) - n);
+		uds_send(msg);
+	}
 }
 
 void
 log_add_uds(const char *uds_path, const char *log_name, uint8_t level, void *mtx)
 {
-	uds_openlog(uds_path, log_name, LOG_PID, LOG_DAEMON | convert_syslog_level(level));
+	uds_openlog(uds_path, log_name, LOG_PID, LOG_DAEMON);
 	log_add_callback(uds_syslog_callback, NULL, level, mtx, NULL);
 }
 #endif
