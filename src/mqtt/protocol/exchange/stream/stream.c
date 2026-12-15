@@ -301,8 +301,10 @@ void stream_data_in_free(struct stream_data_in *sdata)
 int stream_sys_init(void)
 {
 	nni_mtx_lock(&stream_lock);
-	while (stream_closing) {
-		nni_cv_wait(&stream_cv);
+	if (stream_closing) {
+		/* The finalizer may be waiting for this codec callback. */
+		nni_mtx_unlock(&stream_lock);
+		return NNG_ECLOSED;
 	}
 	if (stream_ready) {
 		nni_mtx_unlock(&stream_lock);

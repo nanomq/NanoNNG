@@ -1026,10 +1026,10 @@ exchange_sock_close(void *arg)
 
 /* The socket mutex orders arrivals and serializes enqueue with drain. */
 static inline int
-exchange_client_handle_msg(exchange_node_t *ex_node, nni_msg *msg, nni_aio *aio)
+exchange_client_handle_msg(exchange_node_t *ex_node, uint64_t key,
+    nni_msg *msg, nni_aio *aio)
 {
 	exchange_sock_t *s = ex_node->sock;
-	uint64_t key = nni_msg_get_timestamp(msg);
 	nni_aio_set_prov_data(aio, NULL);
 
 	if (ex_node->ex->rb_count != 1) {
@@ -1100,8 +1100,13 @@ exchange_do_send(exchange_node_t *ex_node, nni_msg *msg, nni_aio *user_aio)
 		return;
 	}
 
-	ret = exchange_client_handle_msg(ex_node, msg, user_aio);
+	uint64_t timestamp = nni_msg_get_timestamp(msg);
+	ret = exchange_client_handle_msg(ex_node, timestamp, msg, user_aio);
 	if (ret != 0) {
+		/* A rejected publish can be retried on another exchange. */
+		if (s->timed) {
+			nni_msg_set_timestamp(msg, timestamp);
+		}
 		log_error("[***]exchange handle msg failed%d!", ret);
 		log_debug("[%s]exchange handle msg failed%d!", ex_node->ex->topic, ret);
 		nni_aio_set_msg(user_aio, msg);
