@@ -750,6 +750,9 @@ nni_mqtt_msg_get_connect_proto_version(nni_msg *msg)
 uint8_t
 nni_mqtt_msg_get_publish_proto_version(nni_msg *msg)
 {
+	if (msg == NULL || nni_msg_get_proto_ops(msg) != &proto_msg_ops) {
+		return 0;
+	}
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
 	return proto_data->var_header.publish.proto_ver;
 }

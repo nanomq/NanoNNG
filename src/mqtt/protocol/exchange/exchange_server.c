@@ -5,6 +5,7 @@
 // file was obtained (LICENSE.txt).  A copy of the license may also be
 // found online at https://opensource.org/licenses/MIT.
 //
+#include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 #include "nng/exchange/exchange.h"
 #include "nng/exchange/exchange_client.h"
 #include "nng/exchange/stream/stream.h"
+#include "nng/exchange/stream/raw_stream.h"
 #include "supplemental/mqtt/mqtt_msg.h"
 #include "nng/protocol/reqrep0/rep.h"
 #if defined(SUPP_PARQUET)
@@ -37,6 +39,9 @@ typedef struct exchange_pipe_s         exchange_pipe_t;
 static nng_aio *query_reset_aio = NULL;
 static nng_atomic_int *query_limit = NULL;
 static nng_exchange_mqtt_publish_fn g_mqtt_publish_fn = NULL;
+/* Replay/control only: no MQTT publish or stream encode path takes this lock.
+ * Clearing the callback also waits for an in-flight publish to finish. */
+static nni_mtx replay_publish_lock = NNI_MTX_INITIALIZER;
 
 #define REPLAY_CMD_PREFIX     "replay-"
 #define REPLAY_CMD_PREFIX_LEN 7
@@ -78,7 +83,8 @@ struct exchange_node_s {
 
 struct exchange_sock_s {
 	nni_mtx          mtx;
-	bool             isBusy;
+	bool             timed;
+	uint64_t         last_ms;
 	nni_atomic_bool  closed;
 	nni_id_map       rbmsgmap;
 	exchange_node_t *ex_node;
@@ -95,7 +101,7 @@ static void exchange_sock_send(void *arg, nni_aio *aio);
 static void exchange_sock_recv(void *arg, nni_aio *aio);
 
 static int
-exchange_add_ex(exchange_sock_t *s, exchange_t *ex)
+exchange_add_ex(exchange_sock_t *s, exchange_t *ex, bool timed)
 {
 	nni_mtx_lock(&s->mtx);
 
@@ -116,6 +122,7 @@ exchange_add_ex(exchange_sock_t *s, exchange_t *ex)
 	node->ex = ex;
 	node->sock = s;
 
+	s->timed = timed;
 	s->ex_node = node;
 	nni_mtx_unlock(&s->mtx);
 	return 0;
@@ -125,26 +132,23 @@ static void query_send_eof(nng_socket *sock, nng_aio *aio, int pcode, int rcode)
 {
 	NNI_ARG_UNUSED(aio);
 	nng_msg *msg = NULL;
-	nng_msg_alloc(&msg, 0);
-
-	unsigned char eof[2];
-	eof[0] = 0x0B;
-	eof[1] = 0xAD;
-
 	char rc[32];
-	sprintf(rc, "%d,%d", pcode, rcode);
-
-	nng_msg_append(msg, eof, 2);
-	nng_msg_append(msg, rc, strlen(rc));
-	nng_sendmsg(*sock, msg, 0);
-
-	return;
+	int len = snprintf(rc, sizeof(rc), "%d,%d", pcode, rcode);
+	unsigned char eof[2] = { 0x0B, 0xAD };
+	if (nng_msg_alloc(&msg, 0) != 0) return;
+	if (nng_msg_append(msg, eof, sizeof(eof)) != 0 ||
+	    nng_msg_append(msg, rc, (size_t) len) != 0 ||
+	    nng_sendmsg(*sock, msg, 0) != 0) {
+		nng_msg_free(msg);
+	}
 }
 
 void
 nng_exchange_set_mqtt_publish_fn(nng_exchange_mqtt_publish_fn fn)
 {
+	nni_mtx_lock(&replay_publish_lock);
 	g_mqtt_publish_fn = fn;
+	nni_mtx_unlock(&replay_publish_lock);
 }
 
 void
@@ -180,8 +184,9 @@ nng_exchange_replay_cmd_parse(const char *input, nng_exchange_replay_cmd *out)
 	if (*p < '0' || *p > '9') {
 		return -1;
 	}
+	errno = 0;
 	out->start_key = (uint64_t) strtoull(p, &end, 10);
-	if (end == p || *end != '-') {
+	if (errno == ERANGE || end == p || *end != '-') {
 		return -1;
 	}
 	p = end + 1;
@@ -189,8 +194,9 @@ nng_exchange_replay_cmd_parse(const char *input, nng_exchange_replay_cmd *out)
 	if (*p < '0' || *p > '9') {
 		return -1;
 	}
+	errno = 0;
 	out->end_key = (uint64_t) strtoull(p, &end, 10);
-	if (end == p || *end != '-') {
+	if (errno == ERANGE || end == p || *end != '-') {
 		return -1;
 	}
 	p = end + 1;
@@ -198,8 +204,10 @@ nng_exchange_replay_cmd_parse(const char *input, nng_exchange_replay_cmd *out)
 	if (*p < '0' || *p > '9') {
 		return -1;
 	}
+	errno = 0;
 	out->interval_ms = (uint64_t) strtoull(p, &end, 10);
-	if (end == p || *end != '-') {
+	if (errno == ERANGE || end == p || *end != '-' ||
+	    out->interval_ms > INT32_MAX) {
 		return -1;
 	}
 	p = end + 1;
@@ -230,15 +238,34 @@ query_send_replay_summary(nng_socket *sock, uint32_t sent, uint32_t failed,
 		return;
 	}
 	n = snprintf(buf, sizeof(buf), "replay_ok,%u,%u,%u", sent, failed, total);
-	if (n > 0) {
-		nng_msg_append(msg, buf, (size_t) n);
-	}
-	nng_sendmsg(*sock, msg, 0);
+	if (n <= 0 || nng_msg_append(msg, buf, (size_t) n) != 0 ||
+	    nng_sendmsg(*sock, msg, 0) != 0) nng_msg_free(msg);
 }
 
 #if defined(SUPP_PARQUET)
 static inline void parquet_datas_ret_free(
     parquet_data_ret **parquet_datas, uint32_t size);
+
+static bool
+replay_ready(exchange_sock_t *s)
+{
+	nni_mtx_lock(&replay_publish_lock);
+	bool ready = g_mqtt_publish_fn != NULL;
+	nni_mtx_unlock(&replay_publish_lock);
+	return ready && !nni_atomic_get_bool(&s->closed);
+}
+
+static bool
+replay_wait(exchange_sock_t *s, uint64_t delay)
+{
+	while (replay_ready(s)) {
+		if (delay == 0) return true;
+		nng_duration step = delay > 50 ? 50 : (nng_duration) delay;
+		nng_msleep(step);
+		delay -= step;
+	}
+	return false;
+}
 
 static void
 query_replay(exchange_sock_t *s, const nng_exchange_replay_cmd *cmd, int rc[2])
@@ -257,7 +284,7 @@ query_replay(exchange_sock_t *s, const nng_exchange_replay_cmd *cmd, int rc[2])
 	rc[0] = EXCHANGE_ERR_OK;
 	rc[1] = EXCHANGE_ERR_OK;
 
-	if (g_mqtt_publish_fn == NULL) {
+	if (!replay_ready(s)) {
 		log_error("replay: mqtt publish callback not registered");
 		rc[0] = EXCHANGE_ERR_NOT_READY;
 		query_send_replay_summary(s->pair0_sock, 0, 0, 0);
@@ -304,26 +331,25 @@ query_replay(exchange_sock_t *s, const nng_exchange_replay_cmd *cmd, int rc[2])
 			}
 
 			ts = ret->ts[row];
+			uint64_t delay = 0;
 			if (have_prev) {
-				if (cmd->interval_ms > 0) {
-					nng_msleep((nng_duration) cmd->interval_ms);
-				} else if (ts >= prev_ts) {
-					uint64_t delta = ts - prev_ts;
-					if (delta > 0) {
-						if (delta > (uint64_t) INT32_MAX) {
-							delta = (uint64_t) INT32_MAX;
-						}
-						nng_msleep((nng_duration) delta);
-					}
-				} else {
-					log_warn("replay: non-monotonic ts "
-					         "prev=%" PRIu64 " cur=%" PRIu64,
-					    prev_ts, ts);
-				}
+				if (cmd->interval_ms > 0) delay = cmd->interval_ms;
+				else if (ts >= prev_ts) delay = ts - prev_ts;
+				else log_warn("replay: non-monotonic timestamps");
 			}
-
+			if (!replay_wait(s, delay)) {
+				rc[0] = EXCHANGE_ERR_NOT_READY;
+				goto done;
+			}
+			nni_mtx_lock(&replay_publish_lock);
+			if (g_mqtt_publish_fn == NULL || nni_atomic_get_bool(&s->closed)) {
+				nni_mtx_unlock(&replay_publish_lock);
+				rc[0] = EXCHANGE_ERR_NOT_READY;
+				goto done;
+			}
 			prv = g_mqtt_publish_fn(cmd->pub_topic, pkt->data,
 			    pkt->size, 0, false);
+			nni_mtx_unlock(&replay_publish_lock);
 			total++;
 			if (prv == 0) {
 				sent++;
@@ -337,6 +363,7 @@ query_replay(exchange_sock_t *s, const nng_exchange_replay_cmd *cmd, int rc[2])
 		}
 	}
 
+done:
 	parquet_datas_ret_free(parquet_datas, file_count);
 	query_send_replay_summary(s->pair0_sock, sent, failed, total);
 	log_info("replay done sent=%u failed=%u total=%u", sent, failed, total);
@@ -363,10 +390,10 @@ static inline void parquet_data_ret_free(struct parquet_data_ret *parquet_data)
 			if (parquet_data->payload_arr[j] != NULL) {
 				for (uint32_t k = 0; k < parquet_data->row_len; k++) {
 					if (parquet_data->payload_arr[j][k] != NULL) {
-						if (parquet_data->payload_arr[j][k]->data != NULL && parquet_data->payload_arr[j][k]->size > 0) {
+						if (parquet_data->payload_arr[j][k]->data != NULL) {
 							nng_free(parquet_data->payload_arr[j][k]->data, parquet_data->payload_arr[j][k]->size);
 						}
-						nng_free(parquet_data->payload_arr[j][k], parquet_data->payload_arr[j][k]->size);
+						nng_free(parquet_data->payload_arr[j][k], sizeof(parquet_data_packet));
 					}
 				}
 				nng_free(parquet_data->payload_arr[j], sizeof(parquet_data_packet *) * parquet_data->row_len);
@@ -378,7 +405,7 @@ static inline void parquet_data_ret_free(struct parquet_data_ret *parquet_data)
 	if (parquet_data->schema != NULL) {
 		for (uint32_t i = 0; i < parquet_data->col_len; i++) {
 			if (parquet_data->schema[i] != NULL) {
-				nng_free(parquet_data->schema[i], strlen(parquet_data->schema[i]));
+				nng_free(parquet_data->schema[i], strlen(parquet_data->schema[i]) + 1);
 			}
 		}
 		nng_free(parquet_data->schema, sizeof(char *) * parquet_data->col_len);
@@ -449,138 +476,87 @@ static struct stream_data_in *ringbus_stream_data_in_init(uint32_t count, nng_ms
 	return stream_data;
 }
 
-static struct parquet_data_ret *ringbus_parquet_data_ret_init(struct stream_data_out *stream_data_out, struct cmd_data *cmd_data)
+static void
+ringbus_projection_free(parquet_data_ret *view)
 {
-	uint32_t new_index = 0;
-	uint32_t new_col_len = 0;
-	struct parquet_data_ret *parquet_data_ret = NULL;
-
-	if (stream_data_out == NULL || cmd_data == NULL) {
-		log_error("stream_data_out or cmd_data is null");
-		return NULL;
-	}
-
-	parquet_data_ret = nng_alloc(sizeof(struct parquet_data_ret));
-	if (parquet_data_ret == NULL) {
-		log_error("Failed to allocate memory for parquet_data_ret\n");
-		return NULL;
-	}
-
-	if (cmd_data->schema_len == 0 || cmd_data->schema == NULL) {
-		/* No column list: return every data column (schema[0] is ts). */
-		if (stream_data_out->col_len > 1) {
-			new_col_len = stream_data_out->col_len - 1;
-		}
-	} else {
-		for (uint32_t i = 1; i < stream_data_out->col_len; i++) {
-			for (uint32_t j = 0; j < cmd_data->schema_len; j++) {
-				if (strcmp(stream_data_out->schema[i],
-				        cmd_data->schema[j]) == 0) {
-					new_col_len++;
-					break;
-				}
-			}
-		}
-	}
-	if (new_col_len == 0) {
-		log_error("new_col_len is 0");
-		nng_free(parquet_data_ret, sizeof(struct parquet_data_ret));
-		return NULL;
-	}
-
-	parquet_data_ret->col_len = new_col_len;
-	parquet_data_ret->row_len = stream_data_out->row_len;
-	parquet_data_ret->payload_arr = nng_alloc(sizeof(parquet_data_packet *) * new_col_len);
-	parquet_data_ret->schema = nng_alloc(sizeof(char *) * new_col_len);
-	parquet_data_ret->ts = nng_alloc(sizeof(uint64_t) * stream_data_out->row_len);
-	memcpy(parquet_data_ret->ts, stream_data_out->ts, sizeof(uint64_t) * stream_data_out->row_len);
-
-	/* Don't copy ts column. schema[i] is the matched data column name;
-	 * payload_arr is 0-based without ts, so use payload_arr[i - 1]. */
-	for (uint32_t i = 1; i < stream_data_out->col_len; i++) {
-		bool match = (cmd_data->schema_len == 0 ||
-		    cmd_data->schema == NULL);
-		if (!match) {
-			for (uint32_t j = 0; j < cmd_data->schema_len; j++) {
-				if (strcmp(stream_data_out->schema[i],
-				        cmd_data->schema[j]) == 0) {
-					match = true;
-					break;
-				}
-			}
-		}
-		if (!match) {
-			continue;
-		}
-		parquet_data_ret->schema[new_index] =
-		    stream_data_out->schema[i];
-		parquet_data_ret->payload_arr[new_index] =
-		    stream_data_out->payload_arr[i - 1];
-		new_index++;
-	}
-
-	return parquet_data_ret;
+	if (view == NULL) return;
+	/* Only these two pointer arrays and the view belong to the projection.
+	 * Column names, rows, cells and timestamps still belong to encoded. */
+	nng_free(view->schema, sizeof(char *) * view->col_len);
+	nng_free(view->payload_arr,
+	    sizeof(parquet_data_packet **) * view->col_len);
+	nng_free(view, sizeof(*view));
 }
 
-static struct stream_decoded_data *fuzz_search_result_cat(nng_msg **msgList,
-														 uint32_t count,
-														 uint8_t stream_type,
-														 struct cmd_data *cmd_data)
+static parquet_data_ret *
+ringbus_parquet_data_ret_init(const parquet_data *encoded, const struct cmd_data *cmd)
 {
-	struct stream_data_in *stream_data = NULL;
-	struct stream_data_out *stream_data_out = NULL;
-	struct stream_decoded_data *decoded_data = NULL;
-
-	if (msgList == NULL || count == 0) {
+	parquet_data_ret source;
+	if (cmd == NULL || parquet_data_view(encoded, &source) != 0) {
 		return NULL;
 	}
-
-	stream_data = ringbus_stream_data_in_init(count, msgList);
-	if (stream_data == NULL) {
-		log_error("Failed to allocate memory for stream_data\n");
+	uint32_t cols = 0;
+	for (uint32_t c = 0; c < source.col_len; c++) {
+		bool match = cmd->schema_len == 0;
+		for (uint32_t j = 0; !match && j < cmd->schema_len; j++) {
+			match = strcmp(source.schema[c], cmd->schema[j]) == 0;
+		}
+		if (match) cols++;
+	}
+	parquet_data_ret *view = nng_alloc(sizeof(*view));
+	if (view == NULL) return NULL;
+	*view = source;
+	view->col_len = cols;
+	/* A projected topic can be absent from an older pivot batch. Keep its
+	 * timestamps, just as rows with a NULL cell in a present column do. */
+	if (cols == 0) {
+		view->schema = NULL;
+		view->payload_arr = NULL;
+		return view;
+	}
+	view->schema = nng_alloc(sizeof(char *) * cols);
+	view->payload_arr = nng_alloc(sizeof(parquet_data_packet **) * cols);
+	if (view->schema == NULL || view->payload_arr == NULL) {
+		ringbus_projection_free(view);
 		return NULL;
 	}
-
-	stream_data_out = stream_encode(stream_type, stream_data);
-	if (stream_data_out == NULL) {
-		log_error("stream_encode failed!");
-		ringbus_stream_data_in_free(stream_data);
-		return NULL;
+	uint32_t dst = 0;
+	for (uint32_t c = 0; c < source.col_len; c++) {
+		bool match = cmd->schema_len == 0;
+		for (uint32_t j = 0; !match && j < cmd->schema_len; j++) {
+			match = strcmp(source.schema[c], cmd->schema[j]) == 0;
+		}
+		if (match) {
+			view->schema[dst] = source.schema[c];
+			view->payload_arr[dst++] = source.payload_arr[c];
+		}
 	}
+	return view;
+}
 
-	parquet_data_ret *parquet_data_ele = ringbus_parquet_data_ret_init(stream_data_out, cmd_data);
-	if (parquet_data_ele == NULL) {
-		log_error("ringbus_parquet_data_ret_init failed!");
-		parquet_data_free((parquet_data *)stream_data_out);
-		ringbus_stream_data_in_free(stream_data);
-		return NULL;
+static struct stream_decoded_data *
+fuzz_search_result_cat(exchange_sock_t *s, nng_msg **msgs, uint32_t count,
+    struct cmd_data *cmd)
+{
+	uint8_t type = s->ex_node->ex->streamType;
+	struct stream_data_in *in = ringbus_stream_data_in_init(count, msgs);
+	if (in == NULL) return NULL;
+	in->timed = s->timed;
+	parquet_data *encoded = stream_encode(type, in);
+	ringbus_stream_data_in_free(in);
+	if (encoded == NULL) return NULL;
+	parquet_data_ret all;
+	struct stream_decoded_data *decoded = NULL;
+	if (cmd->schema_len == 0 && parquet_data_view(encoded, &all) == 0) {
+		decoded = stream_decode(type, &all);
+	} else {
+		parquet_data_ret *view = ringbus_parquet_data_ret_init(encoded, cmd);
+		decoded = view ? stream_decode(type, view) : NULL;
+		/* stream_decode borrows view; even on failure do not deep-free it. */
+		ringbus_projection_free(view);
 	}
-
-	decoded_data = stream_decode(stream_type, parquet_data_ele);
-	if (decoded_data == NULL) {
-		log_error("stream_decode failed!");
-	}
-
-	/* parquet_data_ele borrows schema/payload pointers from stream_data_out;
-	 * only free the wrapper arrays here — never parquet_data_ret_free(). */
-	if (parquet_data_ele->schema != NULL) {
-		nng_free(parquet_data_ele->schema,
-		    sizeof(char *) * parquet_data_ele->col_len);
-	}
-	if (parquet_data_ele->payload_arr != NULL) {
-		nng_free(parquet_data_ele->payload_arr,
-		    sizeof(parquet_data_packet *) * parquet_data_ele->col_len);
-	}
-	if (parquet_data_ele->ts != NULL) {
-		nng_free(parquet_data_ele->ts,
-		    sizeof(uint64_t) * parquet_data_ele->row_len);
-	}
-	nng_free(parquet_data_ele, sizeof(struct parquet_data_ret));
-
-	parquet_data_free((parquet_data *) stream_data_out);
-	ringbus_stream_data_in_free(stream_data);
-
-	return decoded_data;
+	parquet_data_free(encoded);
+	return decoded;
 }
 
 /* Called under s->mtx, which also serializes enqueue and drain. Keep the
@@ -593,7 +569,7 @@ exchange_snapshot_locked(exchange_sock_t *s, uint64_t start, uint64_t end,
 	if (s->ex_node == NULL || s->ex_node->ex->rb_count != 1) {
 		return NNG_ESTATE;
 	}
-	if (start == end) {
+	if (!s->timed && start == end) {
 		*count = 1;
 		rv = exchange_client_get_msgs_by_key(s, start, 1, msgs);
 		if (rv == 0) {
@@ -610,108 +586,131 @@ exchange_snapshot_locked(exchange_sock_t *s, uint64_t start, uint64_t end,
 	return rv;
 }
 
-static struct stream_decoded_data *
-query_decode_ringbus(exchange_sock_t *s, struct cmd_data *cmd, int *status)
+/* Release the snapshot references even when a codec fails. */
+static void
+query_msgs_free(nng_msg **msgs, uint32_t count)
 {
-	uint32_t count = 0;
-	nng_msg **msgs = NULL;
-	nni_mtx_lock(&s->mtx);
-	int rv = exchange_snapshot_locked(s, cmd->start_key, cmd->end_key, &count, &msgs);
-	nni_mtx_unlock(&s->mtx);
-	if (rv != 0 || count == 0) {
-		*status = EXCHANGE_ERR_NONE;
-		nng_free(msgs, count * sizeof(*msgs));
-		return NULL;
-	}
-
-	struct stream_decoded_data *data = fuzz_search_result_cat(
-	    msgs, count, s->ex_node->ex->streamType, cmd);
-	for (uint32_t i = 0; i < count; i++) {
-		nni_msg_free(msgs[i]);
-	}
-	nng_free(msgs, count * sizeof(*msgs));
-	if (data == NULL) {
-		*status = EXCHANGE_ERR_RB_DECODE;
-	}
-	return data;
+	if (msgs == NULL) return;
+	for (uint32_t i = 0; i < count; i++) nng_msg_free(msgs[i]);
+	nng_free(msgs, sizeof(*msgs) * count);
 }
 
-static void query_send_sync(exchange_sock_t *s, struct cmd_data *cmd_data, int rc[2])
+static int
+query_prepare_messages(nng_msg **msgs, uint32_t count, uint8_t type)
 {
-	struct stream_decoded_data *ringbus_decoded_data =
-	    query_decode_ringbus(s, cmd_data, &rc[1]);
-
-#if defined(SUPP_PARQUET)
-	uint32_t parquet_decoded_data_len = 0;
-	struct stream_decoded_data **parquet_decoded_data = NULL;
-	parquet_data_ret **parquet_datas = NULL;
-	parquet_filename_range file_range;
-
-	file_range.filename = NULL;
-	file_range.keys[0] = cmd_data->start_key;
-	file_range.keys[1] = cmd_data->end_key;
-	parquet_datas = parquet_get_data_packets_in_range_by_column(&file_range,
-																s->ex_node->ex->topic,
-																(const char **)cmd_data->schema,
-																cmd_data->schema_len,
-																&parquet_decoded_data_len);
-	if (parquet_datas != NULL && parquet_decoded_data_len > 0) {
-		parquet_decoded_data = nng_alloc(sizeof(struct stream_decoded_data *) * parquet_decoded_data_len);
-		for (uint32_t i = 0; i < parquet_decoded_data_len; i++) {
-			if (parquet_datas[i] != NULL) {
-				parquet_decoded_data[i] = stream_decode(s->ex_node->ex->streamType, parquet_datas[i]);
-			} else {
-				parquet_decoded_data[i] = NULL;
-			}
+	/* Broker messages already have a payload pointer and are read-only.
+	 * Lazy MQTT decode modifies the message, so give it a private wire
+	 * copy before a concurrent drain can start decoding the original. */
+	for (uint32_t i = 0; i < count; i++) {
+		nng_msg *src = msgs[i];
+		uint32_t len;
+		if (nng_msg_payload_ptr(src) != NULL ||
+		    (type == RAW_STREAM_ID &&
+		        nng_mqtt_msg_get_publish_payload(src, &len) != NULL)) {
+			continue;
 		}
-		parquet_datas_ret_free(parquet_datas, parquet_decoded_data_len);
-	} else {
-		rc[0] = EXCHANGE_ERR_NONE;
-	}
-#endif
-#if defined(SUPP_BLF)
-	/* not support */
-	const char **blf_fnames = NULL;
-	uint32_t     blf_sz     = 0;
-	/* blf not support fuzz search now */
-	blf_fnames = blf_find_span(startKey, endKey, &blf_sz);
-	if (blf_fnames && blf_sz > 0) {
-		int ret = get_persistence_files(blf_sz, (char **) blf_fnames, obj);
-		if (ret != 0) {
-			log_error("get_blf_files failed!");
+		nng_msg *copy;
+		if (nng_msg_alloc(&copy, 0) != 0) {
+			return NNG_ENOMEM;
 		}
-	} else {
-		log_error("blf_find_span failed! sz: %d", blf_sz);
+		if (nng_msg_header_append(copy, nng_msg_header(src),
+		        nng_msg_header_len(src)) != 0 ||
+		    nng_msg_append(copy, nng_msg_body(src), nng_msg_len(src)) != 0) {
+			nng_msg_free(copy);
+			return NNG_ENOMEM;
+		}
+		nng_msg_set_cmd_type(copy, nng_msg_get_cmd_type(src));
+		nng_msg_set_timestamp(copy, nng_msg_get_timestamp(src));
+		msgs[i] = copy;
+		nng_msg_free(src);
 	}
-#endif
+	return 0;
+}
 
+static int
+query_snapshot(exchange_sock_t *s, uint64_t start, uint64_t end,
+    uint32_t *count, nng_msg ***msgs)
+{
+	nni_mtx_lock(&s->mtx);
+	int rv = exchange_snapshot_locked(s, start, end, count, msgs);
+	if (rv == 0 &&
+	    (rv = query_prepare_messages(*msgs, *count, s->ex_node->ex->streamType)) != 0) {
+		query_msgs_free(*msgs, *count);
+		*msgs = NULL;
+		*count = 0;
+	}
+	nni_mtx_unlock(&s->mtx);
+	return rv;
+}
+
+static int
+query_send_buffer(exchange_sock_t *s, const void *data, size_t len)
+{
 	nng_msg *msg = NULL;
-	nng_msg_alloc(&msg, 0);
+	int rv = nng_msg_alloc(&msg, len);
+	if (rv != 0) return rv;
+	if (len != 0) memcpy(nng_msg_body(msg), data, len);
+	if (s->pair0_sock == NULL) {
+		nng_msg_free(msg);
+		return NNG_ECLOSED;
+	}
+	rv = nng_sendmsg(*s->pair0_sock, msg, 0);
+	if (rv != 0) nng_msg_free(msg);
+	return rv;
+}
+
+static void
+query_send_sync(exchange_sock_t *s, struct cmd_data *cmd, int rc[2])
+{
+	nng_msg *reply = NULL;
+	if (nng_msg_alloc(&reply, 0) != 0) {
+		rc[0] = rc[1] = EXCHANGE_ERR_PAR_DATA_DECODE;
+		return;
+	}
+	uint32_t count_rb = 0;
+	nng_msg **msgs = NULL;
+	int rb_status = query_snapshot(s, cmd->start_key, cmd->end_key, &count_rb, &msgs);
 #if defined(SUPP_PARQUET)
-	if (parquet_decoded_data != NULL && parquet_decoded_data_len > 0) {
-		for (uint32_t i = 0; i < parquet_decoded_data_len; i++) {
-			if (parquet_decoded_data[i] != NULL && parquet_decoded_data[i]->len > 0) {
-				log_info("parquet_decoded_data[%d] size: %d", i, parquet_decoded_data[i]->len);
-				nng_msg_append(msg, parquet_decoded_data[i]->data, parquet_decoded_data[i]->len);
-				stream_decoded_data_free(parquet_decoded_data[i]);
-			} else {
-				log_info("parquet_decoded_data[%d] is NULL", i);
+	uint32_t count = 0;
+	parquet_filename_range range = { NULL, { cmd->start_key, cmd->end_key } };
+	parquet_data_ret **rows = parquet_get_data_packets_in_range_by_column(
+	    &range, s->ex_node->ex->topic, (const char **) cmd->schema,
+	    cmd->schema_len, &count);
+	if (rows == NULL) {
+		rc[0] = EXCHANGE_ERR_NONE;
+	} else {
+		/* Decode and release each result immediately, avoiding an additional
+		 * array of all decoded files alongside the assembled reply. */
+		for (uint32_t i = 0; i < count; i++) {
+			if (rows[i] != NULL && rows[i]->row_len == 0) {
+				parquet_data_ret_free(rows[i]);
+				continue;
+			}
+			struct stream_decoded_data *decoded = rows[i] ?
+			    stream_decode(s->ex_node->ex->streamType, rows[i]) : NULL;
+			if (decoded == NULL || nng_msg_append(reply,
+			        decoded->data, decoded->len) != 0) {
 				rc[0] = EXCHANGE_ERR_PAR_DATA_DECODE;
 			}
+			stream_decoded_data_free(decoded);
+			parquet_data_ret_free(rows[i]);
 		}
-		nng_free(parquet_decoded_data, sizeof(struct stream_decoded_data *) * parquet_decoded_data_len);
+		nng_free(rows, sizeof(*rows) * count);
 	}
 #endif
-
-	if (ringbus_decoded_data != NULL && ringbus_decoded_data->len > 0) {
-		log_info("ringbus_decoded_data size: %d", ringbus_decoded_data->len);
-		nng_msg_append(msg, ringbus_decoded_data->data, ringbus_decoded_data->len);
-		stream_decoded_data_free(ringbus_decoded_data);
+	if (rb_status == 0) {
+		struct stream_decoded_data *decoded = fuzz_search_result_cat(
+		    s, msgs, count_rb, cmd);
+		query_msgs_free(msgs, count_rb);
+		if (decoded == NULL || nng_msg_append(reply, decoded->data,
+		        decoded->len) != 0) {
+			rc[1] = EXCHANGE_ERR_RB_DECODE;
+		}
+		stream_decoded_data_free(decoded);
+	} else {
+		rc[1] = rb_status == NNG_ENOMEM ? EXCHANGE_ERR_RB_DECODE : EXCHANGE_ERR_NONE;
 	}
-
-	nng_sendmsg(*(s->pair0_sock), msg, 0);
-
-	return;
+	if (nng_sendmsg(*s->pair0_sock, reply, 0) != 0) nng_msg_free(reply);
 }
 
 static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int rc[2])
@@ -745,22 +744,18 @@ static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int 
 					rc[0] = EXCHANGE_ERR_PAR_SEARCH;
 				}
 				for (uint32_t i = 0; i < size; i++) {
+					if (parquet_datas[i] != NULL && parquet_datas[i]->row_len == 0)
+						continue; // Valid empty interval inside this file's span.
 					if (parquet_datas[i] != NULL) {
 						struct stream_decoded_data *parquet_decoded_data = NULL;
 
 						parquet_decoded_data = stream_decode(s->ex_node->ex->streamType, parquet_datas[i]);
 						if (parquet_decoded_data != NULL && parquet_decoded_data->len > 0) {
 							log_info("parquet_decoded_data[%d] size: %d", i, parquet_decoded_data->len);
-							nng_msg *newmsg = NULL;
-							nng_msg_alloc(&newmsg, 0);
-							nni_msg_append(newmsg, parquet_decoded_data->data, parquet_decoded_data->len);
-							if (s->pair0_sock)
-								nng_sendmsg(*(s->pair0_sock), newmsg, 0);
-							else
-								log_error("pair0_sock is null!!!!!!!!!");
-							/* NOTE: sleep 1000ms */
-							nng_msleep(1000);
-							stream_decoded_data_free(parquet_decoded_data);
+							if (query_send_buffer(s, parquet_decoded_data->data,
+							        parquet_decoded_data->len) != 0) {
+								rc[0] = EXCHANGE_ERR_PAR_DATA_DECODE;
+							}
 						} else {
 							rc[0] = EXCHANGE_ERR_PAR_DATA_DECODE;
 							if (parquet_decoded_data == NULL) {
@@ -769,6 +764,7 @@ static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int 
 								log_warn("parquet_decoded_data len : %d", parquet_decoded_data->len);
 							}
 						}
+						stream_decoded_data_free(parquet_decoded_data);
 					} else {
 						rc[0] = EXCHANGE_ERR_PAR_DECODE;
 						log_error("parquet_datas[%d] is NULL", i);
@@ -779,7 +775,7 @@ static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int 
 				rc[0] = EXCHANGE_ERR_PAR_SEARCH;
 				log_error("parquet_get_data_packets_in_range_by_column failed!");
 			}
-			nng_free((void *)file_range->filename, strlen(file_range->filename));
+			nng_free((void *)file_range->filename, strlen(file_range->filename) + 1);
 			nng_free(file_range, sizeof(parquet_filename_range));
 			file_range = file_ranges[file_range_idx++];
 		}
@@ -791,16 +787,26 @@ static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int 
 	}
 #endif
 
-	ringbus_decoded_data = query_decode_ringbus(s, cmd_data, &rc[1]);
+	uint32_t count = 0;
+	nng_msg **msgList = NULL;
+	int ret = query_snapshot(s, cmd_data->start_key, cmd_data->end_key, &count, &msgList);
+	if (ret == 0 && count != 0 && msgList != NULL) {
+		ringbus_decoded_data = fuzz_search_result_cat(s, msgList, count, cmd_data);
+		if (ringbus_decoded_data == NULL) {
+			rc[1] = EXCHANGE_ERR_RB_DECODE;
+			log_error("fuzz_search_result_cat failed!");
+		}
+		query_msgs_free(msgList, count);
+	} else {
+		rc[1] = ret == NNG_ENOMEM ? EXCHANGE_ERR_RB_DECODE : EXCHANGE_ERR_NONE;
+		log_warn("ringbus failed! count: %d", count);
+	}
 
-	if (ringbus_decoded_data != NULL && ringbus_decoded_data->len > 0) {
-		log_info("ringbus_decoded_data size: %d", ringbus_decoded_data->len);
-		nng_msg *newmsg = NULL;
-		nng_msg_alloc(&newmsg, 0);
-		nni_msg_append(newmsg, ringbus_decoded_data->data, ringbus_decoded_data->len);
-		nng_sendmsg(*(s->pair0_sock), newmsg, 0);
-		/* NOTE: sleep 1000ms */
-		nng_msleep(1000);
+	if (ringbus_decoded_data != NULL) {
+		if (ringbus_decoded_data->len > 0 && query_send_buffer(s,
+		        ringbus_decoded_data->data, ringbus_decoded_data->len) != 0) {
+			rc[1] = EXCHANGE_ERR_RB_DECODE;
+		}
 		stream_decoded_data_free(ringbus_decoded_data);
 	}
 
@@ -813,7 +819,7 @@ static void cmd_data_free(struct cmd_data *cmd_data)
 		if (cmd_data->schema != NULL) {
 			for (uint32_t i = 0; i < cmd_data->schema_len; i++) {
 				if (cmd_data->schema[i] != NULL) {
-					nng_free(cmd_data->schema[i], strlen(cmd_data->schema[i]));
+					nng_free(cmd_data->schema[i], strlen(cmd_data->schema[i]) + 1);
 				}
 			}
 			nng_free(cmd_data->schema, sizeof(char *) * cmd_data->schema_len);
@@ -832,6 +838,11 @@ query_cb(void *arg)
 
 	nni_aio *aio = &s->query_aio;
 	nng_msg *msg = nng_aio_get_msg(aio);
+	nng_aio_set_msg(aio, NULL);
+	if (nng_aio_result(aio) != 0 || nni_atomic_get_bool(&s->closed)) {
+		nng_msg_free(msg);
+		return;
+	}
 	if (msg == NULL) {
 		nng_recv_aio(*(s->pair0_sock), aio);
 		log_error("NUll Commanding msg!");
@@ -861,7 +872,9 @@ query_cb(void *arg)
 	char *topic = s->ex_node->ex->topic;
 
 	char *keystr = (char *)nng_msg_body(msg);
-	if (keystr == NULL) {
+	size_t keylen = nng_msg_len(msg);
+	if (keystr == NULL || keylen == 0 || keystr[keylen - 1] != '\0' ||
+	    memchr(keystr, '\0', keylen - 1) != NULL) {
 		query_send_eof(s->pair0_sock, &s->query_aio, EXCHANGE_ERR_KEY, EXCHANGE_ERR_KEY);
 		nng_recv_aio(*(s->pair0_sock), aio);
 		log_error("error in parsing keystr");
@@ -904,7 +917,11 @@ query_cb(void *arg)
 	}
 
 	int codes[2] = { EXCHANGE_ERR_OK };
-	if (cmd_data->is_sync) {
+	if (cmd_data->start_key > cmd_data->end_key ||
+	    (cmd_data->schema_len > UINT16_MAX ||
+	        (cmd_data->schema_len > 0 && cmd_data->schema == NULL))) {
+		codes[0] = codes[1] = EXCHANGE_ERR_CMD;
+	} else if (cmd_data->is_sync) {
 		query_send_sync(s, cmd_data, codes);
 	} else {
 		query_send_async(s, cmd_data, codes);
@@ -945,7 +962,8 @@ exchange_sock_init(void *arg, nni_sock *sock)
 	nni_atomic_set_bool(&s->closed, false);
 	nni_mtx_init(&s->mtx);
 	nni_id_map_init(&s->rbmsgmap, 0, 0, true);
-	s->isBusy = false;
+	s->timed = false;
+	s->last_ms = 0;
 	s->pair0_sock = NULL;
 
 	nni_lmq_init(&s->lmq, 256);
@@ -974,10 +992,9 @@ exchange_sock_fini(void *arg)
 
 	if (ex_node != NULL) {
 		exchange_release(ex_node->ex);
+		nni_free(ex_node, sizeof(*ex_node));
+		s->ex_node = NULL;
 	}
-
-	nni_free(ex_node, sizeof(*ex_node));
-	ex_node = NULL;
 
 	nni_id_map_fini(&s->rbmsgmap);
 	nni_lmq_fini(&s->lmq);
@@ -1009,20 +1026,37 @@ exchange_sock_close(void *arg)
 static inline int
 exchange_client_handle_msg(exchange_node_t *ex_node, nni_msg *msg, nni_aio *aio)
 {
-	nni_id_map *index = &ex_node->sock->rbmsgmap;
+	exchange_sock_t *s = ex_node->sock;
+	nni_id_map *index = &s->rbmsgmap;
 	uint64_t key = nni_msg_get_timestamp(msg);
 	nni_aio_set_prov_data(aio, NULL);
 
-	if (ex_node->ex->rb_count != 1 || nni_id_get(index, key) != NULL) {
-		log_error("Exchange requires a single ring and unique message keys");
-		nni_msg_free(msg);
+	if (ex_node->ex->rb_count != 1) {
 		return -1;
 	}
 
 	ringBuffer_t *rb = ex_node->ex->rbs[0];
+	bool rollover = rb->size == rb->cap && rb->fullOp != RB_FULL_NONE;
+	if (s->timed) {
+		/* The socket mutex orders concurrent senders. Clamp a late sample
+		 * without inventing future milliseconds. Within a millisecond the
+		 * ring position identifies the row. Index only the first one for
+		 * legacy single-message lookups, including after rollover. */
+		if (key < s->last_ms) {
+			key = s->last_ms;
+			nni_msg_set_timestamp(msg, key);
+		}
+		if (!rollover && rb->size > 0 && key == s->last_ms) {
+			return exchange_handle_msg(ex_node->ex, key, msg, aio);
+		}
+	} else if (nni_id_get(index, key) != NULL) {
+		log_error("Exchange requires unique message keys");
+		return -1;
+	}
+
 	nni_id_map next_batch;
 	nni_id_map *dest = index;
-	if (rb->size == rb->cap && rb->fullOp != RB_FULL_NONE) {
+	if (rollover) {
 		/* Every rollover removes the entire old batch. Reserve the new
 		 * index entry before enqueue takes ownership of the message. */
 		nni_id_map_init(&next_batch, 0, 0, true);
@@ -1030,11 +1064,14 @@ exchange_client_handle_msg(exchange_node_t *ex_node, nni_msg *msg, nni_aio *aio)
 	}
 	if (nni_id_set(dest, key, msg) != 0) {
 		log_error("Failed to index exchange message");
-		nni_msg_free(msg);
 		return -1;
 	}
 
 	int rv = exchange_handle_msg(ex_node->ex, key, msg, aio);
+	if (rv != 0) {
+		/* A failed rollover may still own the same key in the old ring. */
+		nni_id_remove(dest, key);
+	}
 	if (dest == &next_batch) {
 		if (rv == 0 || rb->size == 0) {
 			/* Some persistence failures also empty the ring. */
@@ -1045,11 +1082,10 @@ exchange_client_handle_msg(exchange_node_t *ex_node, nni_msg *msg, nni_aio *aio)
 		}
 	}
 	if (rv != 0) {
-		nni_id_remove(index, key);
 		log_error("Failed to enqueue exchange message");
-		nni_msg_free(msg);
 		return -1;
 	}
+	if (s->timed) s->last_ms = key;
 	return 0;
 }
 
@@ -1064,6 +1100,7 @@ exchange_do_send(exchange_node_t *ex_node, nni_msg *msg, nni_aio *user_aio)
 		// In that case we don't want any more processing.
 		log_error("[***]exchange sock is closed!");
 		log_debug("[%s]exchange sock is closed!", ex_node->ex->topic);
+		nni_aio_set_msg(user_aio, msg);
 		nni_aio_finish_error(user_aio, NNG_EINVAL);
 		return;
 	}
@@ -1072,6 +1109,7 @@ exchange_do_send(exchange_node_t *ex_node, nni_msg *msg, nni_aio *user_aio)
 	if (ret != 0) {
 		log_error("[***]exchange handle msg failed%d!", ret);
 		log_debug("[%s]exchange handle msg failed%d!", ex_node->ex->topic, ret);
+		nni_aio_set_msg(user_aio, msg);
 		nni_aio_finish_error(user_aio, NNG_EINVAL);
 	} else {
 		nng_msg *tmsg = nng_aio_get_msg(user_aio);
@@ -1102,11 +1140,13 @@ exchange_sock_send(void *arg, nni_aio *aio)
 
 	msg = nni_aio_get_msg(aio);
 	nni_aio_set_msg(aio, NULL);
+	nni_aio_set_prov_data(aio, NULL);
 	if (msg == NULL || nni_msg_get_type(msg) != CMD_PUBLISH) {
 		if (msg == NULL)
 			log_error("Get null msg!");
 		else
 			log_error("Invalid msg type %d!", nni_msg_get_type(msg));
+		nni_aio_set_msg(aio, msg);
 		nni_aio_finish_error(aio, NNG_EINVAL);
 		return;
 	}
@@ -1114,6 +1154,7 @@ exchange_sock_send(void *arg, nni_aio *aio)
 	nni_mtx_lock(&s->mtx);
 	if (s->ex_node == NULL) {
 		log_error("NULL s->ex_node!");
+		nni_aio_set_msg(aio, msg);
 		nni_aio_finish_error(aio, NNG_EINVAL);
 		nni_mtx_unlock(&s->mtx);
 		return;
@@ -1155,7 +1196,11 @@ exchange_sock_recv(void *arg, nni_aio *aio)
 
 	nni_aio_set_prov_data(aio, NULL);
 	nni_aio_set_msg(aio, NULL);
-	if (s->ex_node == NULL || s->ex_node->ex->rb_count == 0) {
+
+	/* A socket can be opened before its exchange/ringbus is bound. Keep all
+	 * control operations from dereferencing that missing state. */
+	if (s->ex_node == NULL || s->ex_node->ex == NULL ||
+	    s->ex_node->ex->rb_count != 1 || s->ex_node->ex->rbs[0] == NULL) {
 		nni_mtx_unlock(&s->mtx);
 		nni_aio_finish_error(aio, NNG_ESTATE);
 		return;
@@ -1192,10 +1237,17 @@ exchange_sock_recv(void *arg, nni_aio *aio)
 				nni_aio_finish_error(aio, NNG_EINVAL);
 				return;
 			}
-		} else if (tss[2] == 1) {
+		} else if (tss[2] == 1 || tss[2] == NNG_EXCHANGE_RECV_DRAIN_CHECKED) {
 			/* clean up and return */
 			/* Only one exchange with one ringBuffer now */
 			nng_mtx_lock(s->ex_node->ex->rbs[0]->ring_lock);
+			if (tss[2] == NNG_EXCHANGE_RECV_DRAIN_CHECKED &&
+			    s->ex_node->ex->rbs[0]->size == 0) {
+				nng_mtx_unlock(s->ex_node->ex->rbs[0]->ring_lock);
+				nni_mtx_unlock(&s->mtx);
+				nni_aio_finish_error(aio, NNG_ENOENT);
+				return;
+			}
 			ret = ringBuffer_get_and_clean_msgs(s->ex_node->ex->rbs[0], &count, &list);
 			if (ret != 0) {
 				log_warn("ringBuffer_get_and_clean_msgs failed!");
@@ -1262,7 +1314,9 @@ exchange_sock_bind_exchange(void *arg, const void *v, size_t sz, nni_opt_type t)
 		return rv;
 	}
 
-	rv = exchange_add_ex(s, ex);
+	/* Parquet keys are broker arrival times. Other exchanges, including
+	 * BLF, still use unique application-supplied keys. */
+	rv = exchange_add_ex(s, ex, node->parquet && node->parquet->enable);
 
 	return (rv);
 }

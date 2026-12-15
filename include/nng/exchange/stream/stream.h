@@ -38,6 +38,7 @@ struct parquet_data {
 };
 #endif
 
+/* col_len counts data columns; schema also contains ts at index 0. */
 struct stream_data_out {
 	uint32_t col_len;
 	uint32_t row_len;
@@ -52,11 +53,15 @@ struct stream_data_in {
 	/* Exchange keys / timestamps, aligned with msgs. */
 	uint64_t *keys;
 	uint32_t  len;
+	/* Timed streams use row order to distinguish equal millisecond values.
+	 * Explicit application keys retain the codec's grouping semantics. */
+	bool      timed;
 };
 
-/* Extract MQTT payload pointer and length from an nng_msg.
- * Returns NULL when msg is NULL; *out_len is set to 0 in that case.
- * out_len may be NULL when caller only needs the pointer. */
+/* Extract payload from an nng_msg for stream / exchange codecs.
+ * Prefers nng_msg_payload_ptr (broker MQTT and non-MQTT frames). Only when
+ * that is unset and CMD marks MQTT PUBLISH does it decode once and cache
+ * payload_ptr. Returns NULL when msg is NULL; *out_len may be NULL. */
 NNG_DECL uint8_t *stream_msg_payload(void *msg, uint32_t *out_len);
 
 struct stream_decoded_data {
@@ -76,7 +81,16 @@ NNG_DECL int stream_register(char *name, uint8_t id,
 						 void *(*decode)(void *),
 						 void *(*encode)(void *),
 						 void *(*cmd_parser)(void *));
+/* SUPP_STREAM_PLUGIN: waits for callbacks before unloading dynamic code.
+ * Do not unregister/fini from a codec callback. Without this feature, codecs
+ * have static lifetime: register/unregister/init/fini require quiescent workers;
+ * normal encode/decode/parser calls need no lifecycle synchronization. */
 NNG_DECL int stream_unregister(uint8_t id);
+NNG_DECL bool stream_is_registered(uint8_t id);
+/* Parse sync|async-<uint64 start>-<uint64 end>[-schema]. The schema pointer
+ * borrows input; NULL means no schema suffix. Rejects overflow/empty ranges. */
+NNG_DECL int stream_parse_cmd_range(const char *input, bool *sync,
+    uint64_t *start, uint64_t *end, const char **schema);
 NNG_DECL void *stream_decode(uint8_t id, void *buf);
 NNG_DECL void *stream_encode(uint8_t id, void *buf);
 NNG_DECL void *stream_cmd_parser(uint8_t id, void *buf);
