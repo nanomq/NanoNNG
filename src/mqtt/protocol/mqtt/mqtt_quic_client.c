@@ -342,6 +342,7 @@ mqtt_quic_send_msg(nni_aio *aio, mqtt_sock_t *s)
 	default:
 		log_error("Undefined msg type");
 		nni_mtx_unlock(&s->mtx);
+		nni_aio_set_msg(aio, NULL);
 		nni_msg_free(msg);
 #ifdef NNG_ENABLE_STATS
 		nni_stat_inc(&s->msg_send_drop, 1);
@@ -1090,6 +1091,7 @@ mqtt_quic_sock_close(void *arg)
 	while ((aio = nni_list_first(&s->send_queue)) != NULL) {
 		nni_list_remove(&s->send_queue, aio);
 		msg = nni_aio_get_msg(aio);
+		nni_aio_set_msg(aio, NULL);
 		if (msg != NULL) {
 			nni_msg_free(msg);
 		}
@@ -1352,13 +1354,14 @@ mqtt_quic_pipe_close(void *arg)
 		return 0;
 	}
 	nni_aio     *user_aio;
-	uint16_t 	 count = 0;
+	bool notified = false;
 	mqtt_quic_ctx *ctx;
 	nni_msg *tmsg = nano_msg_notify(p->cparam, s->disconnect_code, 1, false);
-	nni_msg_set_cmd_type(tmsg, CMD_DISCONNECT_EV);
-	// clone once for pub DISCONNECT_EV
-	conn_param_clone(p->cparam);
-	nni_msg_set_conn_param(tmsg, p->cparam);
+	if (tmsg != NULL) {
+		nni_msg_set_cmd_type(tmsg, CMD_DISCONNECT_EV);
+		conn_param_clone(p->cparam);
+		nni_msg_set_conn_param(tmsg, p->cparam);
+	}
 
 	// emulate disconnect notify msg as a normal publish
 	while ((ctx = nni_list_first(&s->recv_queue)) != NULL) {
@@ -1367,15 +1370,16 @@ mqtt_quic_pipe_close(void *arg)
 		nni_list_remove(&s->recv_queue, ctx);
 		user_aio       = ctx->raio;
 		ctx->raio = NULL;
-		nni_aio_set_msg(user_aio, tmsg);
-		// only return pipe closed error once for notification
-		// sync action to avoid NULL conn param
-		count == 0 ? nni_aio_finish_sync(user_aio, NNG_ECONNSHUT, 0)
-		           : nni_aio_finish_error(user_aio, NNG_ECLOSED);
-		// there should be no msg waiting
-		count++;
+		if (!notified && tmsg != NULL) {
+			notified = true;
+			nni_aio_set_msg(user_aio, tmsg);
+			nni_aio_finish_sync(user_aio, NNG_ECONNSHUT, 0);
+		} else {
+			nni_aio_set_msg(user_aio, NULL);
+			nni_aio_finish_error(user_aio, NNG_ECLOSED);
+		}
 	}
-	if (count == 0) {
+	if (!notified && tmsg != NULL) {
 		log_warn("disconnect msg of bridging is lost due to no ctx "
 		            "on receving");
 		nni_msg_free(tmsg);
@@ -1514,19 +1518,19 @@ mqtt_quic_ctx_send(void *arg, nni_aio *aio)
 			}
 		}
 #endif
-		nni_mtx_unlock(&s->mtx);
 		if (qos > 0) {
 #ifdef NNG_HAVE_MQTT_BROKER
-			if (nni_lmq_full(s->bridge_conf->ctx_msgs)) {
+			nng_lmq *queue = s->bridge_conf ? s->bridge_conf->ctx_msgs : NULL;
+			nni_msg *tmsg;
+			if (queue != NULL && nni_lmq_full(queue) &&
+			    nni_lmq_get(queue, &tmsg) == 0) {
 				log_warn("Rolling update overwrites old Message");
-				nni_msg *tmsg;
-				(void) nni_lmq_get(s->bridge_conf->ctx_msgs, &tmsg);
 #ifdef NNG_ENABLE_STATS
 				nni_stat_inc(&s->msg_send_drop, 1);
 #endif
 				nni_msg_free(tmsg);
 			}
-			if (nng_lmq_put(s->bridge_conf->ctx_msgs, msg) != 0) {
+			if (queue == NULL || nng_lmq_put(queue, msg) != 0) {
 				log_warn("Msg lost! put msg to ctx_msgs failed!");
 				nni_msg_free(msg);
 #ifdef NNG_ENABLE_STATS
@@ -1538,15 +1542,14 @@ mqtt_quic_ctx_send(void *arg, nni_aio *aio)
 #endif
 			}
 #else
-			nni_mtx_lock(&s->mtx);
 			if (!nni_list_active(&s->send_queue, aio)) {
 				// cache aio
 				nni_list_append(&s->send_queue, aio);
 				nni_mtx_unlock(&s->mtx);
 				log_warn("client sending msg while disconnected! cached");
+				return;
 			} else {
 				nni_msg_free(msg);
-				nni_mtx_unlock(&s->mtx);
 #ifdef NNG_ENABLE_STATS
 				nni_stat_inc(&s->msg_send_drop, 1);
 #endif
@@ -1560,6 +1563,7 @@ mqtt_quic_ctx_send(void *arg, nni_aio *aio)
 			nni_stat_inc(&s->msg_send_drop, 1);
 #endif
 		}
+		nni_mtx_unlock(&s->mtx);
 		nni_aio_set_msg(aio, NULL);
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 		return;

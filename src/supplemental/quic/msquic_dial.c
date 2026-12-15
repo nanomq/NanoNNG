@@ -577,6 +577,10 @@ quic_dialer_fini(nni_quic_dialer *d)
 	nni_aio_abort(d->qconaio, NNG_ECLOSED);
 	nni_aio_wait(d->qconaio);
 	nni_aio_free(d->qconaio);
+	nng_free(d->ca, 0);
+	nng_free(d->cacert, 0);
+	nng_free(d->key, 0);
+	nng_free(d->password, 0);
 	nni_mtx_fini(&d->mtx);
 	NNI_FREE_STRUCT(d);
 }
