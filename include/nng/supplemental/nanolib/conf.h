@@ -357,6 +357,7 @@ struct conf_bridge_node {
 	conf_tcp     tcp;
 	conf_sqlite  sqlite;
 	nng_aio    **bridge_aio;
+	size_t       bridge_aio_count; // allocated per-work sender slots
 	nng_aio		*resend_aio;
 	nng_dialer  *dialer;
 	nng_lmq		*ctx_msgs;  // only cache qos msg blocked by aio busy

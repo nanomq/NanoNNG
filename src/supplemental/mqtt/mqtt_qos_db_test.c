@@ -397,6 +397,8 @@ test_set_client_offline_msg(void)
 {
 	sqlite3 *db = NULL;
 	nni_mqtt_qos_db_init(&db, NULL, test_db, false);
+	// The batch test leaves messages for this client on a repeated run.
+	NUTS_PASS(nni_mqtt_qos_db_remove_all_client_offline_msg(db, "emqx"));
 
 	nni_time ts = 1650944298;
 
@@ -454,7 +456,11 @@ test_remove_client_offline_msg(void)
 {
 	sqlite3 *db = NULL;
 	nni_mqtt_qos_db_init(&db, NULL, test_db, false);
-	nni_mqtt_qos_db_remove_client_offline_msg(db, 1);
+	int64_t row_id = 0;
+	nni_msg *msg = nni_mqtt_qos_db_get_client_offline_msg(db, &row_id, "emqx");
+	NUTS_ASSERT(msg != NULL);
+	nni_msg_free(msg);
+	NUTS_PASS(nni_mqtt_qos_db_remove_client_offline_msg(db, row_id));
 	nni_mqtt_qos_db_close(db);
 }
 

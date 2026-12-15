@@ -23,6 +23,7 @@
 #include "nng/supplemental/nanolib/topics.h"
 #include "nng/supplemental/nanolib/ringbuffer.h"
 #include <ctype.h>
+#include <limits.h>
 #include <string.h>
 
 static const char *gvin = NULL;
@@ -442,6 +443,24 @@ conf_http_server_parse_ver2(conf_http_server *http_server, cJSON *json)
 	}
 }
 
+// Missing and zero values retain the supplied fallback. The broker rejects
+// an invalid parallel count before sizing the worker arrays.
+static uint64_t
+conf_count_parse_ver2(cJSON *object, const char *key, uint64_t fallback)
+{
+	cJSON *item = cJSON_GetObjectItem(object, key);
+	if (item == NULL) {
+		return fallback;
+	}
+	double value = item->valuedouble;
+	if (!cJSON_IsNumber(item) || !(value >= 0 && value <= INT_MAX) ||
+	    value != (double) (uint64_t) value) {
+		log_error("%s must be a non-negative integer within range", key);
+		return UINT64_MAX;
+	}
+	return value == 0 ? fallback : (uint64_t) value;
+}
+
 static void
 conf_basic_parse_ver2(conf *config, cJSON *jso)
 {
@@ -450,7 +469,8 @@ conf_basic_parse_ver2(conf *config, cJSON *jso)
 		hocon_read_bool(config, daemon, jso_sys);
 		hocon_read_num(config, num_taskq_thread, jso_sys);
 		hocon_read_num(config, max_taskq_thread, jso_sys);
-		hocon_read_num(config, parallel, jso_sys);
+		config->parallel = (uint32_t) conf_count_parse_ver2(
+		    jso_sys, "parallel", config->parallel);
 		hocon_read_bool_base(
 		    config, ipc_internal, "enable_ipc_internal", jso_sys);
 		hocon_read_str(config, hook_ipc_url, jso_sys);
@@ -1710,11 +1730,18 @@ conf_bridge_node_parse(
 		cvector_push_back(node->hybrid_servers, strdup(hybrid_server->valuestring));
 	}
 
-	hocon_read_num_base(node, parallel, "max_parallel_processes", obj);
+	node->parallel = conf_count_parse_ver2(
+	    obj, "max_parallel_processes", node->parallel);
 	update_bridge_node_vin(node, CONF_NODE_SUBSCRIPTION);
 	update_bridge_node_vin(node, CONF_NODE_FORWARD);
 	hocon_read_num(node, max_recv_queue_len, obj);
-	hocon_read_num(node, max_send_queue_len, obj);
+	// An explicit zero disables the memory queue.
+	if (cJSON_GetObjectItem(obj, "max_send_queue_len") != NULL) {
+		uint64_t count = conf_count_parse_ver2(obj, "max_send_queue_len", 0);
+		if (count <= SIZE_MAX / sizeof(void *) / 2) {
+			node->max_send_queue_len = (size_t) count;
+		}
+	}
 	nng_lmq_alloc(&node->ctx_msgs, node->max_send_queue_len);
 	hocon_read_num(node, resend_interval, obj);
 	hocon_read_num(node, resend_wait, obj);
@@ -2000,8 +2027,8 @@ conf_aws_bridge_parse_ver2(conf *config, cJSON *jso)
 
 		node->sub_count = cvector_size(node->sub_list);
 
-		hocon_read_num_base(
-		    node, parallel, "max_parallel_processes", bridge_aws_node);
+		node->parallel = conf_count_parse_ver2(
+		    bridge_aws_node, "max_parallel_processes", node->parallel);
 		cvector_push_back(config->aws_bridge.nodes, node);
 	}
 
