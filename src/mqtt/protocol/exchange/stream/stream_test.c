@@ -643,7 +643,7 @@ test_payload_invalid_bounds_and_decode(void)
 	nng_msg_free(msg);
 }
 
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(NNG_STREAM_DYNAMIC)
 static nng_mtx *call_lock;
 static nng_cv *call_cv;
 static bool call_entered, call_release, unregister_started, unregister_done;
@@ -723,7 +723,7 @@ test_unregister_waits_for_callback(void)
 NUTS_TESTS = {
 	{ "raw typed MQTT publish", test_raw_typed_publish },
 	{ "payload invalid bounds and decode", test_payload_invalid_bounds_and_decode },
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(NNG_STREAM_DYNAMIC)
 	{ "unregister waits for callback", test_unregister_waits_for_callback },
 #endif
 	{ "stream sys basic test", test_stream_sys_basic },

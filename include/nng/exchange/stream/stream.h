@@ -15,6 +15,11 @@
 #include "nng/supplemental/nanolib/parquet_data.h"
 #endif
 
+/* Dynamic codecs can be loaded without the message routing runtime. */
+#if defined(SUPP_STREAM_PLUGIN) || (defined(SUPP_PLUGIN) && defined(SUPP_AI_STREAM))
+#define NNG_STREAM_DYNAMIC
+#endif
+
 typedef struct stream_node {
 	char *name;
 	uint8_t id;
@@ -81,8 +86,8 @@ NNG_DECL int stream_register(char *name, uint8_t id,
 						 void *(*decode)(void *),
 						 void *(*encode)(void *),
 						 void *(*cmd_parser)(void *));
-/* SUPP_STREAM_PLUGIN: waits for callbacks before unloading dynamic code.
- * Do not unregister/fini from a codec callback. Without this feature, codecs
+/* Dynamic builds wait for active callbacks before unloading code.
+ * Do not unregister/fini from a codec callback. In static builds, codecs
  * have static lifetime: register/unregister/init/fini require quiescent workers;
  * normal encode/decode/parser calls need no lifecycle synchronization. */
 NNG_DECL int stream_unregister(uint8_t id);
