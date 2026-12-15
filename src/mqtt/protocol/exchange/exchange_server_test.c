@@ -127,7 +127,8 @@ client_publish(nng_socket sock, const char *topic, uint64_t key, uint8_t *payloa
 	nng_msg *msg = nng_aio_get_msg(aio);
 	if (rv != 0) {
 		/* Failed sends retain caller ownership, including a full ring. */
-		NUTS_TRUE(msg == pubmsg && msgList == NULL);
+		NUTS_ASSERT(msg == pubmsg && msgList == NULL);
+		NUTS_TRUE(nng_msg_get_timestamp(msg) == key);
 		nng_msg_free(msg);
 	} else if (msgList != NULL && msg != NULL) {
 		lenp = nng_msg_get_proto_data(msg);
@@ -139,7 +140,7 @@ client_publish(nng_socket sock, const char *topic, uint64_t key, uint8_t *payloa
 }
 
 static void
-test_rollover_index(nng_socket sock, enum fullOption mode)
+client_set_full_op(nng_socket sock, enum fullOption mode)
 {
 	nng_aio *aio;
 	nng_msg *cmd;
@@ -153,7 +154,12 @@ test_rollover_index(nng_socket sock, enum fullOption mode)
 	NUTS_PASS(nng_aio_result(aio));
 	nng_msg_free(cmd);
 	nng_aio_free(aio);
+}
 
+static void
+test_rollover_index(nng_socket sock, enum fullOption mode)
+{
+	client_set_full_op(sock, mode);
 	nni_id_map *index;
 	NUTS_PASS(nng_socket_get_ptr(sock, NNG_OPT_EXCHANGE_GET_RBMSGMAP, (void **) &index));
 	uint64_t first = UINT64_C(1) << 32;
@@ -348,7 +354,7 @@ test_timed_exchange(void)
 	NUTS_PASS(nng_rep0_open(&peer));
 	sock.data = &peer;
 	NUTS_PASS(nng_exchange_client_open(&sock));
-	ringBuffer_node rb = { .name = "clock", .cap = 3, .fullOp = RB_FULL_RETURN };
+	ringBuffer_node rb = { .name = "clock", .cap = 3, .fullOp = RB_FULL_NONE };
 	ringBuffer_node *rings[] = { &rb };
 	conf_parquet parquet = { .enable = true };
 	conf_exchange_node cfg = {
@@ -365,6 +371,9 @@ test_timed_exchange(void)
 	NUTS_PASS(client_publish(sock, "time", t, values + 1, 1, 0, false));
 	/* A late sender cannot place an earlier time after newer rows. */
 	NUTS_PASS(client_publish(sock, "time", t - 1, values + 2, 1, 0, false));
+	/* A rejected late publish must retain the caller's timestamp. */
+	NUTS_FAIL(client_publish(sock, "time", t - 1, values, 1, 0, false), NNG_EINVAL);
+	client_set_full_op(sock, RB_FULL_RETURN);
 	uint32_t count;
 	nng_msg **snapshot;
 	client_get_msgs(sock, t, t, true, &count, &snapshot);
@@ -394,6 +403,12 @@ test_timed_exchange(void)
 	nng_msg_free(snapshot[0]);
 	nng_msg_free(snapshot[1]);
 	nng_free(snapshot, count * sizeof(*snapshot));
+#if !defined(SUPP_PARQUET) && !defined(SUPP_BLF)
+	/* A failed file rollover also returns the incoming message. */
+	client_set_full_op(sock, RB_FULL_FILE);
+	NUTS_PASS(client_publish(sock, "time", t + 1, values, 1, 0, false));
+	NUTS_FAIL(client_publish(sock, "time", t, values, 1, 0, false), NNG_EINVAL);
+#endif
 	NUTS_PASS(nng_close(sock));
 	NUTS_PASS(nng_close(peer));
 }
