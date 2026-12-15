@@ -54,6 +54,9 @@ parquet_file_range *parquet_file_range_alloc(
 void parquet_file_range_free(parquet_file_range *range);
 
 void parquet_object_set_cb(parquet_object *obj, parquet_cb cb);
+/* Both submission functions consume a non-NULL elem, including on rejection.
+ * A rejected write completes its AIO asynchronously with NNG_ESTATE and a NULL
+ * ranges output; aio_arg is still supplied for the caller's completion cleanup. */
 int  parquet_write_batch_async(parquet_object *elem);
 // Write a batch to a temporary Parquet file, utilize it in scenarios where a
 // single file is sufficient for writing, sending, and subsequent deletion.

@@ -35,6 +35,8 @@ extern "C" {
 /* Local exchange socket recv operation for {start, end, operation}.
  * The caller owns one nng_msg reference per result and the result array. */
 #define NNG_EXCHANGE_RECV_SNAPSHOT 3
+/* Drain the ring, reporting NNG_ENOENT if it was already empty. */
+#define NNG_EXCHANGE_RECV_DRAIN_CHECKED 4
 
 NNG_DECL int nng_exchange_client_open(nng_socket *sock);
 
@@ -47,6 +49,8 @@ NNG_DECL int nng_exchange_client_open(nng_socket *sock);
 typedef int (*nng_exchange_mqtt_publish_fn)(const char *topic, const void *payload,
     uint32_t len, uint8_t qos, bool retain);
 
+/* A callback must return promptly and must not call this setter recursively.
+ * Clearing it waits for the current call and interrupts replay pacing. */
 NNG_DECL void nng_exchange_set_mqtt_publish_fn(nng_exchange_mqtt_publish_fn fn);
 
 /* Parsed form of: replay-<start_key>-<end_key>-<interval_ms>-<pub_topic> */
