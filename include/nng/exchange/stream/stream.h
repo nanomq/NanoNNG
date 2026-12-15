@@ -99,6 +99,9 @@ NNG_DECL int stream_parse_cmd_range(const char *input, bool *sync,
 NNG_DECL void *stream_decode(uint8_t id, void *buf);
 NNG_DECL void *stream_encode(uint8_t id, void *buf);
 NNG_DECL void *stream_cmd_parser(uint8_t id, void *buf);
+/* Returns 0 if the registry is already ready. In dynamic builds, callers
+ * (including codec callbacks) get NNG_ECLOSED while fini drains callbacks.
+ * Initialization can be retried after fini returns. */
 NNG_DECL int stream_sys_init(void);
 NNG_DECL void stream_sys_fini(void);
 

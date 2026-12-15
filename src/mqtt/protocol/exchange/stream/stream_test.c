@@ -646,7 +646,8 @@ test_payload_invalid_bounds_and_decode(void)
 #if defined(NNG_STREAM_DYNAMIC)
 static nng_mtx *call_lock;
 static nng_cv *call_cv;
-static bool call_entered, call_release, unregister_started, unregister_done;
+static bool call_entered, call_release, call_returning, drained;
+static int init_result, unregister_result;
 
 static void *
 blocking_encode(void *arg)
@@ -656,63 +657,104 @@ blocking_encode(void *arg)
 	nng_cv_wake(call_cv);
 	while (!call_release) nng_cv_wait(call_cv);
 	nng_mtx_unlock(call_lock);
+
+	init_result = stream_sys_init();
+	nng_mtx_lock(call_lock);
+	call_returning = true;
+	nng_cv_wake(call_cv);
+	nng_mtx_unlock(call_lock);
 	return arg;
 }
 
 static void
-codec_call_thread(void *unused)
+codec_call_thread(void *arg)
 {
-	(void) unused;
-	NUTS_ASSERT(stream_encode(TEST_STREAM_ID, &call_entered) == &call_entered);
+	bool *encoded = arg;
+	*encoded = stream_encode(TEST_STREAM_ID, arg) == arg;
 }
 
 static void
-codec_unregister_thread(void *unused)
+codec_remove_thread(void *arg)
 {
-	(void) unused;
+	if (*(bool *) arg) {
+		stream_sys_fini();
+	} else {
+		unregister_result = stream_unregister(TEST_STREAM_ID);
+	}
 	nng_mtx_lock(call_lock);
-	unregister_started = true;
-	nng_cv_wake(call_cv);
+	drained = call_returning;
 	nng_mtx_unlock(call_lock);
-	NUTS_PASS(stream_unregister(TEST_STREAM_ID));
+}
+
+static void
+check_codec_drain(bool finalize)
+{
+	nng_thread *caller, *remover;
+	bool encoded = false;
+	NUTS_PASS(stream_sys_init());
+	NUTS_PASS(nng_mtx_alloc(&call_lock));
+	NUTS_PASS(nng_cv_alloc(&call_cv, call_lock));
+	call_entered = call_release = call_returning = drained = false;
+	NUTS_PASS(stream_register(nng_strdup("blocking"), TEST_STREAM_ID,
+	    blocking_encode, blocking_encode, blocking_encode));
+	NUTS_PASS(nng_thread_create(&caller, codec_call_thread, &encoded));
 	nng_mtx_lock(call_lock);
-	unregister_done = true;
-	nng_cv_wake(call_cv);
+	nng_time deadline = nng_clock() + 5000;
+	while (!call_entered) {
+		NUTS_ASSERT(nng_cv_until(call_cv, deadline) == 0);
+	}
 	nng_mtx_unlock(call_lock);
+	NUTS_PASS(nng_thread_create(&remover, codec_remove_thread, &finalize));
+	deadline = nng_clock() + 5000;
+	while (stream_is_registered(TEST_STREAM_ID) && nng_clock() < deadline) {
+		nng_msleep(1);
+	}
+	NUTS_ASSERT(!stream_is_registered(TEST_STREAM_ID));
+
+	/* Taking the registry lock verifies that removal reached the drain.
+	 * The ID must still be reserved while the callback is blocked. */
+	char *name = nng_strdup("replacement");
+	int rv = stream_register(name, TEST_STREAM_ID,
+	    blocking_encode, blocking_encode, blocking_encode);
+	NUTS_FAIL(rv, finalize ? NNG_ECLOSED : NNG_EEXIST);
+	if (rv != 0) nng_strfree(name);
+
+	nng_mtx_lock(call_lock);
+	call_release = true;
+	nng_cv_wake(call_cv);
+	deadline = nng_clock() + 5000;
+	while (!call_returning) {
+		NUTS_ASSERT(nng_cv_until(call_cv, deadline) == 0);
+	}
+	nng_mtx_unlock(call_lock);
+	nng_thread_destroy(caller);
+	nng_thread_destroy(remover);
+	NUTS_TRUE(encoded);
+	NUTS_TRUE(drained);
+	NUTS_ASSERT(!stream_is_registered(TEST_STREAM_ID));
+	if (finalize) {
+		NUTS_FAIL(init_result, NNG_ECLOSED);
+		NUTS_PASS(stream_sys_init());
+	} else {
+		NUTS_PASS(unregister_result);
+		NUTS_PASS(init_result);
+	}
+	NUTS_NULL(stream_encode(TEST_STREAM_ID, &encoded));
+	nng_cv_free(call_cv);
+	nng_mtx_free(call_lock);
+	stream_sys_fini();
 }
 
 static void
 test_unregister_waits_for_callback(void)
 {
-	nng_thread *caller, *remover;
-	NUTS_PASS(stream_sys_init());
-	NUTS_PASS(nng_mtx_alloc(&call_lock));
-	NUTS_PASS(nng_cv_alloc(&call_cv, call_lock));
-	call_entered = call_release = unregister_started = unregister_done = false;
-	NUTS_PASS(stream_register(nng_strdup("blocking"), TEST_STREAM_ID,
-	    blocking_encode, blocking_encode, blocking_encode));
-	NUTS_PASS(nng_thread_create(&caller, codec_call_thread, NULL));
-	nng_mtx_lock(call_lock);
-	while (!call_entered) nng_cv_wait(call_cv);
-	nng_mtx_unlock(call_lock);
-	NUTS_PASS(nng_thread_create(&remover, codec_unregister_thread, NULL));
-	nng_mtx_lock(call_lock);
-	while (!unregister_started) nng_cv_wait(call_cv);
-	nng_mtx_unlock(call_lock);
-	/* Give an incorrectly non-blocking unregister time to return. */
-	nng_msleep(20);
-	nng_mtx_lock(call_lock);
-	NUTS_TRUE(!unregister_done);
-	call_release = true;
-	nng_cv_wake(call_cv);
-	nng_mtx_unlock(call_lock);
-	nng_thread_destroy(caller);
-	nng_thread_destroy(remover);
-	NUTS_TRUE(unregister_done);
-	NUTS_NULL(stream_encode(TEST_STREAM_ID, NULL));
-	nng_cv_free(call_cv);
-	nng_mtx_free(call_lock);
-	stream_sys_fini();
+	check_codec_drain(false);
+}
+
+static void
+test_init_during_fini(void)
+{
+	check_codec_drain(true);
 }
 
 // ============================================================================
@@ -725,6 +767,7 @@ NUTS_TESTS = {
 	{ "payload invalid bounds and decode", test_payload_invalid_bounds_and_decode },
 #if defined(NNG_STREAM_DYNAMIC)
 	{ "unregister waits for callback", test_unregister_waits_for_callback },
+	{ "codec init during finalization", test_init_during_fini },
 #endif
 	{ "stream sys basic test", test_stream_sys_basic },
 	{ "stream sys double init", test_stream_sys_double_init },
