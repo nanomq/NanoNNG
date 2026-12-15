@@ -20,7 +20,9 @@
 #include "nng/protocol/mqtt/mqtt_parser.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 
 static void conf_bridge_parse(conf *nanomq_conf, const char *path);
 static void conf_aws_bridge_parse(conf *nanomq_conf, const char *path);
@@ -422,6 +424,21 @@ conf_tls_parse(
 
 
 
+// Reject invalid work counts before the broker allocates any sender slots.
+static uint64_t
+conf_count_parse(const char *value)
+{
+	char *end;
+	errno = 0;
+	unsigned long long count = strtoull(value, &end, 10);
+	if (value[0] == '-' || end == value || *end != '\0' ||
+	    errno == ERANGE || count > INT_MAX) {
+		log_error("invalid non-negative integer in configuration");
+		return UINT64_MAX;
+	}
+	return count;
+}
+
 static void
 conf_basic_parse(conf *config, const char *path)
 {
@@ -464,9 +481,9 @@ conf_basic_parse(conf *config, const char *path)
 			nng_strfree(value);
 		} else if ((value = get_conf_value(line, sz, "parallel")) !=
 		    NULL) {
-			n = atoi(value);
-			if (n > 0)
-				config->parallel = n;
+			uint64_t count = conf_count_parse(value);
+			if (count > 0)
+				config->parallel = (uint32_t) count;
 			nng_strfree(value);
 		} else if ((value = get_conf_value(
 		                line, sz, "property_size")) != NULL) {
@@ -3673,7 +3690,9 @@ conf_bridge_node_init(conf_bridge_node *node)
 	node->will_qos     = 0;
 	node->will_retain  = false;
 
+	node->max_send_queue_len = 24;
 	node->bridge_aio   = NULL;
+	node->bridge_aio_count = 0;
 	node->bridge_arg   = NULL;
 
 	conf_sqlite_init(&node->sqlite);
@@ -3873,12 +3892,14 @@ conf_bridge_node_parse_with_name(const char *path,const char *key_prefix, const 
 			free(value);
 		} else if ((value = get_conf_value_with_prefix2(line, sz,
 		                key_prefix, name, ".parallel")) != NULL) {
-			node->parallel = atoi(value);
+			node->parallel = conf_count_parse(value);
 			free(value);
 		} else if ((value = get_conf_value_with_prefix2(line, sz,
 		                key_prefix, name, ".max_send_queue_len")) != NULL) {
-			node->max_send_queue_len = atoi(value);
-			nng_lmq_alloc(&node->ctx_msgs, node->max_send_queue_len);
+			uint64_t count = conf_count_parse(value);
+			if (count <= SIZE_MAX / sizeof(void *) / 2) {
+				node->max_send_queue_len = (size_t) count;
+			}
 			free(value);
 		} else if ((value = get_conf_value_with_prefix2(line, sz,
 		                key_prefix, name, ".resend_interval")) != NULL) {
@@ -3957,6 +3978,8 @@ conf_bridge_node_parse_with_name(const char *path,const char *key_prefix, const 
 		    node, path, key_prefix, name);
 	}
 
+	// Allocate once, even if the legacy config omits the queue length.
+	nng_lmq_alloc(&node->ctx_msgs, node->max_send_queue_len);
 	conf_bridge_node_parse_subs(node, path, key_prefix, name);
 	conf_bridge_node_parse_forwards(node, path, key_prefix, name);
 
@@ -4094,6 +4117,7 @@ conf_bridge_node_destroy(conf_bridge_node *node)
 	if (node->ctx_msgs) {
 		nng_lmq_flush(node->ctx_msgs);
 		nng_lmq_free(node->ctx_msgs);
+		node->ctx_msgs = NULL;
 	}
 	if (node->forwards_count > 0 && node->forwards_list) {
 		for (size_t i = 0; i < node->forwards_count; i++) {

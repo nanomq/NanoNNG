@@ -160,6 +160,9 @@ test_conf_parse(void)
 		NUTS_TRUE(strncmp(conf->url, "nmq-tcp://0.0.0.0:1883", 22) == 0);
 		print_conf(conf);
 	}
+	NUTS_ASSERT(conf->bridge.count >= 2);
+	NUTS_TRUE(nng_lmq_cap(conf->bridge.nodes[0]->ctx_msgs) == 32);
+	NUTS_TRUE(nng_lmq_cap(conf->bridge.nodes[1]->ctx_msgs) == 24);
 	// requests with a url are enabled, requests without one are not
 	NUTS_TRUE(conf->auth_http.auth_req.enable);
 	NUTS_TRUE(!conf->auth_http.super_req.enable);
@@ -900,7 +903,43 @@ test_bridge_tls_verification_config(void)
 	}
 }
 
+static void
+test_bridge_parallel_config(void)
+{
+	const struct {
+		const char *value;
+		uint64_t expected;
+	} cases[] = {
+		{ "0", 2 }, { "3", 3 }, { "-1", UINT64_MAX },
+		{ "1.5", UINT64_MAX }, { "2147483648", UINT64_MAX },
+		{ "\"3\"", UINT64_MAX },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		conf_bridge_node node = { 0 };
+		conf_sqlite defaults = { 0 };
+		cJSON *obj = cJSON_Parse(
+		    "{\"test\":{\"server\":\"mqtt-tcp://localhost:1883\"}}");
+		NUTS_ASSERT(obj != NULL);
+		cJSON *bridge = cJSON_GetObjectItem(obj, "test");
+		NUTS_ASSERT(cJSON_AddItemToObject(bridge, "max_parallel_processes",
+		    cJSON_Parse(cases[i].value)));
+		if (i < 2) {
+			NUTS_ASSERT(cJSON_AddNumberToObject(bridge,
+			    "max_send_queue_len", i == 0 ? 0 : 32) != NULL);
+		}
+		conf_bridge_node_init(&node);
+		conf_bridge_node_parse(&node, &defaults, bridge);
+		NUTS_ASSERT(node.ctx_msgs != NULL);
+		NUTS_TRUE(nng_lmq_cap(node.ctx_msgs) == (i == 0 ? 0 : i == 1 ? 32 : 24));
+		NUTS_TRUE(node.parallel == cases[i].expected);
+		NUTS_TRUE(node.bridge_aio_count == 0);
+		conf_bridge_node_destroy(&node);
+		cJSON_Delete(obj);
+	}
+}
+
 NUTS_TESTS = {
+   {"bridge parallel config", test_bridge_parallel_config},
    {"bridge TLS verification config", test_bridge_tls_verification_config},
    {"get size", test_get_size},
    {"get time", test_get_time},
