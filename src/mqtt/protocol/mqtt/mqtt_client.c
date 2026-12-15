@@ -581,6 +581,7 @@ mqtt_send_msg(nni_aio *aio, mqtt_ctx_t *arg)
 
 	default:
 		nni_mtx_unlock(&s->mtx);
+		nni_aio_set_msg(aio, NULL);
 		nni_msg_free(msg);
 		log_warn("Malformed msg dropped!");
 #ifdef NNG_ENABLE_STATS
@@ -715,29 +716,34 @@ mqtt_pipe_close(void *arg)
 	}
 
 	// Return disconnect event to broker, only when compiled with nanomq
-	uint16_t count = 0;
+	bool notified = false;
 	mqtt_ctx_t *ctx;
 	// event msg with retain flag, only for bridging
 	nni_msg *tmsg = nano_msg_notify(p->cparam, SERVER_SHUTTING_DOWN, 1, false);
-	nni_msg_set_cmd_type(tmsg, CMD_DISCONNECT_EV);
-	// clone once for DISCONNECT_EV state
-	conn_param_clone(p->cparam);
-	nni_msg_set_conn_param(tmsg, p->cparam);
+	if (tmsg != NULL) {
+		nni_msg_set_cmd_type(tmsg, CMD_DISCONNECT_EV);
+		// The one notification recipient owns this connection reference.
+		conn_param_clone(p->cparam);
+		nni_msg_set_conn_param(tmsg, p->cparam);
+	}
 	// return error to all receving aio
 	// emulate disconnect notify msg as a normal publish
 	while ((ctx = nni_list_first(&s->recv_queue)) != NULL) {
 		nni_list_remove(&s->recv_queue, ctx);
 		user_aio  = ctx->raio;
 		ctx->raio = NULL;
-		nni_aio_set_msg(user_aio, tmsg);
-		// only return pipe closed error once for notification
-		// sync action to avoid NULL conn param
-		count == 0 ? nni_aio_finish_sync(user_aio, NNG_ECONNSHUT, 0)
-		           : nni_aio_finish_error(user_aio, NNG_ECLOSED);
-		// there should be no msg waiting
-		count++;
+		if (!notified && tmsg != NULL) {
+			notified = true;
+			nni_aio_set_msg(user_aio, tmsg);
+			// Only one receiver owns the disconnect notification.
+			nni_aio_finish_sync(user_aio, NNG_ECONNSHUT, 0);
+		} else {
+			// Error-only receivers must never borrow that message.
+			nni_aio_set_msg(user_aio, NULL);
+			nni_aio_finish_error(user_aio, NNG_ECLOSED);
+		}
 	}
-	if (count == 0) {
+	if (!notified && tmsg != NULL) {
 		log_warn("disconnect msg of bridging is lost due to no ctx on receving");
 		nni_msg_free(tmsg);
 		conn_param_free(p->cparam);
@@ -1411,7 +1417,7 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 	mqtt_sock_t *s   = ctx->mqtt_sock;
 	mqtt_pipe_t *p;
 	nni_msg     *msg;
-	uint8_t      qos;
+	uint8_t      qos = 0;
 	uint16_t     packet_id;
 
 	if (nni_aio_begin(aio) != 0) {

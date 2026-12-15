@@ -18,18 +18,21 @@
 #define MQTT_V311_NOT_AUTHORIZED 0x05
 
 typedef struct {
-	nng_aio    *accept_aio;
-	nng_aio    *send_aio;
-	nng_stream *stream;
-	uint8_t     connack[8];
-	size_t      connack_len;
-} reject_server;
+	nng_stream_listener *listener;
+	nng_socket           socket;
+	nng_dialer           dialer;
+	nng_aio             *accept_aio;
+	nng_aio             *send_aio;
+	nng_stream          *stream;
+	uint8_t              connack[8];
+	size_t               connack_len;
+} connack_server;
 
 static void
-reject_server_accept_cb(void *arg)
+connack_server_accept_cb(void *arg)
 {
-	reject_server *server = arg;
-	nng_iov        iov;
+	connack_server *server = arg;
+	nng_iov         iov;
 
 	if (nng_aio_result(server->accept_aio) != 0) {
 		return;
@@ -43,60 +46,79 @@ reject_server_accept_cb(void *arg)
 	nng_stream_send(server->stream, server->send_aio);
 }
 
+static void
+connack_server_open(connack_server *server, uint8_t version, bool scram)
+{
+	nng_msg *connmsg;
+	char     url[64];
+	int      port;
+
+	NUTS_PASS(nng_aio_alloc(
+	    &server->accept_aio, connack_server_accept_cb, server));
+	NUTS_PASS(nng_aio_alloc(&server->send_aio, NULL, NULL));
+	NUTS_PASS(nng_stream_listener_alloc(
+	    &server->listener, "tcp://127.0.0.1"));
+	NUTS_PASS(nng_stream_listener_listen(server->listener));
+	NUTS_PASS(nng_stream_listener_get_int(
+	    server->listener, NNG_OPT_TCP_BOUND_PORT, &port));
+	snprintf(url, sizeof(url), "mqtt-tcp://127.0.0.1:%d", port);
+
+	if (version == MQTT_PROTOCOL_VERSION_v5) {
+		NUTS_PASS(nng_mqttv5_client_open(&server->socket));
+	} else {
+		NUTS_PASS(nng_mqtt_client_open(&server->socket));
+	}
+	NUTS_PASS(nng_dialer_create(&server->dialer, server->socket, url));
+	NUTS_PASS(nng_mqtt_msg_alloc(&connmsg, 0));
+	nng_mqtt_msg_set_packet_type(connmsg, NNG_MQTT_CONNECT);
+	nng_mqtt_msg_set_connect_proto_version(connmsg, version);
+	nng_mqtt_msg_set_connect_clean_session(connmsg, true);
+	if (scram) {
+		nng_mqtt_msg_set_connect_user_name(connmsg, "user");
+		nng_mqtt_msg_set_connect_password(connmsg, "pass");
+		NUTS_PASS(nng_dialer_set_bool(
+		    server->dialer, NNG_OPT_MQTT_ENABLE_SCRAM, true));
+	}
+	NUTS_PASS(nng_dialer_set_ptr(
+	    server->dialer, NNG_OPT_MQTT_CONNMSG, connmsg));
+
+	nng_stream_listener_accept(server->listener, server->accept_aio);
+}
+
+static void
+connack_server_close(connack_server *server)
+{
+	nng_aio_wait(server->accept_aio);
+	NUTS_PASS(nng_aio_result(server->accept_aio));
+	nng_aio_wait(server->send_aio);
+	NUTS_PASS(nng_aio_result(server->send_aio));
+	NUTS_PASS(nng_dialer_close(server->dialer));
+	NUTS_PASS(nng_close(server->socket));
+	nng_stream_listener_close(server->listener);
+	if (server->stream != NULL) {
+		nng_stream_close(server->stream);
+		nng_stream_free(server->stream);
+	}
+	nng_stream_listener_free(server->listener);
+	nng_aio_free(server->send_aio);
+	nng_aio_free(server->accept_aio);
+}
+
 void
 test_rejected_connack_fails_negotiation(void)
 {
-	reject_server server = {
+	connack_server server = {
 		.connack     = { 0x20, 0x02, 0x00, MQTT_V311_NOT_AUTHORIZED },
 		.connack_len = 4,
 	};
-	nng_stream_listener *listener = NULL;
-	nng_socket           socket;
-	nng_dialer           dialer;
-	nng_msg             *connmsg = NULL;
-	char                 url[64];
-	int                  port;
-	int                  reason;
+	int reason;
 
-	NUTS_PASS(nng_aio_alloc(
-	    &server.accept_aio, reject_server_accept_cb, &server));
-	NUTS_PASS(nng_aio_alloc(&server.send_aio, NULL, NULL));
-	NUTS_PASS(nng_stream_listener_alloc(&listener, "tcp://127.0.0.1"));
-	NUTS_PASS(nng_stream_listener_listen(listener));
-	NUTS_PASS(nng_stream_listener_get_int(
-	    listener, NNG_OPT_TCP_BOUND_PORT, &port));
-	snprintf(url, sizeof(url), "mqtt-tcp://127.0.0.1:%d", port);
-
-	NUTS_PASS(nng_mqtt_client_open(&socket));
-	NUTS_PASS(nng_dialer_create(&dialer, socket, url));
-	NUTS_PASS(nng_mqtt_msg_alloc(&connmsg, 0));
-	nng_mqtt_msg_set_packet_type(connmsg, NNG_MQTT_CONNECT);
-	nng_mqtt_msg_set_connect_proto_version(
-	    connmsg, MQTT_PROTOCOL_VERSION_v311);
-	nng_mqtt_msg_set_connect_clean_session(connmsg, true);
-	NUTS_PASS(nng_dialer_set_ptr(dialer, NNG_OPT_MQTT_CONNMSG, connmsg));
-
-	nng_stream_listener_accept(listener, server.accept_aio);
-	NUTS_FAIL(nng_dialer_start(dialer, 0), NNG_ECONNREFUSED);
-	NUTS_PASS(
-	    nng_dialer_get_int(dialer, NNG_OPT_MQTT_CONNECT_REASON, &reason));
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
+	NUTS_FAIL(nng_dialer_start(server.dialer, 0), NNG_ECONNREFUSED);
+	NUTS_PASS(nng_dialer_get_int(
+	    server.dialer, NNG_OPT_MQTT_CONNECT_REASON, &reason));
 	NUTS_TRUE(reason == MQTT_V311_NOT_AUTHORIZED);
-
-	nng_aio_wait(server.accept_aio);
-	NUTS_PASS(nng_aio_result(server.accept_aio));
-	nng_aio_wait(server.send_aio);
-	NUTS_PASS(nng_aio_result(server.send_aio));
-
-	NUTS_PASS(nng_dialer_close(dialer));
-	NUTS_PASS(nng_close(socket));
-	nng_stream_listener_close(listener);
-	if (server.stream != NULL) {
-		nng_stream_close(server.stream);
-		nng_stream_free(server.stream);
-	}
-	nng_stream_listener_free(listener);
-	nng_aio_free(server.send_aio);
-	nng_aio_free(server.accept_aio);
+	connack_server_close(&server);
 }
 
 // Connect an MQTT 5 client to a server that answers with the given bytes,
@@ -105,65 +127,21 @@ test_rejected_connack_fails_negotiation(void)
 static int
 v5_negotiate(const uint8_t *reply, size_t reply_len, bool scram)
 {
-	reject_server        server = { 0 };
-	nng_stream_listener *listener = NULL;
-	nng_socket           socket;
-	nng_dialer           dialer;
-	nng_msg             *connmsg = NULL;
-	char                 url[64];
-	int                  port;
-	int                  reason;
+	connack_server server = { 0 };
+	int            reason;
 
-	NUTS_TRUE(reply_len <= sizeof(server.connack));
+	NUTS_ASSERT(reply_len <= sizeof(server.connack));
 	memcpy(server.connack, reply, reply_len);
 	server.connack_len = reply_len;
 
-	NUTS_PASS(nng_aio_alloc(
-	    &server.accept_aio, reject_server_accept_cb, &server));
-	NUTS_PASS(nng_aio_alloc(&server.send_aio, NULL, NULL));
-	NUTS_PASS(nng_stream_listener_alloc(&listener, "tcp://127.0.0.1"));
-	NUTS_PASS(nng_stream_listener_listen(listener));
-	NUTS_PASS(nng_stream_listener_get_int(
-	    listener, NNG_OPT_TCP_BOUND_PORT, &port));
-	snprintf(url, sizeof(url), "mqtt-tcp://127.0.0.1:%d", port);
-
-	NUTS_PASS(nng_mqttv5_client_open(&socket));
-	NUTS_PASS(nng_dialer_create(&dialer, socket, url));
-	NUTS_PASS(nng_mqtt_msg_alloc(&connmsg, 0));
-	nng_mqtt_msg_set_packet_type(connmsg, NNG_MQTT_CONNECT);
-	nng_mqtt_msg_set_connect_proto_version(
-	    connmsg, MQTT_PROTOCOL_VERSION_v5);
-	nng_mqtt_msg_set_connect_clean_session(connmsg, true);
-	if (scram) {
-		nng_mqtt_msg_set_connect_user_name(connmsg, "user");
-		nng_mqtt_msg_set_connect_password(connmsg, "pass");
-		NUTS_PASS(nng_dialer_set_bool(
-		    dialer, NNG_OPT_MQTT_ENABLE_SCRAM, true));
-	}
-	NUTS_PASS(nng_dialer_set_ptr(dialer, NNG_OPT_MQTT_CONNMSG, connmsg));
-
-	nng_stream_listener_accept(listener, server.accept_aio);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v5, scram);
 	// A rejected handshake may fail the dial or close the pipe right
 	// after it; either way the reason code tells the outcome.
-	(void) nng_dialer_start(dialer, 0);
-	NUTS_PASS(
-	    nng_dialer_get_int(dialer, NNG_OPT_MQTT_CONNECT_REASON, &reason));
+	(void) nng_dialer_start(server.dialer, 0);
+	NUTS_PASS(nng_dialer_get_int(
+	    server.dialer, NNG_OPT_MQTT_CONNECT_REASON, &reason));
 
-	nng_aio_wait(server.accept_aio);
-	NUTS_PASS(nng_aio_result(server.accept_aio));
-	nng_aio_wait(server.send_aio);
-	NUTS_PASS(nng_aio_result(server.send_aio));
-
-	NUTS_PASS(nng_dialer_close(dialer));
-	NUTS_PASS(nng_close(socket));
-	nng_stream_listener_close(listener);
-	if (server.stream != NULL) {
-		nng_stream_close(server.stream);
-		nng_stream_free(server.stream);
-	}
-	nng_stream_listener_free(listener);
-	nng_aio_free(server.send_aio);
-	nng_aio_free(server.accept_aio);
+	connack_server_close(&server);
 	return (reason);
 }
 
@@ -206,6 +184,134 @@ test_v5_scram_connack_without_properties(void)
 }
 #endif
 
+static nng_msg *
+qos1_publish(uint8_t payload)
+{
+	nng_msg *msg;
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PUBLISH);
+	nng_mqtt_msg_set_publish_qos(msg, 1);
+	NUTS_PASS(nng_mqtt_msg_set_publish_topic(msg, "out/test"));
+	NUTS_PASS(nng_mqtt_msg_set_publish_payload(msg, &payload, 1));
+	return msg;
+}
+
+static void
+read_exact(nng_stream *stream, nng_aio *aio, uint8_t *buf, size_t len)
+{
+	while (len != 0) {
+		nng_iov iov = { .iov_buf = buf, .iov_len = len };
+		NUTS_PASS(nng_aio_set_iov(aio, 1, &iov));
+		nng_stream_recv(stream, aio);
+		nng_aio_wait(aio);
+		NUTS_ASSERT(nng_aio_result(aio) == 0 && nng_aio_count(aio) > 0);
+		buf += nng_aio_count(aio);
+		len -= nng_aio_count(aio);
+	}
+}
+
+static void
+read_connect(connack_server *server, nng_aio *wire)
+{
+	uint8_t buf[128];
+	read_exact(server->stream, wire, buf, 2);
+	NUTS_ASSERT(buf[0] == 0x10 && buf[1] < sizeof(buf));
+	read_exact(server->stream, wire, buf, buf[1]);
+}
+
+static void
+wake_on_disconnect(nng_pipe pipe, nng_pipe_ev ev, void *arg)
+{
+	(void) pipe;
+	(void) ev;
+	nng_aio_cancel(arg);
+}
+
+static void
+test_qos1_timeout_preserves_queued_send(void)
+{
+	connack_server server = {
+		.connack     = { 0x20, 0x02, 0, 0 },
+		.connack_len = 4,
+	};
+	nng_aio *unacked, *queued, *wire;
+	uint8_t publish[15]; // Header, "out/test", packet ID and one payload byte.
+	uint8_t ack[] = { 0x40, 2, 0, 0 };
+	int rv;
+
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
+	NUTS_PASS(nng_aio_alloc(&unacked, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&queued, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(wire, 3000);
+	NUTS_PASS(nng_dialer_set_ms(server.dialer, NNG_OPT_RECONNMINT, 20));
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	nng_aio_wait(server.accept_aio);
+	NUTS_ASSERT(nng_aio_result(server.accept_aio) == 0 && server.stream != NULL);
+	nng_aio_wait(server.send_aio);
+	NUTS_PASS(nng_aio_result(server.send_aio));
+	read_connect(&server, wire);
+
+	nng_aio_set_timeout(unacked, 1500);
+	nng_aio_set_msg(unacked, qos1_publish('A'));
+	nng_send_aio(server.socket, unacked);
+	read_exact(server.stream, wire, publish, sizeof(publish));
+	NUTS_ASSERT(publish[0] == 0x32 && publish[14] == 'A');
+	NUTS_PASS(nng_pipe_notify(server.socket, NNG_PIPE_EV_REM_POST,
+	    wake_on_disconnect, wire));
+	nng_sleep_aio(3000, wire);
+	nng_stream_close(server.stream);
+	nng_aio_wait(wire);
+	NUTS_ASSERT(nng_aio_result(wire) == NNG_ECANCELED);
+	NUTS_PASS(nng_pipe_notify(server.socket, NNG_PIPE_EV_REM_POST, NULL, NULL));
+	nng_stream_free(server.stream);
+	server.stream = NULL;
+	NUTS_ASSERT(nng_aio_busy(unacked));
+
+	// No second CONNACK until A has timed out while B shares its context.
+	nng_aio_set_timeout(queued, 1000);
+	nng_aio_set_msg(queued, qos1_publish('B'));
+	nng_send_aio(server.socket, queued);
+	uint64_t deadline = nuts_clock() + 3000;
+	while (nng_aio_busy(unacked) && nuts_clock() < deadline) {
+		NUTS_SLEEP(1);
+	}
+	NUTS_ASSERT(!nng_aio_busy(unacked));
+	NUTS_TRUE(nng_aio_result(unacked) == NNG_ECANCELED);
+	NUTS_TRUE(nng_aio_get_msg(unacked) == NULL);
+	NUTS_TRUE(nng_aio_get_prov_data(unacked) == NULL);
+	NUTS_ASSERT(nng_aio_busy(queued));
+
+	nng_aio_set_timeout(server.accept_aio, 3000);
+	nng_stream_listener_accept(server.listener, server.accept_aio);
+	nng_aio_wait(server.accept_aio);
+	NUTS_ASSERT(nng_aio_result(server.accept_aio) == 0 && server.stream != NULL);
+	read_connect(&server, wire);
+	NUTS_CASE("queued B is published after reconnect without another send");
+	rv = nuts_stream_wait(nuts_stream_recv_start(
+	    server.stream, publish, sizeof(publish)));
+	NUTS_PASS(rv);
+	if (rv != 0) {
+		goto done;
+	}
+	NUTS_ASSERT(publish[0] == 0x32 && publish[14] == 'B');
+	ack[2] = publish[12];
+	ack[3] = publish[13];
+	NUTS_PASS(nuts_stream_wait(
+	    nuts_stream_send_start(server.stream, ack, sizeof(ack))));
+	nng_aio_wait(queued);
+	NUTS_PASS(nng_aio_result(queued));
+	NUTS_TRUE(nng_aio_get_msg(queued) == NULL);
+	NUTS_TRUE(nng_aio_get_prov_data(queued) == NULL);
+
+done:
+	connack_server_close(&server);
+	nng_msg_free(nng_aio_get_msg(queued));
+	nng_aio_free(unacked);
+	nng_aio_free(queued);
+	nng_aio_free(wire);
+}
+
 NUTS_TESTS = {
 	{ "rejected CONNACK fails negotiation",
 	    test_rejected_connack_fails_negotiation },
@@ -216,5 +322,7 @@ NUTS_TESTS = {
 	{ "v5 SCRAM CONNACK without properties",
 	    test_v5_scram_connack_without_properties },
 #endif
+	{ "QoS 1 timeout preserves an offline queued send",
+	    test_qos1_timeout_preserves_queued_send },
 	{ NULL, NULL },
 };
