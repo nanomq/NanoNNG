@@ -171,6 +171,42 @@ test_dup_publish(void)
 	nng_msg_free(msg2);
 }
 
+static void
+test_publish_payload_representations(void)
+{
+	nng_msg *msg;
+	uint32_t len;
+	uint8_t *payload;
+
+	// A client can replace its payload after encoding the wire body.
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PUBLISH);
+	NUTS_PASS(nng_mqtt_msg_set_publish_topic(msg, "test"));
+	NUTS_PASS(nng_mqtt_msg_set_publish_payload(msg, (uint8_t *) "old", 3));
+	NUTS_PASS(nng_mqtt_msg_encode(msg));
+	nng_msg_set_payload_ptr(
+	    msg, (uint8_t *) nng_msg_body(msg) + nng_msg_len(msg) - 3);
+	NUTS_PASS(nng_mqtt_msg_set_publish_payload(msg, (uint8_t *) "updated", 7));
+	payload = nng_mqtt_msg_get_publish_payload(msg, &len);
+	NUTS_TRUE(len == 7 && memcmp(payload, "updated", 7) == 0);
+	nng_msg_free(msg);
+
+	// Broker messages keep a wire slice and can have an unrelated tag.
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_append(msg, "\0\1tdata", 7));
+	payload = (uint8_t *) nng_msg_body(msg) + 3;
+	nng_msg_set_payload_ptr(msg, payload);
+	nng_msg_set_proto_data(msg, NULL, (void *) (uintptr_t) 123);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_proto_version(msg) == 0);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, &len) == payload && len == 4);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, NULL) == payload);
+	NUTS_PASS(nng_msg_chop(msg, 4));
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, &len) == payload && len == 0);
+	NUTS_PASS(nng_msg_chop(msg, 1));
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, &len) == NULL && len == 0);
+	nng_msg_free(msg);
+}
+
 void
 test_encode_connect(void)
 {
@@ -904,6 +940,58 @@ test_decode_connect(void)
 
 	print_mqtt_msg(msg);
 
+	nng_msg_free(msg);
+}
+
+static void
+test_decode_retry(void)
+{
+	int (*decode[])(nng_msg *) = { nng_mqtt_msg_decode, nng_mqttv5_msg_decode };
+	uint8_t header[] = { 0x20, 1 };
+	uint8_t body[]   = { 0, 0, 0 };
+
+	for (size_t i = 0; i < 2; ++i) {
+		nng_msg *msg;
+		NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+		NUTS_PASS(nng_msg_header_append(msg, header, sizeof(header)));
+		NUTS_PASS(nng_msg_append(msg, body, 1));
+		// Missing CONNACK return code. Repeating the call must still fail.
+		NUTS_FAIL(decode[i](msg), MQTT_ERR_PROTOCOL);
+		NUTS_FAIL(decode[i](msg), MQTT_ERR_PROTOCOL);
+		((uint8_t *) nng_msg_header(msg))[1] = (uint8_t) (2 + i);
+		NUTS_PASS(nng_msg_append(msg, body + 1, 1 + i));
+		NUTS_PASS(decode[i](msg));
+		NUTS_PASS(decode[i](msg));
+		nng_msg_free(msg);
+	}
+
+	// A retry can fail before it reaches a previously decoded property list.
+	nng_msg *msg;
+	uint8_t bad_qos[] = { 0, 0, 2, PUBLISH_MAXIMUM_QOS, 2 };
+	header[1] = sizeof(bad_qos);
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_header_append(msg, header, sizeof(header)));
+	NUTS_PASS(nng_msg_append(msg, bad_qos, sizeof(bad_qos)));
+	NUTS_TRUE(nng_mqttv5_msg_decode(msg) != MQTT_SUCCESS);
+	NUTS_PASS(nng_msg_chop(msg, sizeof(bad_qos) - 1));
+	((uint8_t *) nng_msg_header(msg))[1] = 1;
+	NUTS_FAIL(nng_mqttv5_msg_decode(msg), MQTT_ERR_PROTOCOL);
+	NUTS_NULL(nng_mqtt_msg_get_connack_property(msg));
+	nng_msg_free(msg);
+
+	// A failed bridge PUBLISH must still use downstream property checks.
+	uint8_t publish[] = { 0, 1, 't', 2, PAYLOAD_FORMAT_INDICATOR, 2 };
+	header[0] = CMD_PUBLISH;
+	header[1] = sizeof(publish);
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_header_append(msg, header, sizeof(header)));
+	NUTS_PASS(nng_msg_append(msg, publish, sizeof(publish)));
+	nng_msg_set_cmd_type(msg, CMD_PUBLISH_V5_RECV);
+	NUTS_FAIL(nng_mqttv5_msg_decode(msg), MQTT_ERR_PROTOCOL);
+	NUTS_TRUE(nng_msg_cmd_type(msg) == CMD_PUBLISH_V5_RECV);
+	((uint8_t *) nng_msg_body(msg))[5] = 1;
+	NUTS_PASS(nng_mqttv5_msg_decode(msg));
+	NUTS_TRUE(nng_msg_cmd_type(msg) == CMD_PUBLISH_V5);
 	nng_msg_free(msg);
 }
 
@@ -1650,6 +1738,8 @@ TEST_LIST = {
 	{ "dup unsub message", test_dup_unsub },
 	{ "dup suback message", test_dup_suback },
 	{ "dup publish message", test_dup_publish },
+	{ "publish payload representations", test_publish_payload_representations },
+	{ "decode retry", test_decode_retry },
 	{ "encode connect", test_encode_connect },
 	{ "encode connect v5", test_encode_connect_v5 },
 	{ "encode conack", test_encode_connack },

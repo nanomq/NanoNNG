@@ -1324,16 +1324,18 @@ nano_pipe_recv_cb(void *arg)
 			if (rv == 0) {
 				rv = nni_mqtt_msg_decode(msg);
 			}
-			nni_mqtt_proto_data *mqtt =
-			    nni_msg_get_proto_data(msg);
-			int rcode = mqtt->var_header.disconnect.reason_code;
-			if (rcode == 0) {
+			if (rv == 0) {
 				p->conn_param->will_flag = 0;
 			}
-			nni_atomic_set(&p->reason_code, rcode);
+			nni_atomic_set(&p->reason_code, rv == 0 ? 0 : MQTT_ERR_MALFORMED);
 		}
-		// pipe close must be called without lock
-		break;
+		// DISCONNECT borrows cparam. Consume it here so only the owned
+		// offline event can reach receivers, even when no ctx is waiting.
+		nni_aio_set_msg(&p->aio_recv, NULL);
+		nni_mtx_unlock(&p->lk);
+		nni_msg_free(msg);
+		nni_pipe_close(p->pipe);
+		return;
 	case CMD_CONNACK:
 	case CMD_PUBLISH:
 		// 1. Clone for App layer 2. Clone should be called before being used
@@ -1427,9 +1429,7 @@ nano_pipe_recv_cb(void *arg)
 	ctx->pipe_id = p->id;
 	log_trace("currently processing pipe_id: %d", p->id);
 	nni_mtx_unlock(&s->lk);
-	if (type == CMD_DISCONNECT) {
-		nni_pipe_close(p->pipe);
-	} else if (type != CMD_PUBLISH) {
+	if (type != CMD_PUBLISH) {
 		// schedule another receive
 		nni_pipe_recv(p->pipe, &p->aio_recv);
 	}
