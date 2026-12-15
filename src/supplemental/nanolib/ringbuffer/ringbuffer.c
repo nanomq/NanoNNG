@@ -1082,26 +1082,35 @@ int ringBuffer_add_rule(ringBuffer_t *rb,
 	return 0;
 }
 
-int ringBuffer_search_msg_by_key(ringBuffer_t *rb, uint64_t key, nng_msg **msg)
+/* Under ring_lock, find the first matching live slot in arrival order.
+ * A full ring permits wraparound. A partial ring must not read past tail. */
+static int
+ringBuffer_find_key(ringBuffer_t *rb, uint64_t key, unsigned count,
+    unsigned *slot)
 {
-	unsigned int i = 0;
-
-	if (rb == NULL || msg == NULL) {
-		return -1;
-	}
-
-	nng_mtx_lock(rb->ring_lock);
-	for (i = rb->head; i < rb->size; i++) {
-		i = i % rb->cap;
+	if (count == 0 || count > rb->size) return -1;
+	unsigned i = rb->head;
+	for (unsigned left = rb->size; left != 0; left--) {
 		if (rb->msgs[i].key == key) {
-			*msg = rb->msgs[i].data;
-			nng_mtx_unlock(rb->ring_lock);
+			if (rb->size < rb->cap && count > left) return -1;
+			*slot = i;
 			return 0;
 		}
+		if (++i == rb->cap) i = 0;
 	}
-
-	nng_mtx_unlock(rb->ring_lock);
 	return -1;
+}
+
+int ringBuffer_search_msg_by_key(ringBuffer_t *rb, uint64_t key, nng_msg **msg)
+{
+	unsigned slot;
+	if (rb == NULL || msg == NULL) return -1;
+
+	nng_mtx_lock(rb->ring_lock);
+	int rv = ringBuffer_find_key(rb, key, 1, &slot);
+	if (rv == 0) *msg = rb->msgs[slot].data;
+	nng_mtx_unlock(rb->ring_lock);
+	return rv;
 }
 
 /*
@@ -1200,45 +1209,33 @@ int ringBuffer_search_msgs_fuzz(ringBuffer_t *rb,
 	return 0;
 }
 
-int ringBuffer_search_msgs_by_key(ringBuffer_t *rb, uint64_t key, uint32_t count, nng_msg ***list)
+int
+ringBuffer_search_msgs_by_key(ringBuffer_t *rb, uint64_t key, uint32_t count,
+    nng_msg ***list)
 {
-	unsigned int i = 0;
-	unsigned int j = 0;
-
-	if (rb == NULL || count <= 0 || list == NULL) {
-		return -1;
-	}
+	unsigned slot;
+	if (rb == NULL || list == NULL) return -1;
 
 	nng_mtx_lock(rb->ring_lock);
-	if (count > rb->size) {
+	if (ringBuffer_find_key(rb, key, count, &slot) != 0) {
 		nng_mtx_unlock(rb->ring_lock);
 		return -1;
 	}
 
-	nng_msg **newList = nng_alloc(count * sizeof(nng_msg *));
-	if (newList == NULL) {
+	nng_msg **msgs = nng_alloc(count * sizeof(*msgs));
+	if (msgs == NULL) {
 		nng_mtx_unlock(rb->ring_lock);
 		return -1;
 	}
-
-	for (i = rb->head; i < rb->size; i++) {
-		i = i % rb->cap;
-		if (rb->msgs[i].key == key) {
-			for (j = 0; j < count; j++) {
-				newList[j] = rb->msgs[i].data;
-				if (newList[j] != NULL) {
-					nni_msg_set_untyped_data(newList[j], (void *) (uintptr_t) rb->msgs[i].key);
-				}
-
-				i = (i + 1) % rb->cap;
-			}
-			*list = newList;
-			nng_mtx_unlock(rb->ring_lock);
-			return 0;
+	for (uint32_t j = 0; j < count; j++) {
+		msgs[j] = rb->msgs[slot].data;
+		if (msgs[j] != NULL) {
+			nni_msg_set_untyped_data(msgs[j],
+			    (void *) (uintptr_t) rb->msgs[slot].key);
 		}
+		if (++slot == rb->cap) slot = 0;
 	}
-
+	*list = msgs;
 	nng_mtx_unlock(rb->ring_lock);
-	nng_free(newList, sizeof(*newList));
-	return -1;
+	return 0;
 }

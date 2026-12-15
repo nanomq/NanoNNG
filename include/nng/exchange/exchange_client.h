@@ -29,7 +29,6 @@ extern "C" {
 #define NNG_EXCHANGE_PEER_NAME           "exchange-server"
 #define NNG_OPT_EXCHANGE_BIND            "exchange-client-bind"
 #define NNG_OPT_EXCHANGE_GET_EX_QUEUE    "exchange-client-get-ex-queue"
-#define NNG_OPT_EXCHANGE_GET_RBMSGMAP    "exchange-client-get-rbmsgmap"
 #define NNG_OPT_EXCHANGE_START_LIMIT_TIMER "exchange-client-start-limit-timer"
 
 /* Local exchange socket recv operation for {start, end, operation}.

@@ -139,7 +139,7 @@ client_publish(nng_socket sock, const char *topic, uint64_t key, uint8_t *payloa
 }
 
 static void
-test_rollover_index(nng_socket sock, enum fullOption mode)
+test_rollover(nng_socket sock, enum fullOption mode)
 {
 	nng_aio *aio;
 	nng_msg *cmd;
@@ -154,8 +154,6 @@ test_rollover_index(nng_socket sock, enum fullOption mode)
 	nng_msg_free(cmd);
 	nng_aio_free(aio);
 
-	nni_id_map *index;
-	NUTS_PASS(nng_socket_get_ptr(sock, NNG_OPT_EXCHANGE_GET_RBMSGMAP, (void **) &index));
 	uint64_t first = UINT64_C(1) << 32;
 	for (uint64_t i = 0; i < 10; i++) {
 		NUTS_PASS(client_publish(sock, "topic1", first + i, NULL, 0, 0, false));
@@ -165,16 +163,12 @@ test_rollover_index(nng_socket sock, enum fullOption mode)
 	client_get_msgs(sock, first + 3, first + 5, true, &count, &snapshot);
 	NUTS_TRUE(count == 3 && snapshot != NULL);
 	NUTS_FAIL(client_publish(sock, "topic1", first + 3, NULL, 0, 0, false), NNG_EINVAL);
-	NUTS_TRUE(nni_id_count(index) == 10);
 	int rv = client_publish(sock, "topic1", first + 10, NULL, 0, 0, false);
 	if (mode == RB_FULL_FILE) {
 		NUTS_FAIL(rv, NNG_EINVAL);
-		NUTS_TRUE(nni_id_count(index) == 0);
 	} else {
 		NUTS_PASS(rv);
-		NUTS_TRUE(nni_id_count(index) == 1 && nni_id_get(index, first + 10) != NULL);
 	}
-	NUTS_TRUE(nni_id_get(index, first + 3) == NULL);
 	for (uint32_t i = 0; i < count; i++) {
 		NUTS_TRUE(nng_msg_get_timestamp(snapshot[i]) == first + 3 + i);
 		nng_msg_free(snapshot[i]);
@@ -192,7 +186,6 @@ test_rollover_index(nng_socket sock, enum fullOption mode)
 		nng_msg_free(drained[i]);
 	}
 	nng_free(drained, count * sizeof(*drained));
-	NUTS_TRUE(nni_id_count(index) == 0);
 }
 
 void
@@ -301,7 +294,7 @@ test_exchange_client(void)
 	client_get_and_clean_msgs(sock, lenp, &msgList);
 	NUTS_TRUE(*lenp == 10 && msgList != NULL);
 	free_msg_list(msgList, NULL, lenp, 1);
-	/* A flush removes the index entries, and exact lookups use all 64 bits. */
+	/* Drained keys disappear, and exact lookups use all 64 bits. */
 	msg = NULL;
 	NUTS_TRUE(exchange_client_get_msg_by_key(nni_sock_proto_data(nsock), 1, &msg) != 0);
 	key = (UINT64_C(1) << 32) + 1;
@@ -326,10 +319,10 @@ test_exchange_client(void)
 	NUTS_TRUE(size == 4 && memcmp(data, "data", 4) == 0);
 	nng_msg_free(snapshot[0]);
 	nng_free(snapshot, sizeof(*snapshot));
-	test_rollover_index(sock, RB_FULL_DROP);
-	test_rollover_index(sock, RB_FULL_RETURN);
+	test_rollover(sock, RB_FULL_DROP);
+	test_rollover(sock, RB_FULL_RETURN);
 #if !defined(SUPP_PARQUET) && !defined(SUPP_BLF)
-	test_rollover_index(sock, RB_FULL_FILE);
+	test_rollover(sock, RB_FULL_FILE);
 #endif
 	nni_sock_close(nsock);
 	nng_close(pair0_sock);
@@ -356,9 +349,6 @@ test_timed_exchange(void)
 		.rbufs_sz = 1, .parquet = &parquet
 	};
 	NUTS_PASS(nng_socket_set_ptr(sock, NNG_OPT_EXCHANGE_BIND, &cfg));
-	nni_id_map *index;
-	NUTS_PASS(nng_socket_get_ptr(
-	    sock, NNG_OPT_EXCHANGE_GET_RBMSGMAP, (void **) &index));
 	uint64_t t = UINT64_C(1700000000000);
 	uint8_t values[] = { 'a', 'b', 'c', 'd', 'e' };
 	NUTS_PASS(client_publish(sock, "time", t, values, 1, 0, false));
@@ -369,7 +359,23 @@ test_timed_exchange(void)
 	nng_msg **snapshot;
 	client_get_msgs(sock, t, t, true, &count, &snapshot);
 	NUTS_ASSERT(count == 3 && snapshot != NULL);
-	NUTS_TRUE(nni_id_count(index) == 1 && nni_id_get(index, t) == snapshot[0]);
+	/* A direct lookup returns the first arrival, a snapshot returns all. */
+	nng_msg **first;
+	uint32_t found;
+	client_get_msgs(sock, t, 0, false, &found, &first);
+	NUTS_ASSERT(found == 1 && first != NULL && first[0] == snapshot[0]);
+	nng_free(first, sizeof(*first));
+	nni_sock *nsock;
+	NUTS_PASS(nni_sock_find(&nsock, sock.id));
+	nng_msg *single = NULL;
+	NUTS_PASS(exchange_client_get_msg_by_key(
+	    nni_sock_proto_data(nsock), t, &single));
+	NUTS_TRUE(single == snapshot[0]);
+	NUTS_PASS(exchange_client_get_msgs_by_key(
+	    nni_sock_proto_data(nsock), t, 2, &first));
+	NUTS_TRUE(first[0] == snapshot[0] && first[1] == snapshot[1]);
+	nng_free(first, 2 * sizeof(*first));
+	nni_sock_rele(nsock);
 	/* Roll over inside the same millisecond while the snapshot is held. */
 	NUTS_PASS(client_publish(sock, "time", t, values + 3, 1, 0, false));
 	NUTS_PASS(client_publish(sock, "time", t + 1, values + 4, 1, 0, false));
@@ -383,7 +389,9 @@ test_timed_exchange(void)
 	nng_free(snapshot, count * sizeof(*snapshot));
 	client_get_msgs(sock, t, t, true, &count, &snapshot);
 	NUTS_ASSERT(count == 1 && snapshot != NULL);
-	NUTS_TRUE(nni_id_count(index) == 2 && nni_id_get(index, t) == snapshot[0]);
+	client_get_msgs(sock, t, 0, false, &found, &first);
+	NUTS_ASSERT(found == 1 && first != NULL && first[0] == snapshot[0]);
+	nng_free(first, sizeof(*first));
 	uint32_t len;
 	uint8_t *data = nng_mqtt_msg_get_publish_payload(snapshot[0], &len);
 	NUTS_TRUE(len == 1 && data[0] == 'd');

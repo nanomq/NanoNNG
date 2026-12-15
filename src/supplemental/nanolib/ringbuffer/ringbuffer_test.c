@@ -435,6 +435,23 @@ void test_ringBuffer_search_msgs_by_key()
 	*lenp = 10;
 	free_msg_list(msgList, NULL, lenp, 0);
 
+	/* Partial ring wraps physically. Only live slots are searchable. */
+	for (int i = 0; i < 3; i++) {
+		void *data = NULL;
+		NUTS_PASS(ringBuffer_dequeue(rb, &data));
+		nng_msg_free(data);
+	}
+	tmp = alloc_pub_msg("topic1");
+	NUTS_PASS(ringBuffer_enqueue(rb, 10, tmp, -1, NULL));
+	nng_msg *last = NULL;
+	NUTS_PASS(ringBuffer_search_msg_by_key(rb, 10, &last));
+	NUTS_TRUE(last == tmp);
+	NUTS_PASS(ringBuffer_search_msgs_by_key(rb, 9, 2, &msgList));
+	NUTS_TRUE(msgList[1] == last);
+	nng_free(msgList, 2 * sizeof(*msgList));
+	NUTS_TRUE(ringBuffer_search_msgs_by_key(rb, 10, 2, &msgList) != 0);
+	NUTS_TRUE(ringBuffer_search_msg_by_key(rb, 1, &last) != 0);
+
 	NUTS_TRUE(ringBuffer_release(rb) == 0);
 }
 

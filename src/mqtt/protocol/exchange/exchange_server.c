@@ -85,8 +85,8 @@ struct exchange_sock_s {
 	nni_mtx          mtx;
 	bool             timed;
 	uint64_t         last_ms;
+	nni_id_map       unique_keys; /* Non-timed exchanges only. */
 	nni_atomic_bool  closed;
-	nni_id_map       rbmsgmap;
 	exchange_node_t *ex_node;
 	nng_socket      *pair0_sock;
 	nni_aio          query_aio;
@@ -123,6 +123,9 @@ exchange_add_ex(exchange_sock_t *s, exchange_t *ex, bool timed)
 	node->sock = s;
 
 	s->timed = timed;
+	if (!timed) {
+		nni_id_map_init(&s->unique_keys, 0, 0, false);
+	}
 	s->ex_node = node;
 	nni_mtx_unlock(&s->mtx);
 	return 0;
@@ -961,7 +964,6 @@ exchange_sock_init(void *arg, nni_sock *sock)
 	nni_atomic_init_bool(&s->closed);
 	nni_atomic_set_bool(&s->closed, false);
 	nni_mtx_init(&s->mtx);
-	nni_id_map_init(&s->rbmsgmap, 0, 0, true);
 	s->timed = false;
 	s->last_ms = 0;
 	s->pair0_sock = NULL;
@@ -991,12 +993,12 @@ exchange_sock_fini(void *arg)
 	nni_aio_fini(&s->query_aio);
 
 	if (ex_node != NULL) {
+		if (!s->timed) nni_id_map_fini(&s->unique_keys);
 		exchange_release(ex_node->ex);
 		nni_free(ex_node, sizeof(*ex_node));
 		s->ex_node = NULL;
 	}
 
-	nni_id_map_fini(&s->rbmsgmap);
 	nni_lmq_fini(&s->lmq);
 	nni_mtx_fini(&s->mtx);
 
@@ -1022,12 +1024,11 @@ exchange_sock_close(void *arg)
 	return;
 }
 
-/* The socket mutex serializes changes to the ring and its index. */
+/* The socket mutex orders arrivals and serializes enqueue with drain. */
 static inline int
 exchange_client_handle_msg(exchange_node_t *ex_node, nni_msg *msg, nni_aio *aio)
 {
 	exchange_sock_t *s = ex_node->sock;
-	nni_id_map *index = &s->rbmsgmap;
 	uint64_t key = nni_msg_get_timestamp(msg);
 	nni_aio_set_prov_data(aio, NULL);
 
@@ -1035,58 +1036,52 @@ exchange_client_handle_msg(exchange_node_t *ex_node, nni_msg *msg, nni_aio *aio)
 		return -1;
 	}
 
-	ringBuffer_t *rb = ex_node->ex->rbs[0];
-	bool rollover = rb->size == rb->cap && rb->fullOp != RB_FULL_NONE;
 	if (s->timed) {
-		/* The socket mutex orders concurrent senders. Clamp a late sample
-		 * without inventing future milliseconds. Within a millisecond the
-		 * ring position identifies the row. Index only the first one for
-		 * legacy single-message lookups, including after rollover. */
+		/* Equal milliseconds occupy distinct ring slots. */
 		if (key < s->last_ms) {
 			key = s->last_ms;
 			nni_msg_set_timestamp(msg, key);
 		}
-		if (!rollover && rb->size > 0 && key == s->last_ms) {
-			return exchange_handle_msg(ex_node->ex, key, msg, aio);
-		}
-	} else if (nni_id_get(index, key) != NULL) {
+		int rv = exchange_handle_msg(ex_node->ex, key, msg, aio);
+		if (rv == 0) s->last_ms = key;
+		return rv;
+	}
+
+	/* Unordered application keys must be unique within a batch. Keep
+	 * membership only, so checking a publish never scans the ring. */
+	nni_id_map *keys = &s->unique_keys;
+	if (nni_id_get(keys, key) != NULL) {
 		log_error("Exchange requires unique message keys");
 		return -1;
 	}
 
+	ringBuffer_t *rb = ex_node->ex->rbs[0];
 	nni_id_map next_batch;
-	nni_id_map *dest = index;
-	if (rollover) {
-		/* Every rollover removes the entire old batch. Reserve the new
-		 * index entry before enqueue takes ownership of the message. */
-		nni_id_map_init(&next_batch, 0, 0, true);
+	nni_id_map *dest = keys;
+	if (rb->size == rb->cap && rb->fullOp != RB_FULL_NONE) {
+		/* Reserve the new key before the ring takes ownership. */
+		nni_id_map_init(&next_batch, 0, 0, false);
 		dest = &next_batch;
 	}
-	if (nni_id_set(dest, key, msg) != 0) {
-		log_error("Failed to index exchange message");
+	if (nni_id_set(dest, key, s) != 0) {
+		log_error("Failed to reserve exchange key");
 		return -1;
 	}
 
 	int rv = exchange_handle_msg(ex_node->ex, key, msg, aio);
 	if (rv != 0) {
-		/* A failed rollover may still own the same key in the old ring. */
 		nni_id_remove(dest, key);
 	}
 	if (dest == &next_batch) {
 		if (rv == 0 || rb->size == 0) {
 			/* Some persistence failures also empty the ring. */
-			nni_id_map_fini(index);
-			*index = next_batch;
+			nni_id_map_fini(keys);
+			*keys = next_batch;
 		} else {
 			nni_id_map_fini(&next_batch);
 		}
 	}
-	if (rv != 0) {
-		log_error("Failed to enqueue exchange message");
-		return -1;
-	}
-	if (s->timed) s->last_ms = key;
-	return 0;
+	return rv;
 }
 
 static inline void
@@ -1257,7 +1252,7 @@ exchange_sock_recv(void *arg, nni_aio *aio)
 				return;
 			}
 			nng_mtx_unlock(s->ex_node->ex->rbs[0]->ring_lock);
-			nni_id_map_fini(&s->rbmsgmap);
+			if (!s->timed) nni_id_map_fini(&s->unique_keys);
 		} else if (tss[2] == 2) {
 			/* Change MQ fullOp to tss[1] */
 			/* Only one exchange with one ringBuffer now */
@@ -1322,18 +1317,6 @@ exchange_sock_bind_exchange(void *arg, const void *v, size_t sz, nni_opt_type t)
 }
 
 static int
-exchange_sock_get_rbmsgmap(void *arg, void *v, size_t *szp, nni_opt_type t)
-{
-	exchange_sock_t *s = arg;
-	int              rv;
-
-	nni_mtx_lock(&s->mtx);
-	rv = nni_copyout_ptr(&s->rbmsgmap, v, szp, t);
-	nni_mtx_unlock(&s->mtx);
-	return (rv);
-}
-
-static int
 exchange_sock_start_limit_timer(void *arg, const void *v, size_t sz, nni_opt_type t)
 {
 	NNI_ARG_UNUSED(arg);
@@ -1354,55 +1337,35 @@ int
 exchange_client_get_msg_by_key(void *arg, uint64_t key, nng_msg **msg)
 {
 	exchange_sock_t *s = arg;
-	nni_id_map *rbmsgmap = &s->rbmsgmap;
-
-	if (msg == NULL) {
+	if (s == NULL || s->ex_node == NULL || s->ex_node->ex->rb_count != 1) {
 		return -1;
 	}
-
-	nni_msg *tmsg = NULL;
-	tmsg = nni_id_get(rbmsgmap, key);
-	if (tmsg == NULL) {
-		return -1;
-	}
-
-	*msg = tmsg;
-	return 0;
+	return ringBuffer_search_msg_by_key(s->ex_node->ex->rbs[0], key, msg);
 }
 
 int
-exchange_client_get_msgs_by_key(void *arg, uint64_t key, uint32_t count, nng_msg ***list)
+exchange_client_get_msgs_by_key(void *arg, uint64_t key, uint32_t count,
+    nng_msg ***list)
 {
-	int ret = 0;
-	nni_msg *tmsg = NULL;
 	exchange_sock_t *s = arg;
-
-	nni_id_map *rbmsgmap = &s->rbmsgmap;
-	tmsg = nni_id_get(rbmsgmap, key);
-	if (tmsg == NULL || list == NULL) {
-		log_error("tmsg is NULL or list is NULL\n");
+	/* A legacy single-key read borrows the message without tagging its
+	 * protocol data. Only the snapshot caller attaches the key. */
+	if (count == 1) {
+		nng_msg *msg;
+		if (list == NULL || exchange_client_get_msg_by_key(s, key, &msg) != 0) {
+			return -1;
+		}
+		nng_msg **one = nng_alloc(sizeof(*one));
+		if (one == NULL) return -1;
+		one[0] = msg;
+		*list = one;
+		return 0;
+	}
+	if (s == NULL || s->ex_node == NULL || s->ex_node->ex->rb_count != 1) {
 		return -1;
 	}
-
-	if (count == 1) {
-		nng_msg **newList = nng_alloc(sizeof(nng_msg *));
-		if (newList == NULL) {
-			log_error("Failed to allocate memory for newList\n");
-			return -1;
-		}
-
-		newList[0] = tmsg;
-		*list = newList;
-	} else {
-		/* Only one exchange with one ringBuffer now */
-		ret = ringBuffer_search_msgs_by_key(s->ex_node->ex->rbs[0], key, count, list);
-		if (ret != 0 || *list == NULL) {
-			log_error("ringBuffer_get_msgs_by_key failed!\n");
-			return -1;
-		}
-	}
-
-	return 0;
+	return ringBuffer_search_msgs_by_key(
+	    s->ex_node->ex->rbs[0], key, count, list);
 }
 
 int
@@ -1743,10 +1706,6 @@ static nni_option exchange_sock_options[] = {
 	{
 	    .o_name = NNG_OPT_EXCHANGE_BIND,
 	    .o_set  = exchange_sock_bind_exchange,
-	},
-	{
-		.o_name = NNG_OPT_EXCHANGE_GET_RBMSGMAP,
-		.o_get  = exchange_sock_get_rbmsgmap,
 	},
 	{
 		.o_name = NNG_OPT_EXCHANGE_START_LIMIT_TIMER,
