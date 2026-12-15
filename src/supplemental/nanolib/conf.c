@@ -782,7 +782,7 @@ conf_stream_plugin_free(conf *config)
 		config->plugin_nodes.count = 0;
 	}
 
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(SUPP_AI_STREAM) || defined(SUPP_STREAM_PLUGIN)
 	if (config->stream_plugin.nodes != NULL) {
 		for (size_t i = 0; i < config->stream_plugin.count; i++) {
 			conf_stream_plugin_node *node = config->stream_plugin.nodes[i];
@@ -806,7 +806,8 @@ conf_stream_plugin_free(conf *config)
 		config->stream_plugin.nodes = NULL;
 		config->stream_plugin.count = 0;
 	}
-
+#endif
+#if defined(SUPP_STREAM_PLUGIN)
 	memset(&config->stream_inject, 0, sizeof(conf_stream_inject));
 #endif
 }
@@ -1156,9 +1157,11 @@ conf_init(conf *nanomq_conf)
 	nanomq_conf->plugin.path_sz           = 0;
 	nanomq_conf->plugin_nodes.count       = 0;
 	nanomq_conf->plugin_nodes.nodes       = NULL;
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(SUPP_AI_STREAM) || defined(SUPP_STREAM_PLUGIN)
 	nanomq_conf->stream_plugin.count      = 0;
 	nanomq_conf->stream_plugin.nodes      = NULL;
+#endif
+#if defined(SUPP_STREAM_PLUGIN)
 	nanomq_conf->stream_inject.enable     = false;
 	nanomq_conf->stream_inject.queue_cap  = 4096;
 	nanomq_conf->stream_inject.worker_num = 1;

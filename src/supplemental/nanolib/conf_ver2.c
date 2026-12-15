@@ -2035,7 +2035,7 @@ conf_plugin_parse_ver2(conf *config, cJSON *jso)
 	return;
 }
 
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(SUPP_AI_STREAM) || defined(SUPP_STREAM_PLUGIN)
 static void
 conf_stream_plugin_destroy(conf_stream_plugin *sp)
 {
@@ -2081,6 +2081,13 @@ conf_stream_plugin_parse_ver2(conf *config, cJSON *jso)
 		if (!cJSON_IsObject(node_item)) {
 			continue;
 		}
+		cJSON *jcodec = cJSON_GetObjectItem(node_item, "codec");
+#if !defined(SUPP_STREAM_PLUGIN)
+		/* Keep source and on_msg libraries out of a codec-only build. */
+		if (jcodec == NULL) {
+			continue;
+		}
+#endif
 		conf_stream_plugin_node *node = NNI_ALLOC_STRUCT(node);
 		if (node == NULL) {
 			continue;
@@ -2113,8 +2120,7 @@ conf_stream_plugin_parse_ver2(conf *config, cJSON *jso)
 			           : STREAM_PLUGIN_FULL_DROP;
 		}
 
-		cJSON *jcodec = cJSON_GetObjectItem(node_item, "codec");
-		bool   codec_invalid = false;
+		bool codec_invalid = false;
 		if (jcodec && cJSON_IsObject(jcodec)) {
 			cJSON *jid = cJSON_GetObjectItem(jcodec, "id");
 			cJSON *jname = cJSON_GetObjectItem(jcodec, "name");
@@ -2162,7 +2168,9 @@ conf_stream_plugin_parse_ver2(conf *config, cJSON *jso)
 	}
 	config->stream_plugin.count = cvector_size(config->stream_plugin.nodes);
 }
+#endif
 
+#if defined(SUPP_STREAM_PLUGIN)
 static void
 conf_stream_inject_parse_ver2(conf *config, cJSON *jso)
 {
@@ -3198,8 +3206,10 @@ conf_parse_ver2(conf *config, bool is_reload)
 #if defined(SUPP_PLUGIN)
 		conf_plugin_parse_ver2(config, jso);
 		conf_plugin_nodes_parse_ver2(config, jso);
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(SUPP_AI_STREAM) || defined(SUPP_STREAM_PLUGIN)
 		conf_stream_plugin_parse_ver2(config, jso);
+#endif
+#if defined(SUPP_STREAM_PLUGIN)
 		conf_stream_inject_parse_ver2(config, jso);
 #endif
 #endif

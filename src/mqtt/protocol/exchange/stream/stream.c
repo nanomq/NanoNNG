@@ -19,13 +19,13 @@
  * references happens on the lifecycle thread, never on the encode/decode path.
  * Publishing the gate after the node, and closing it before freeing the node,
  * protects callbacks against concurrent unregister/dlclose.
- * Without SUPP_STREAM_PLUGIN, codecs are static: register before workers start,
+ * Without NNG_STREAM_DYNAMIC, codecs are static: register before workers start,
  * and unregister/fini only after workers stop. Calls are direct table lookups,
  * with no dynamic lifecycle atomics or mutex cost for legacy MQTT Stream. */
 static nni_mtx stream_lock = NNI_MTX_INITIALIZER;
 static nni_cv stream_cv = NNI_CV_INITIALIZER(&stream_lock);
 static stream_node *stream_nodes[256];
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(NNG_STREAM_DYNAMIC)
 static nni_atomic_int stream_gate[256];
 #endif
 static bool stream_retiring[256];
@@ -141,7 +141,7 @@ stream_register_locked(char *name, uint8_t id, void *(*decode)(void *),
 	}
 	*node = (stream_node) { name, id, decode, encode, cmd_parser };
 	stream_nodes[id] = node;
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(NNG_STREAM_DYNAMIC)
 	nni_atomic_set(&stream_gate[id], 1);
 #endif
 	return 0;
@@ -184,7 +184,7 @@ stream_unregister(uint8_t id)
 		return NNG_ENOENT;
 	}
 	stream_retiring[id] = true;
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(NNG_STREAM_DYNAMIC)
 	nni_atomic_sub(&stream_gate[id], 1); /* Close admission, retain active count. */
 	while (nni_atomic_get(&stream_gate[id]) != 0) {
 		nni_mtx_unlock(&stream_lock);
@@ -203,7 +203,7 @@ stream_unregister(uint8_t id)
 bool
 stream_is_registered(uint8_t id)
 {
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(NNG_STREAM_DYNAMIC)
 	return (nni_atomic_get(&stream_gate[id]) & 1) != 0;
 #else
 	return stream_nodes[id] != NULL;
@@ -213,7 +213,7 @@ stream_is_registered(uint8_t id)
 static void *
 stream_call(uint8_t id, void *buf, unsigned op)
 {
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(NNG_STREAM_DYNAMIC)
 	int gate;
 	do {
 		gate = nni_atomic_get(&stream_gate[id]);
@@ -225,7 +225,7 @@ stream_call(uint8_t id, void *buf, unsigned op)
 	void *(*fn)(void *) = op == 0 ? node->decode :
 	    op == 1 ? node->encode : node->cmd_parser;
 	void *result = fn(buf);
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(NNG_STREAM_DYNAMIC)
 	nni_atomic_sub(&stream_gate[id], 2);
 #endif
 	return result;
@@ -331,14 +331,14 @@ void stream_sys_fini(void)
 		nni_cv_wait(&stream_cv);
 	}
 	stream_closing = true;
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(NNG_STREAM_DYNAMIC)
 	for (unsigned id = 0; id < 256; id++) {
 		if (stream_nodes[id] != NULL && !stream_retiring[id])
 			nni_atomic_sub(&stream_gate[id], 1);
 	}
 #endif
 	for (unsigned id = 0; id < 256; id++) {
-#if defined(SUPP_STREAM_PLUGIN)
+#if defined(NNG_STREAM_DYNAMIC)
 		while (nni_atomic_get(&stream_gate[id]) != 0 || stream_retiring[id]) {
 			nni_mtx_unlock(&stream_lock);
 			nni_msleep(1);
