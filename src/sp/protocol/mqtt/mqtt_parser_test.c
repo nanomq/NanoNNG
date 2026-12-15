@@ -216,7 +216,25 @@ test_shared_filter_skip()
 	NUTS_ASSERT(shared_filter_skip(NULL) == NULL);
 }
 
+static void
+test_username_replacement(void)
+{
+	conn_param *cp;
+	NUTS_PASS(conn_param_alloc(&cp));
+	NUTS_NULL(conn_param_get_username(cp));
+	conn_param_set_username(cp, "client");
+	NUTS_ASSERT(conn_param_get_username(cp) != NULL);
+	NUTS_MATCH((const char *) conn_param_get_username(cp), "client");
+	conn_param_set_username(cp, (const char *) conn_param_get_username(cp));
+	NUTS_MATCH((const char *) conn_param_get_username(cp), "client");
+	conn_param_set_username(cp, NULL);
+	NUTS_NULL(conn_param_get_username(cp));
+	NUTS_TRUE((conn_param_get_con_flag(cp) & 0x80) == 0);
+	conn_param_free(cp);
+}
+
 NUTS_TESTS = {
+	{ "mqtt_parser username replacement", test_username_replacement },
 	{ "mqtt_parser pub_extras", test_pub_extra },
 	{ "mqtt_parser utf8_check", test_utf8_check },
 	{ "mqtt_parser get_utf8_str", test_get_utf8_str },

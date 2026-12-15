@@ -2596,8 +2596,18 @@ conn_param_set_clientid(conn_param *cparam, const char *clientid)
 void
 conn_param_set_username(conn_param *cparam, const char *username)
 {
-	cparam->username.body = nng_strdup(username);
-	cparam->username.len  = strlen(username) + 1;
+	char *copy = username != NULL ? nng_strdup(username) : NULL;
+	if (username != NULL && copy == NULL) {
+		return;
+	}
+	nng_strfree(cparam->username.body);
+	cparam->username.body = copy;
+	cparam->username.len  = copy != NULL ? strlen(copy) + 1 : 0;
+	if (copy != NULL) {
+		cparam->con_flag |= 0x80;
+	} else {
+		cparam->con_flag &= ~0x80;
+	}
 }
 
 void

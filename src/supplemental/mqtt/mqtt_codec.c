@@ -219,17 +219,17 @@ nni_mqtt_msg_decode(nni_msg *msg)
 	     i < sizeof(codec_handler) / sizeof(mqtt_msg_codec_handler); i++) {
 		if (codec_handler[i].packet_type ==
 		    mqtt->fixed_header.common.packet_type) {
+			if (mqtt->is_decoded) {
+				return MQTT_SUCCESS;
+			}
 			mqtt_msg_content_free(mqtt);
 			if (!mqtt->initialized) {
 				mqtt->initialized = true;
 				mqtt->is_copied   = false;
 			}
-			if (!mqtt->is_decoded) {
-				mqtt->is_decoded = true;
-				return codec_handler[i].decode(msg);
-			} else {
-				return MQTT_SUCCESS;
-			}
+			ret = codec_handler[i].decode(msg);
+			mqtt->is_decoded = (ret == MQTT_SUCCESS);
+			return ret;
 		}
 	}
 
@@ -250,17 +250,17 @@ nni_mqttv5_msg_decode(nni_msg *msg)
 	     i < sizeof(codec_v5_handler) / sizeof(mqtt_msg_codec_handler); i++) {
 		if (codec_v5_handler[i].packet_type ==
 		    mqtt->fixed_header.common.packet_type) {
+			if (mqtt->is_decoded) {
+				return MQTT_SUCCESS;
+			}
 			if (!mqtt->initialized) {
 				mqtt->initialized = true;
 				mqtt->is_copied   = false;
 			}
-			if (!mqtt->is_decoded) {
-				mqtt_msg_content_free(mqtt);
-				mqtt->is_decoded = true;
-				return codec_v5_handler[i].decode(msg);
-			} else {
-				return MQTT_SUCCESS;
-			}
+			mqtt_msg_content_free(mqtt);
+			ret = codec_v5_handler[i].decode(msg);
+			mqtt->is_decoded = (ret == MQTT_SUCCESS);
+			return ret;
 		}
 	}
 
@@ -340,14 +340,17 @@ mqtt_msg_content_free(nni_mqtt_proto_data *mqtt)
 		}
 		if (mqtt->var_header.connect.properties) {
 			property_free(mqtt->var_header.connect.properties);
+			mqtt->var_header.connect.properties = NULL;
 		}
 		if (mqtt->payload.connect.will_properties) {
 			property_free(mqtt->payload.connect.will_properties);
+			mqtt->payload.connect.will_properties = NULL;
 		}
 		break;
 	case NNG_MQTT_CONNACK:
 		if (mqtt->var_header.connack.properties) {
 			property_free(mqtt->var_header.connack.properties);
+			mqtt->var_header.connack.properties = NULL;
 		}
 		break;
 	case NNG_MQTT_PUBLISH:
@@ -356,6 +359,7 @@ mqtt_msg_content_free(nni_mqtt_proto_data *mqtt)
 		}
 		if (mqtt->var_header.publish.properties) {
 			property_free(mqtt->var_header.publish.properties);
+			mqtt->var_header.publish.properties = NULL;
 		}
 		break;
 	case NNG_MQTT_PUBACK:
@@ -394,12 +398,14 @@ mqtt_msg_content_free(nni_mqtt_proto_data *mqtt)
 		}
 		if (mqtt->var_header.subscribe.properties) {
 			property_free(mqtt->var_header.subscribe.properties);
+			mqtt->var_header.subscribe.properties = NULL;
 		}
 		break;
 	case NNG_MQTT_SUBACK:
 		destory_suback(mqtt);
 		if (mqtt->var_header.suback.properties) {
 			property_free(mqtt->var_header.suback.properties);
+			mqtt->var_header.suback.properties = NULL;
 		}
 		break;
 	case NNG_MQTT_UNSUBSCRIBE:
@@ -414,6 +420,7 @@ mqtt_msg_content_free(nni_mqtt_proto_data *mqtt)
 		}
 		if (mqtt->var_header.unsubscribe.properties) {
 			property_free(mqtt->var_header.unsubscribe.properties);
+			mqtt->var_header.unsubscribe.properties = NULL;
 		}
 		break;
 
@@ -421,18 +428,21 @@ mqtt_msg_content_free(nni_mqtt_proto_data *mqtt)
 		destory_unsuback(mqtt);
 		if (mqtt->var_header.unsuback.properties) {
 			property_free(mqtt->var_header.unsuback.properties);
+			mqtt->var_header.unsuback.properties = NULL;
 		}
 		break;
 		
 	case NNG_MQTT_DISCONNECT:
 		if (mqtt->var_header.disconnect.properties) {
 			property_free(mqtt->var_header.disconnect.properties);
+			mqtt->var_header.disconnect.properties = NULL;
 		}
 		break;
 
 	case NNG_MQTT_AUTH:
 		if (mqtt->var_header.auth.properties) {
 			property_free(mqtt->var_header.auth.properties);
+			mqtt->var_header.auth.properties = NULL;
 		}
 		break;
 
@@ -2443,7 +2453,6 @@ nni_mqttv5_msg_decode_publish(nni_msg *msg)
 		return MQTT_ERR_PROTOCOL;
 	uint8_t type = nni_msg_get_cmd_type(msg);
 	if (type == CMD_PUBLISH_V5_RECV) {
-		nni_msg_set_cmd_type(msg, CMD_PUBLISH_V5);
 		if (check_downstream_pub_properties(mqtt->var_header.publish.properties) != NNG_MQTT_SUCCESS) {
 			property_free(mqtt->var_header.publish.properties);
 			mqtt->var_header.publish.properties = NULL;
@@ -2486,6 +2495,10 @@ nni_mqttv5_msg_decode_publish(nni_msg *msg)
 	mqtt->payload.publish.payload.buf =
 	    (mqtt->payload.publish.payload.length > 0) ? buf.curpos : NULL;
 
+	// A retry after failure must apply the same downstream property rules.
+	if (type == CMD_PUBLISH_V5_RECV) {
+		nni_msg_set_cmd_type(msg, CMD_PUBLISH_V5);
+	}
 	return MQTT_SUCCESS;
 }
 
@@ -3961,7 +3974,7 @@ property_remove(property *prop_list, uint8_t prop_id)
  * @return property* Returns the property pointer if found, NULL otherwise
  */
 property *
-property_get(property *prop, uint8_t prop_id)
+mqtt_property_get(property *prop, uint8_t prop_id)
 {
 	if (prop != NULL) {
 		for (property *p = prop->next; p != NULL; p = p->next) {
