@@ -98,7 +98,7 @@ client_publish(nng_socket sock, const char *topic, uint64_t key, uint8_t *payloa
 	UNUSED(verbose);
 	// create a PUBLISH message
 	nng_msg *pubmsg;
-	nng_mqtt_msg_alloc(&pubmsg, 0);
+	NUTS_PASS(nng_mqtt_msg_alloc(&pubmsg, 0));
 
 	uint8_t *header = nng_msg_header(pubmsg);
 	*header = *header | CMD_PUBLISH;
@@ -115,21 +115,25 @@ client_publish(nng_socket sock, const char *topic, uint64_t key, uint8_t *payloa
 
 
 	nng_msg_set_timestamp(pubmsg, key);
-	nng_mqtt_msg_encode(pubmsg);
+	NUTS_PASS(nng_mqtt_msg_encode(pubmsg));
 	nni_aio_set_msg(aio, pubmsg);
 
 	nng_send_aio(sock, aio);
 	nng_aio_wait(aio);
 
+	int rv = nng_aio_result(aio);
 	uint32_t *lenp = NULL;
-	nng_msg **msgList = (nng_msg **)nng_aio_get_prov_data(aio);
+	nng_msg **msgList = (nng_msg **) nng_aio_get_prov_data(aio);
 	nng_msg *msg = nng_aio_get_msg(aio);
-	if (msgList != NULL && msg != NULL) {
+	if (rv != 0) {
+		/* Failed sends retain caller ownership, including a full ring. */
+		NUTS_TRUE(msg == pubmsg && msgList == NULL);
+		nng_msg_free(msg);
+	} else if (msgList != NULL && msg != NULL) {
 		lenp = nng_msg_get_proto_data(msg);
 		free_msg_list(msgList, msg, lenp, 1);
 	}
-
-	int rv = nng_aio_result(aio);
+	nng_aio_set_msg(aio, NULL);
 	nng_aio_free(aio);
 	return rv;
 }
@@ -205,7 +209,7 @@ test_exchange_client(void)
 	NUTS_TRUE(nng_exchange_client_open(&sock) == 0);
 
 	conf_exchange_node *conf = NULL;
-	conf = nng_alloc(sizeof(conf_exchange_node));
+	conf = nng_zalloc(sizeof(conf_exchange_node));
 	NUTS_TRUE(conf != NULL);
 	conf->name = "exchange1";
 	conf->topic = "topic1";
@@ -225,7 +229,7 @@ test_exchange_client(void)
 
 	key = 0;
 	uint8_t payload[] = "message";
-	client_publish(sock, "topic1", key, payload, 0, 0, 0);
+	NUTS_PASS(client_publish(sock, "topic1", key, payload, 0, 0, 0));
 
 	nni_msg *msg = NULL;
 	nni_sock *nsock = NULL;
@@ -274,7 +278,7 @@ test_exchange_client(void)
 
 	for (int i = 1; i < 10; i++) {
 		key = i;
-		client_publish(sock, "topic1", key, NULL, 0, 0, 0);
+		NUTS_PASS(client_publish(sock, "topic1", key, NULL, 0, 0, 0));
 	}
 
 	/* Use aio recv to get msgs by key */
@@ -285,9 +289,11 @@ test_exchange_client(void)
 	NUTS_TRUE(!nni_msg_shared(msgList[0]));
 	free_msg_list(msgList, NULL, lenp, 0);
 
-	/* Ringbuffer is full and msgs returned need to free */
-	NUTS_FAIL(client_publish(sock, "topic1", 10, NULL, 0, 0, 0), NNG_EINVAL);
+	/* RB_FULL_NONE rejects the next send; no dangling key may remain. */
+	NUTS_TRUE(client_publish(sock, "topic1", 10, NULL, 0, 0, 0) == NNG_EINVAL);
+	msg = NULL;
 	NUTS_TRUE(exchange_client_get_msg_by_key(nni_sock_proto_data(nsock), 10, &msg) != 0);
+	NUTS_TRUE(msg == NULL);
 
 	/* get and clean up msgs */
 	lenp = nng_alloc(sizeof(uint32_t));
@@ -326,12 +332,70 @@ test_exchange_client(void)
 	test_rollover_index(sock, RB_FULL_FILE);
 #endif
 	nni_sock_close(nsock);
+	nng_close(pair0_sock);
 
 	cvector_free(conf->rbufs);
 	nng_free(conf, sizeof(conf_exchange_node));
 	nng_free(rb_node, sizeof(ringBuffer_node));
 
 	return;
+}
+
+static void
+test_timed_exchange(void)
+{
+	nng_socket peer, sock;
+	NUTS_PASS(nng_rep0_open(&peer));
+	sock.data = &peer;
+	NUTS_PASS(nng_exchange_client_open(&sock));
+	ringBuffer_node rb = { .name = "clock", .cap = 3, .fullOp = RB_FULL_RETURN };
+	ringBuffer_node *rings[] = { &rb };
+	conf_parquet parquet = { .enable = true };
+	conf_exchange_node cfg = {
+		.name = "timed", .topic = "time", .rbufs = rings,
+		.rbufs_sz = 1, .parquet = &parquet
+	};
+	NUTS_PASS(nng_socket_set_ptr(sock, NNG_OPT_EXCHANGE_BIND, &cfg));
+	nni_id_map *index;
+	NUTS_PASS(nng_socket_get_ptr(
+	    sock, NNG_OPT_EXCHANGE_GET_RBMSGMAP, (void **) &index));
+	uint64_t t = UINT64_C(1700000000000);
+	uint8_t values[] = { 'a', 'b', 'c', 'd', 'e' };
+	NUTS_PASS(client_publish(sock, "time", t, values, 1, 0, false));
+	NUTS_PASS(client_publish(sock, "time", t, values + 1, 1, 0, false));
+	/* A late sender cannot place an earlier time after newer rows. */
+	NUTS_PASS(client_publish(sock, "time", t - 1, values + 2, 1, 0, false));
+	uint32_t count;
+	nng_msg **snapshot;
+	client_get_msgs(sock, t, t, true, &count, &snapshot);
+	NUTS_ASSERT(count == 3 && snapshot != NULL);
+	NUTS_TRUE(nni_id_count(index) == 1 && nni_id_get(index, t) == snapshot[0]);
+	/* Roll over inside the same millisecond while the snapshot is held. */
+	NUTS_PASS(client_publish(sock, "time", t, values + 3, 1, 0, false));
+	NUTS_PASS(client_publish(sock, "time", t + 1, values + 4, 1, 0, false));
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t len;
+		uint8_t *data = nng_mqtt_msg_get_publish_payload(snapshot[i], &len);
+		NUTS_TRUE(nng_msg_get_timestamp(snapshot[i]) == t);
+		NUTS_TRUE(len == 1 && data[0] == values[i]);
+		nng_msg_free(snapshot[i]);
+	}
+	nng_free(snapshot, count * sizeof(*snapshot));
+	client_get_msgs(sock, t, t, true, &count, &snapshot);
+	NUTS_ASSERT(count == 1 && snapshot != NULL);
+	NUTS_TRUE(nni_id_count(index) == 2 && nni_id_get(index, t) == snapshot[0]);
+	uint32_t len;
+	uint8_t *data = nng_mqtt_msg_get_publish_payload(snapshot[0], &len);
+	NUTS_TRUE(len == 1 && data[0] == 'd');
+	nng_msg_free(snapshot[0]);
+	nng_free(snapshot, sizeof(*snapshot));
+	client_get_msgs(sock, t, t + 1, true, &count, &snapshot);
+	NUTS_ASSERT(count == 2 && nng_msg_get_timestamp(snapshot[1]) == t + 1);
+	nng_msg_free(snapshot[0]);
+	nng_msg_free(snapshot[1]);
+	nng_free(snapshot, count * sizeof(*snapshot));
+	NUTS_PASS(nng_close(sock));
+	NUTS_PASS(nng_close(peer));
 }
 
 static void
@@ -382,6 +446,7 @@ test_exchange_replay_cmd_parse(void)
 
 NUTS_TESTS = {
 	{ "Exchange client test", test_exchange_client },
+	{ "Timed exchange equal timestamps and rollover", test_timed_exchange },
 	{ "Exchange drain before bind", test_drain_before_bind },
 	{ "Exchange replay cmd parse", test_exchange_replay_cmd_parse },
 	{ NULL, NULL },

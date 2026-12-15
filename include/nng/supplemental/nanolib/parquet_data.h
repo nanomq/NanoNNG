@@ -35,6 +35,8 @@ NNG_PARQUET_DATA_DECL parquet_data *parquet_data_alloc(char **schema,
     parquet_data_packet ***payload_arr, uint64_t *ts, uint32_t col_len,
     uint32_t row_len);
 NNG_PARQUET_DATA_DECL void parquet_data_free(parquet_data *data);
+/* Borrow data columns (excluding ts) until data is freed. */
+NNG_DECL int parquet_data_view(const parquet_data *data, parquet_data_ret *view);
 #undef NNG_PARQUET_DATA_DECL
 
 #ifdef __cplusplus

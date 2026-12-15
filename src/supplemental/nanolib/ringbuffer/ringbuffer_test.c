@@ -538,6 +538,8 @@ test_ringBuffer_key_and_mqtt_metadata(void)
 	nng_msg **msgs;
 	uint32_t count = 0;
 	void *mqtt_data = nng_msg_get_proto_data(mqtt);
+	NUTS_TRUE(ringBuffer_search_msgs_fuzz(NULL, 0, 1, &count, &msgs) != 0);
+	NUTS_TRUE(count == 0 && msgs == NULL);
 	NUTS_PASS(nng_msg_alloc(&wire, 0));
 	NUTS_PASS(ringBuffer_init(&rb, 2, RB_FULL_RETURN, -1));
 	NUTS_PASS(ringBuffer_enqueue(rb, 4, wire, -1, NULL));
