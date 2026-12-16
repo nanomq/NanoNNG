@@ -32,13 +32,15 @@
 typedef struct ws_listener ws_listener;
 typedef struct ws_pipe     ws_pipe;
 
-// One cache reference per packet ID. Matches share the source PUBLISH,
-// but the options and DUP state belong to each individual delivery.
+// Matches share the source PUBLISH, but the packet ID, options and DUP
+// state belong to each individual delivery.
 typedef struct {
 	nni_list_node node;
 	nni_time      sent_at;
 	uint32_t      subid;
 	uint16_t      id;
+	uint16_t      cache_id;
+	uint16_t      cache_refs; // deliveries using this ID's cache row
 	uint8_t       qos;
 	bool          retain;
 	bool          active;
@@ -142,8 +144,21 @@ wstran_remove_publish(ws_pipe *p, uint16_t id, nni_msg *msg)
 		}
 		if (d->active) {
 			p->inflight--;
+			d->active = false;
 		}
 		nni_list_remove(&p->order, d);
+		// Offline SQLite matches share one row. Keep its ID reserved in
+		// the map even if the corresponding delivery finishes first.
+		if (d->cache_id != id) {
+			id = d->cache_id;
+			nni_id_remove(&p->deliveries, d->id);
+			NNI_FREE_STRUCT(d);
+			d = nni_id_get(&p->deliveries, id);
+		}
+		if (--d->cache_refs != 0) {
+			nni_msg_free(msg); // owned SQLite lookup, if any
+			return;
+		}
 		nni_id_remove(&p->deliveries, id);
 		NNI_FREE_STRUCT(d);
 	}
@@ -181,7 +196,7 @@ wstran_next_publish(ws_pipe *p, uint16_t *id)
 				// Follow the list across gaps left by out-of-order ACKs.
 				uint16_t prev = *id == 1 ? UINT16_MAX : *id - 1;
 				d = nni_id_get(&p->deliveries, prev);
-				if (d != NULL) {
+				if (d != NULL && d->active) {
 					d = nni_list_next(&p->order, d);
 				}
 			}
@@ -191,7 +206,7 @@ wstran_next_publish(ws_pipe *p, uint16_t *id)
 		}
 		if (d != NULL) {
 			*id = d->id;
-			msg = nni_qos_db_get(sqlite, db, pipe->p_id, *id);
+			msg = nni_qos_db_get(sqlite, db, pipe->p_id, d->cache_id);
 			if (msg == NULL) {
 				// A bounded SQLite cache can evict older entries.
 				wstran_remove_publish(p, *id, NULL);
@@ -672,9 +687,11 @@ wstran_cached(ws_pipe *p, uint16_t id)
 	return true;
 }
 
-// Keep one source reference per ID, including matches waiting for a slot.
+// The broker-wide SQLite limit counts rows. Charge an offline session
+// once per publication, even when several subscriptions match.
 static int
-wstran_cache_publish(ws_pipe *p, nni_msg *msg, ws_delivery **match)
+wstran_cache_publish(ws_pipe *p, nni_msg *msg, ws_delivery **match,
+    ws_delivery **offline_row)
 {
 	nni_pipe    *pipe   = p->npipe;
 	bool         sqlite = p->conf->sqlite.enable;
@@ -704,12 +721,20 @@ wstran_cache_publish(ws_pipe *p, nni_msg *msg, ws_delivery **match)
 		NNI_FREE_STRUCT(d);
 		return rv;
 	}
-	*d = **match;
-	if (d->id == 0) {
+	*d            = **match;
+	d->cache_id   = id;
+	d->cache_refs = 1;
+	if (offline_row != NULL && *offline_row != NULL) {
+		d->cache_id = (*offline_row)->id;
+		(*offline_row)->cache_refs++;
+	} else if (d->id == 0) {
 		nni_msg_clone(msg);
 		nni_qos_db_set(sqlite, db, pipe->p_id, id, msg);
 		nni_qos_db_remove_oldest(
 		    sqlite, db, p->conf->sqlite.disk_cache_size);
+		if (offline_row != NULL) {
+			*offline_row = d;
+		}
 	}
 	d->id = id;
 	nni_list_append(&p->order, d);
@@ -722,15 +747,16 @@ wstran_cache_publish(ws_pipe *p, nni_msg *msg, ws_delivery **match)
 
 // All matches share the topic and payload slices of the source PUBLISH.
 typedef struct {
-	nni_msg *msg;
-	size_t   prefix;
-	uint8_t *tail;
-	size_t   tail_len;
-	uint32_t props;
+	nni_msg     *msg;
+	size_t       prefix;
+	uint8_t     *tail;
+	size_t       tail_len;
+	uint32_t     props;
+	ws_delivery *offline_row;
 } ws_publish;
 
 static int
-wstran_publish_one(ws_pipe *p, const ws_publish *pub, ws_delivery *delivery,
+wstran_publish_one(ws_pipe *p, ws_publish *pub, ws_delivery *delivery,
     bool offline, nni_msg **out)
 {
 	bool     v5    = p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5;
@@ -753,7 +779,9 @@ wstran_publish_one(ws_pipe *p, const ws_publish *pub, ws_delivery *delivery,
 		return 0;
 	}
 	if (qos && !nni_list_node_active(&delivery->node)) {
-		if ((rv = wstran_cache_publish(p, pub->msg, &delivery)) != 0) {
+		ws_delivery **row = offline && p->conf->sqlite.enable
+		    ? &pub->offline_row : NULL;
+		if ((rv = wstran_cache_publish(p, pub->msg, &delivery, row)) != 0) {
 			return rv;
 		}
 	}
@@ -827,6 +855,9 @@ wstran_publish(ws_pipe *p, nni_msg *msg, uint16_t retry, bool offline,
 	if (retry != 0) {
 		ws_delivery *delivery = nni_id_get(&p->deliveries, retry);
 		if (delivery != NULL) {
+			if (!nni_list_node_active(&delivery->node)) {
+				return 0; // ACKed while another ID still uses its row.
+			}
 			return wstran_publish_one(p, &pub, delivery, offline, out);
 		}
 		// An ACK can race the interval between GET_QOS_RESEND and send.
@@ -984,10 +1015,11 @@ wstran_pipe_fini(void *arg)
 	nni_aio_free(p->qsaio);
 	nni_mtx_fini(&p->mtx);
 	nni_id_map_fini(&p->recv_qos2);
-	while (!nni_list_empty(&p->order)) {
-		ws_delivery *d = nni_list_first(&p->order);
-		nni_list_remove(&p->order, d);
-		NNI_FREE_STRUCT(d);
+	// A shared row can outlive the first delivery in the order list.
+	uint32_t cursor = 0;
+	void    *entry;
+	while (nni_id_visit(&p->deliveries, NULL, &entry, &cursor)) {
+		NNI_FREE_STRUCT((ws_delivery *) entry);
 	}
 	nni_id_map_fini(&p->deliveries);
 	nni_lmq_fini(&p->recvlmq);

@@ -1,6 +1,7 @@
 // Exercise the broker's timer and ACK-driven WebSocket sends on the wire.
 #include "core/nng_impl.h"
 #include "core/sockimpl.h"
+#include "supplemental/mqtt/mqtt_qos_db_api.h"
 #include <nng/protocol/mqtt/mqtt_parser.h>
 #include <nng/protocol/mqtt/nmq_mqtt.h>
 #include <nuts.h>
@@ -14,7 +15,7 @@ typedef struct {
 } client;
 
 static void
-start(client *c, bool batch)
+start(client *c, bool batch, const char *dir)
 {
 	conf        *cfg = nng_zalloc(sizeof(*cfg));
 	nng_listener listener;
@@ -25,6 +26,11 @@ start(client *c, bool batch)
 	conf_init(cfg);
 	cfg->qos_duration = 1;
 	cfg->batch_resend = batch;
+	if (dir != NULL) {
+		cfg->sqlite.enable            = true;
+		cfg->sqlite.disk_cache_size   = 2;
+		cfg->sqlite.mounted_file_path = nng_strdup(dir);
+	}
 	c->sock.data = cfg;
 	NUTS_PASS(nng_nmq_tcp0_open(&c->sock));
 	NUTS_PASS(nng_socket_set_ms(c->sock, NNG_OPT_RECVTIMEO, 3000));
@@ -210,7 +216,7 @@ static void
 test_window(void)
 {
 	client c = { 0 };
-	start(&c, false);
+	start(&c, false, NULL);
 	connect_client(&c, 1, true, false);
 	subscribe(&c, 'a', 2, 1);
 	publish(&c, 1, 'x');
@@ -246,7 +252,7 @@ static void
 test_expiry(void)
 {
 	client c = { 0 };
-	start(&c, true);
+	start(&c, true, NULL);
 	connect_client(&c, 1, false, false);
 	subscribe(&c, 'a', 1, 1);
 	publish_expiring(&c, 'a');
@@ -273,7 +279,7 @@ static void
 test_overlap(void)
 {
 	client c = { 0 };
-	start(&c, true);
+	start(&c, true, NULL);
 	connect_client(&c, 2, false, false);
 	subscribe(&c, '#', 0, 1);
 	subscribe(&c, 'a', 1, 2);
@@ -312,9 +318,65 @@ test_overlap(void)
 	stop(&c);
 }
 
+#ifdef NNG_SUPP_SQLITE
+static void
+test_offline_fanout(void)
+{
+	client c = { 0 };
+	char   dir[64];
+	void  *db;
+	snprintf(dir, sizeof(dir), "ws-qos-%08x", nng_random());
+	char *path = nni_file_join(dir, "nano_qos_db.db");
+	NUTS_ASSERT(path != NULL && nni_make_parent_dirs(path) == 0);
+	start(&c, true, dir);
+	connect_client(&c, 1, false, false);
+	subscribe(&c, '#', 1, 1);
+	subscribe(&c, 'a', 2, 2);
+	ping(&c);
+
+	// Leave exactly one cache row free for this offline publication.
+	NUTS_PASS(nng_socket_get_ptr(c.sock, NMQ_OPT_MQTT_QOS_DB, &db));
+	uint32_t other = c.pipe.id ^ 1;
+	nni_qos_db_set_pipe(true, db, other, "other");
+	nng_msg *msg = nano_encode_publish_msg(
+	    5, 1, false, false, (const uint8_t *) "x", 1, NULL, "x", NULL);
+	NUTS_ASSERT(msg != NULL);
+	nni_qos_db_set(true, db, other, 7, msg);
+	NUTS_ASSERT(sqlite3_exec(db, "UPDATE t_main SET ts = '2000-01-01'",
+	    NULL, NULL, NULL) == SQLITE_OK);
+	NUTS_PASS(nng_pipe_close(c.pipe));
+	nng_stream_free(c.ws);
+	publish(&c, 2, 'y');
+	msg = nni_qos_db_get(true, db, other, 7);
+	NUTS_TRUE(msg != NULL);
+	nng_msg_free(msg);
+
+	// Even if the first ID is acknowledged first, its sibling still
+	// has to be delivered and retried with its own QoS and sub ID.
+	connect_client(&c, 1, false, true);
+	uint16_t first = expect_publish(&c, 0x32, 1, 'y');
+	ack(&c, CMD_PUBACK, first);
+	uint16_t second = expect_publish(&c, 0x34, 2, 'y');
+	NUTS_TRUE(first != second);
+	NUTS_TRUE(expect_publish(&c, 0x3c, 2, 'y') == second);
+	ack(&c, CMD_PUBREC, second);
+	ack(&c, CMD_PUBCOMP, second);
+	ping(&c);
+	uint16_t id = 1;
+	NUTS_NULL(nni_qos_db_get_one(true, db, c.pipe.id, &id));
+	stop(&c);
+	NUTS_PASS(nni_file_delete(path));
+	NUTS_PASS(nni_file_delete(dir));
+	nng_strfree(path);
+}
+#endif
+
 NUTS_TESTS = {
 	{ "deferred WebSocket QoS 1 and 2", test_window },
 	{ "WebSocket expiry before first delivery only", test_expiry },
 	{ "independent WebSocket retries after reconnect", test_overlap },
+#ifdef NNG_SUPP_SQLITE
+	{ "offline WebSocket fanout shares one SQLite row", test_offline_fanout },
+#endif
 	{ NULL, NULL },
 };
