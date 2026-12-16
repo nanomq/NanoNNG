@@ -396,6 +396,7 @@ NNG_DECL property *nni_mqtt_msg_get_connack_property(nni_msg *);
 // mqtt publish
 
 NNG_DECL property *nni_mqtt_msg_get_publish_property(nni_msg *msg);
+extern bool nni_mqtt_msg_read_expiry(nni_msg *, uint32_t *);
 NNG_DECL void nni_mqtt_msg_set_publish_property(nni_msg *msg, property *prop);
 NNG_DECL void nni_mqtt_msg_set_publish_qos(nni_msg *, uint8_t);
 NNG_DECL uint8_t nni_mqtt_msg_get_publish_qos(nni_msg *);
