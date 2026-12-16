@@ -205,7 +205,10 @@ wstran_next_publish(ws_pipe *p, uint16_t *id)
 			}
 		}
 		msg = MQTT_DB_GET_MSG_POINTER(msg);
-		if (wstran_expired(msg)) {
+		// Expiry only applies before the first transmission. A session
+		// handoff resets active, but keeps sent_at for unacknowledged IDs.
+		if ((d == NULL || (!d->active && d->sent_at == 0)) &&
+		    wstran_expired(msg)) {
 			wstran_remove_publish(p, *id, msg);
 			continue;
 		}
