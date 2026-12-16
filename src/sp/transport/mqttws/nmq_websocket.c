@@ -1,8 +1,7 @@
 //
 // Copyright 2025 NanoMQ Team, Inc. <jaylin@emqx.io>
 //
-// MQTT over WebSocket dosen't enjoy same security fix and performance
-// enhancement as tls/tcp. This could be brought down by malformed packets
+// MQTT broker transport over WebSocket.
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -33,45 +32,10 @@
 typedef struct ws_listener ws_listener;
 typedef struct ws_pipe     ws_pipe;
 
-static void wstran_pipe_send_start(ws_pipe *p);
-
-// Safe parser for MQTT Remaining Length (variable byte integer).
-// `pos` is the offset where Remaining Length starts (usually 1).
-// On success, returns 0. If more bytes are needed, sets *need_more = true and
-// returns 0 without reading out-of-bounds. On malformed varint, returns NNG_EMSGSIZE.
-static int
-ws_parse_remaining_length(const uint8_t *buf, size_t avail, uint8_t *pos,
-    uint64_t *len, bool *need_more)
-{
-	uint64_t result     = 0;
-	uint32_t multiplier = 1;
-	uint8_t  p          = *pos;
-
-	*need_more = false;
-	*len       = 0;
-
-	// MQTT Remaining Length uses up to 4 bytes.
-	for (int i = 0; i < 4; i++) {
-		if ((size_t) p >= avail) {
-			*need_more = true;
-			return 0;
-		}
-		uint8_t encoded = buf[p++];
-		result += (uint64_t) (encoded & 0x7f) * multiplier;
-		if ((encoded & 0x80) == 0) {
-			*pos = p;
-			*len = result;
-			return 0;
-		}
-		multiplier *= 128;
-	}
-
-	// More than 4 bytes means malformed Remaining Length.
-	return NNG_EMSGSIZE;
-}
+static void wstran_pipe_fini(void *);
 
 struct ws_listener {
-	uint16_t             peer; // remote protocol
+	uint16_t             peer;
 	conf                *conf;
 	nni_list             aios;
 	nni_mtx              mtx;
@@ -81,1270 +45,703 @@ struct ws_listener {
 };
 
 struct ws_pipe {
-	nni_mtx     mtx;
-	uint8_t     txlen[NANO_MIN_PACKET_LEN];
-	uint8_t    *qos_buf; // msg trunk for qos & V4/V5 conversion
-	uint16_t    peer;
-	uint8_t     count;
-	size_t      gotrxhead;
-	size_t      qlength; // length of qos_buf
-	size_t      wantrxhead;
-	nni_lmq     recvlmq;
-	nni_lmq     rslmq;	// Only for QoS msg ack cache
-	conf       *conf;
-	nni_msg    *tmp_msg;	// Serving as recv buffer, convergence all msg from nng ws
-	nni_aio    *user_txaio;
-	nni_aio    *user_rxaio;
-	nni_aio    *ep_aio;
-	nni_aio    *txaio;
-	nni_aio    *rxaio;
-	nni_aio    *qsaio;
-	uint8_t     qsaio_cmd; // type of the ack in flight on qsaio
-	nni_pipe   *npipe;
-	conn_param *ws_param;
-	nng_stream *ws;
-	// must be atomic
+	nni_mtx         mtx;
+	uint16_t        peer;
+	conf           *conf;
+	nni_pipe       *npipe;
+	conn_param     *ws_param;
+	nng_stream     *ws;
+	nni_aio        *ep_aio;
+	nni_aio        *user_txaio;
+	nni_aio        *user_rxaio;
+	nni_aio        *txaio;
+	nni_aio        *rxaio;
+	nni_aio        *qsaio;
+	nni_msg        *tmp_msg; // unconsumed WebSocket bytes
+	nni_lmq         recvlmq; // complete MQTT packets from one batch
+	uint16_t        qrecv_quota;
+	nni_id_map      recv_qos2; // inbound IDs awaiting PUBREL
+	nni_id_map      sent_qos;  // outbound IDs occupying the peer's receive window
+	uint16_t        refunds;   // slots released by the current ACK write
+	bool            ack_busy;
+	bool            rx_busy;
+	int             rx_error;
 	nni_atomic_bool closed;
-	// MQTT V5
-	uint16_t    qrecv_quota; // inbound QoS 1/2 receive quota
-	uint32_t    qsend_quota;
-	reason_code err_code; // work with closed flag
+	reason_code     err_code;
+	nni_reap_node   reap;
 };
 
-static void wstran_pipe_close(void *arg);
+// Failed CONNECTs have no nni_pipe to own them. Finalization waits for
+// rxaio, so it must run outside the receive callback.
+static nni_reap_list ws_pipe_reap_list = {
+	.rl_offset = offsetof(ws_pipe, reap),
+	.rl_func   = wstran_pipe_fini,
+};
+
+static int
+wstran_connect(ws_pipe *p)
+{
+	nni_msg *msg = p->tmp_msg;
+	nni_aio *aio = p->ep_aio;
+
+	if (conn_param_alloc(&p->ws_param) != 0) {
+		return SERVER_UNAVAILABLE;
+	}
+	conn_param *cp = p->ws_param;
+	if (conn_handler(nni_msg_body(msg), cp, nni_msg_len(msg)) != 0) {
+		return PROTOCOL_ERROR;
+	}
+	if (cp->pro_ver == MQTT_PROTOCOL_VERSION_v5 && cp->properties == NULL &&
+	    (cp->properties = property_alloc()) == NULL) {
+		return SERVER_UNAVAILABLE;
+	}
+	if (cp->max_packet_size == 0) {
+		cp->max_packet_size = p->conf->client_max_packet_size;
+	}
+	conn_param_clone(cp);
+	nni_msg_free(msg);
+	p->tmp_msg = NULL;
+	p->ep_aio  = NULL; // The listener may reuse it as soon as we finish.
+	nni_aio_set_output(aio, 0, p);
+	nni_aio_finish(aio, 0, 0);
+	return MQTT_SUCCESS;
+}
+
+// Only the ACK that removes a cached delivery should advance batch resend.
+static bool
+wstran_publish_acked(ws_pipe *p, uint8_t cmd, uint16_t id)
+{
+	nni_pipe *pipe   = p->npipe;
+	bool      sqlite = p->conf->sqlite.enable;
+	void     *db     = pipe->nano_qos_db;
+	nni_msg  *msg;
+
+	uintptr_t expected = (uintptr_t) nni_id_get(&p->sent_qos, id);
+	if (expected != 0) {
+		if (expected != cmd) {
+			return false;
+		}
+		nni_id_remove(&p->sent_qos, id);
+	}
+	if ((msg = nni_qos_db_get(sqlite, db, pipe->p_id, id)) == NULL) {
+		return false;
+	}
+	nni_qos_db_remove_msg(sqlite, db, msg);
+	nni_qos_db_remove(sqlite, db, pipe->p_id, id);
+	return true;
+}
+
+// Reserve a complete MQTT packet in a WebSocket message. Grow geometrically
+// when a batch contains many small packets.
+static uint8_t *
+wstran_append_packet(nni_msg **batch, size_t size)
+{
+	if (*batch == NULL) {
+		return nni_msg_alloc(batch, size) == 0
+		    ? nni_msg_body(*batch) : NULL;
+	}
+	size_t pos = nni_msg_len(*batch);
+	size_t cap = nni_msg_capacity(*batch);
+	if (pos + size > cap && pos + size < 2 * cap) {
+		(void) nni_msg_reserve(*batch, 2 * cap);
+	}
+	if (nni_msg_append(*batch, NULL, size) != 0) {
+		return NULL;
+	}
+	return (uint8_t *) nni_msg_body(*batch) + pos;
+}
+
+static int
+wstran_packet(ws_pipe *p, nni_msg *msg, nni_msg **acks, bool *deliver)
+{
+	uint8_t   ver = p->ws_param->pro_ver;
+	bool      v5  = ver == MQTT_PROTOCOL_VERSION_v5;
+	uint8_t   cmd = nni_msg_cmd_type(msg);
+	uint8_t   reply, reason = 0;
+	uint16_t  id;
+	property *prop = NULL;
+	size_t    len = 2; // Most replies contain only the packet ID.
+
+	switch (cmd) {
+	case CMD_CONNECT:
+	case CMD_CONNACK:
+		return PROTOCOL_ERROR;
+	case CMD_SUBSCRIBE:
+		return nmq_subinfo_decode(msg, p->npipe->subinfol, ver) < 0
+		    ? PROTOCOL_ERROR : MQTT_SUCCESS;
+	case CMD_UNSUBSCRIBE:
+		return nmq_unsubinfo_decode(msg, p->npipe->subinfol, ver) < 0
+		    ? PROTOCOL_ERROR : MQTT_SUCCESS;
+	case CMD_PUBLISH: {
+		uint8_t qos = nni_msg_get_pub_qos(msg);
+		nni_msg_set_timestamp(msg, nng_clock());
+		if (qos == 0) {
+			return nni_msg_len(msg) == 0 ? MALFORMED_PACKET : MQTT_SUCCESS;
+		}
+		if (qos > 2 || (id = nni_msg_get_pub_pid(msg)) == 0) {
+			return PROTOCOL_ERROR;
+		}
+		reply = qos == 1 ? CMD_PUBACK : CMD_PUBREC;
+		if (!v5) {
+			break;
+		}
+		if (qos == 2 && nni_id_get(&p->recv_qos2, id) != NULL) {
+			*deliver = false;
+			break;
+		}
+		if (p->qrecv_quota == 0) {
+			return RECEIVE_MAXIMUM_EXCEEDED;
+		}
+		if (qos == 2 && nni_id_set(&p->recv_qos2, id, p) != 0) {
+			return SERVER_UNAVAILABLE;
+		}
+		p->qrecv_quota--;
+		if (qos == 1) {
+			p->refunds++;
+		}
+		break;
+	}
+	case CMD_PUBACK:
+	case CMD_PUBCOMP:
+	case CMD_PUBREC:
+	case CMD_PUBREL:
+		if ((cmd == CMD_PUBREL &&
+		        *(uint8_t *) nni_msg_header(msg) != (CMD_PUBREL | 0x02)) ||
+		    nni_mqtt_pubres_decode(msg, &id, &reason, &prop, ver) != 0) {
+			return PROTOCOL_ERROR;
+		}
+		if (cmd == CMD_PUBACK || cmd == CMD_PUBCOMP) {
+			property_free(prop);
+			*deliver = wstran_publish_acked(p, cmd, id);
+			return MQTT_SUCCESS;
+		}
+		reply = cmd == CMD_PUBREC ? CMD_PUBREL : CMD_PUBCOMP;
+		// Claim once in receive order, even if the ID is reused before
+		// the queued PUBCOMP is written.
+		if (v5 && cmd == CMD_PUBREL &&
+		    nni_id_remove(&p->recv_qos2, id) == 0) {
+			p->refunds++;
+		}
+		// All four PUB responses share the same variable header.
+		if (v5 && (reason != 0 || prop != NULL)) {
+			len = nni_msg_len(msg);
+		}
+		property_free(prop);
+		break;
+	default:
+		return MQTT_SUCCESS;
+	}
+
+	uint8_t *dst = wstran_append_packet(
+	    acks, 1 + byte_number_for_variable_length(len) + len);
+	if (dst == NULL) {
+		return SERVER_UNAVAILABLE;
+	}
+	*dst++ = reply == CMD_PUBREL ? reply | 0x02 : reply;
+	dst += put_var_integer(dst, len);
+	if (len == 2) {
+		NNI_PUT16(dst, id);
+	} else {
+		memcpy(dst, nni_msg_body(msg), len);
+	}
+	return MQTT_SUCCESS;
+}
+
+// A partial MQTT header or body stays in tmp_msg across WebSocket messages.
+static int
+wstran_split(ws_pipe *p, nni_msg **acks)
+{
+	// One immediate delivery plus a window of buffered packets.
+	size_t count = 0;
+	while (p->tmp_msg != NULL && count <= NANO_MAX_QOS_PACKET) {
+		uint8_t *buf   = nni_msg_body(p->tmp_msg);
+		size_t   avail = nni_msg_len(p->tmp_msg);
+		nni_msg *msg;
+		uint32_t len;
+		uint8_t  used;
+		bool     deliver = true;
+		int      rv;
+
+		if (avail < 2) {
+			break;
+		}
+		rv = mqtt_get_remaining_length(buf, avail - 1, &len, &used);
+		if (rv == MQTT_ERR_PAYLOAD_SIZE) {
+			break;
+		}
+		if (rv != MQTT_SUCCESS) {
+			return MALFORMED_PACKET;
+		}
+		size_t hlen = 1 + used;
+		size_t size = hlen + len;
+		if (size > p->conf->max_packet_size) {
+			return PACKET_TOO_LARGE;
+		}
+		if (size > avail) {
+			break;
+		}
+		if (p->ep_aio != NULL) {
+			if ((*buf & 0xf0) != CMD_CONNECT || size != avail) {
+				return MALFORMED_PACKET;
+			}
+			return wstran_connect(p);
+		}
+
+		// Reuse a single packet's buffer, including a reassembled packet.
+		if (size == avail) {
+			msg = p->tmp_msg;
+			p->tmp_msg = NULL;
+			nni_msg_trim(msg, hlen);
+		} else {
+			if (nni_msg_alloc(&msg, len) != 0) {
+				return SERVER_UNAVAILABLE;
+			}
+			memcpy(nni_msg_body(msg), buf + hlen, len);
+			nni_msg_trim(p->tmp_msg, size);
+		}
+		nni_msg_header_append(msg, buf, hlen);
+		nni_msg_set_cmd_type(msg, *buf & 0xf0);
+		nni_msg_set_conn_param(msg, p->ws_param);
+		if ((rv = wstran_packet(p, msg, acks, &deliver)) != 0) {
+			nni_msg_free(msg);
+			return rv;
+		}
+		// Filtered terminal ACKs leave no work to resume the batch.
+		if (deliver || *acks != NULL) {
+			count++;
+		}
+		if (!deliver) {
+			nni_msg_free(msg);
+			continue;
+		}
+		if (nni_lmq_full(&p->recvlmq) &&
+		    nni_lmq_resize(&p->recvlmq,
+		        2 * nni_lmq_cap(&p->recvlmq)) != 0) {
+			nni_msg_free(msg);
+			return SERVER_UNAVAILABLE;
+		}
+		nni_lmq_put(&p->recvlmq, msg);
+	}
+	return 0;
+}
+
+static void
+wstran_recv_error(ws_pipe *p, int rv)
+{
+	nni_aio *aio = p->user_rxaio;
+
+	p->user_rxaio = NULL;
+	nni_msg_free(p->tmp_msg);
+	p->tmp_msg = NULL;
+	nni_lmq_flush(&p->recvlmq);
+	nni_aio_set_msg(aio, NULL);
+	nni_aio_finish_error(aio, rv);
+}
+
+// Drain the current batch while its ACKs are being written. Only start
+// another batch once the previous write has completed.
+static void
+wstran_pipe_recv_start(ws_pipe *p, int rv)
+{
+	nni_aio *aio = p->user_rxaio;
+	nni_msg *msg, *acks = NULL;
+
+	if (rv != 0 || nni_atomic_get_bool(&p->closed)) {
+		wstran_recv_error(p, rv != 0 ? rv : NNG_ECLOSED);
+		return;
+	}
+	if (nni_lmq_empty(&p->recvlmq)) {
+		if (p->rx_error != 0) {
+			wstran_recv_error(p, p->rx_error);
+			return;
+		}
+		if (p->ack_busy || p->rx_busy) {
+			return;
+		}
+		if ((rv = wstran_split(p, &acks)) != 0) {
+			p->refunds = 0;
+			nni_msg_free(acks);
+			wstran_recv_error(p, rv);
+			return;
+		}
+		// Arm the read before replying. The peer may close immediately
+		// after the ACK, while the protocol is draining this batch.
+		if (p->tmp_msg == NULL || (acks == NULL && nni_lmq_empty(&p->recvlmq))) {
+			p->rx_busy = true;
+			nng_stream_recv(p->ws, p->rxaio);
+		}
+		if (acks != NULL) {
+			p->ack_busy = true;
+			nni_aio_set_msg(p->qsaio, acks);
+			nng_stream_send(p->ws, p->qsaio);
+		}
+	} else if (p->user_txaio != NULL) {
+		// Pace buffered deliveries against protocol writes. A large
+		// batch can otherwise fill the protocol's reply queue.
+		return;
+	}
+	if (nni_lmq_get(&p->recvlmq, &msg) == 0) {
+		p->user_rxaio = NULL;
+		nni_aio_set_msg(aio, msg);
+		nni_aio_finish(aio, 0, nni_msg_len(msg));
+	}
+}
 
 static void
 wstran_pipe_send_cb(void *arg)
 {
-	int rv;
 	ws_pipe *p = arg;
-	nni_aio *taio;
-	nni_aio *uaio;
+	nni_aio *aio;
+	int      rv = nni_aio_result(p->txaio);
 
 	nni_mtx_lock(&p->mtx);
-	taio = p->txaio;
-	uaio = p->user_txaio;
-	rv   = nni_aio_result(taio);
-	if (nni_aio_result(taio) != 0) {
-		log_warn(" send aio error %s", nng_strerror(rv));
-		nni_msg_free(nni_aio_get_msg(taio));
-		nni_aio_set_msg(taio, NULL);
-	}
+	aio = p->user_txaio;
 	p->user_txaio = NULL;
-	if (uaio != NULL) {
-		if (nni_atomic_get_bool(&p->closed)){
-			nni_msg_free(nni_aio_get_msg(taio));
-			nni_aio_set_msg(taio, NULL);
-			nni_aio_finish_error(uaio, p->err_code);
-			nni_mtx_unlock(&p->mtx);
-			return;
-		}
-		if (rv != 0) {
-			nni_aio_finish_error(uaio, rv);
-		} else {
-			nni_aio_finish(uaio, 0, 0);
-		}
+	if (rv != 0) {
+		nni_msg_free(nni_aio_get_msg(p->txaio));
+		nni_aio_set_msg(p->txaio, NULL);
+	}
+	if (p->err_code != MQTT_SUCCESS) {
+		rv = p->err_code;
+	}
+	if (aio != NULL) {
+		nni_aio_finish(aio, rv, 0);
+	}
+	if (p->user_rxaio != NULL && !nni_lmq_empty(&p->recvlmq)) {
+		wstran_pipe_recv_start(p, rv);
 	}
 	nni_mtx_unlock(&p->mtx);
-}
-
-// Sends a broker-generated QoS ack (PUBACK/PUBREC/PUBREL/PUBCOMP) on qsaio.
-// The WebSocket stream frees the msg once it is written, before
-// wstran_pipe_qos_send_cb runs, so remember its type here.
-// Caller holds p->mtx and has checked that qsaio is idle.
-static void
-wstran_pipe_qos_send(ws_pipe *p, nni_msg *qmsg)
-{
-	nni_iov iov[2];
-
-	iov[0].iov_len = nni_msg_header_len(qmsg);
-	iov[0].iov_buf = nni_msg_header(qmsg);
-	iov[1].iov_len = nni_msg_len(qmsg);
-	iov[1].iov_buf = nni_msg_body(qmsg);
-	p->qsaio_cmd   = nni_msg_cmd_type(qmsg);
-	nni_aio_set_msg(p->qsaio, qmsg);
-	nni_aio_set_iov(p->qsaio, 2, iov);
-	nng_stream_send(p->ws, p->qsaio);
 }
 
 static void
 wstran_pipe_qos_send_cb(void *arg)
 {
-	int rv;
-	nni_msg *qmsg;
-	ws_pipe *p     = arg;
-	nni_aio *qsaio = p->qsaio;
-
-	if ((rv = nni_aio_result(qsaio)) != 0) {
-		nni_msg *msg;
-		log_warn(" send aio error %s", nng_strerror(rv));
-		nni_mtx_lock(&p->mtx);
-		p->qsaio_cmd = 0;
-		if ((msg = nni_aio_get_msg(p->qsaio)) != NULL) {
-			nni_msg_free(msg);
-			nni_aio_set_msg(p->qsaio, NULL);
-		}
-		nni_mtx_unlock(&p->mtx);
-		// qsaio only ever carries broker-generated QoS ACKs, never a user
-		// send.  Finishing p->user_txaio here (unlocked) raced the locked
-		// finish in wstran_pipe_send_cb and double-dispatched the same
-		// aio's completion task -> nni_list_append panic / stuck task_busy.
-		return;
-	}
+	ws_pipe *p  = arg;
+	int      rv = nni_aio_result(p->qsaio);
 
 	nni_mtx_lock(&p->mtx);
-	// The ack ends an inbound QoS 1/2 flow: give its quota back. Use the
-	// type recorded at send time, as the stream has already freed the msg.
-	if (p->ws_param != NULL &&
-	    p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
-	    (p->qsaio_cmd == CMD_PUBACK || p->qsaio_cmd == CMD_PUBCOMP) &&
-	    p->qrecv_quota < NANO_MAX_QOS_PACKET) {
-		p->qrecv_quota++;
+	p->ack_busy = false;
+	if (rv == 0) {
+		// The stream already consumed the ACK buffer.
+		p->qrecv_quota += p->refunds;
+	} else {
+		nni_msg_free(nni_aio_get_msg(p->qsaio));
+		nni_aio_set_msg(p->qsaio, NULL);
+		nni_atomic_set_bool(&p->closed, true);
+		nng_stream_close(p->ws);
 	}
-	p->qsaio_cmd = 0;
-	if ((qmsg = nni_aio_get_msg(qsaio)) != NULL) {
-		nni_aio_set_msg(qsaio, NULL);
-		nni_msg_free(qmsg);
-	}
-
-	if (nni_lmq_get(&p->rslmq, &qmsg) == 0) {
-		wstran_pipe_qos_send(p, qmsg);
+	p->refunds = 0;
+	if (p->user_rxaio != NULL && nni_lmq_empty(&p->recvlmq)) {
+		wstran_pipe_recv_start(p, rv);
 	}
 	nni_mtx_unlock(&p->mtx);
-	return;
-}
-
-// Caller holds p->mtx. qsaio_cmd tracks the active ACK through its callback.
-static void
-wstran_pipe_submit_ack(ws_pipe *p, nni_msg *ack)
-{
-	if (p->qsaio_cmd == 0) {
-		wstran_pipe_qos_send(p, ack);
-		return;
-	}
-	if (nni_lmq_full(&p->rslmq)) {
-		size_t cap = nni_lmq_cap(&p->rslmq);
-		if (cap <= NANO_MAX_QOS_PACKET) {
-			if (nni_lmq_resize(&p->rslmq, cap * 2) != 0) {
-				log_warn("QoS Ack msg lost!");
-				nni_msg_free(ack);
-				return;
-			}
-		} else {
-			nni_msg *old;
-			(void) nni_lmq_get(&p->rslmq, &old);
-			log_warn("QoS Ack msg lost!");
-			nni_msg_free(old);
-		}
-	}
-	if (nni_lmq_put(&p->rslmq, ack) != 0) {
-		nni_msg_free(ack);
-	}
 }
 
 static void
 wstran_pipe_recv_cb(void *arg)
 {
-	bool     need_more = false;
 	ws_pipe *p = arg;
-	int      rv = 0;
-	uint8_t  pos = 1;
-	uint8_t *ptr;
-	uint64_t len = 0;
-	nni_msg *smsg = NULL, *msg = NULL, *conn_msg = NULL;
-	nni_msg **msg_vec = NULL;
-	size_t    ack_count = 0;
-	nni_aio *raio = p->rxaio;
-	nni_aio *uaio = NULL;
+	nni_msg *msg = nni_aio_get_msg(p->rxaio);
+	int      rv = nni_aio_result(p->rxaio);
+	bool     orphan = false;
 
+	nni_aio_set_msg(p->rxaio, NULL);
 	nni_mtx_lock(&p->mtx);
-	p->err_code = MQTT_SUCCESS;
-	// only sets uaio at first time
-	if (p->user_rxaio != NULL) {
-		uaio = p->user_rxaio;
-	}
-	msg = nni_aio_get_msg(raio);
-	nni_aio_set_msg(raio, NULL);
-	if ((rv = nni_aio_result(raio)) != 0) {
-		log_warn(" recv aio error %s", nng_strerror(rv));
-		p->err_code = UNSPECIFIED_ERROR;
-		goto reset;
-	}
-	if (nni_msg_header_len(msg) == 0 && nni_msg_len(msg) == 0) {
-		log_trace("empty msg received! continue next receive");
-		goto recv;
-	}
-	ptr = nni_msg_body(msg);
-	p->gotrxhead += nni_msg_len(msg);
-	log_debug("#### wstran_pipe_recv_cb got %ld msg: %p %x %ld",
-	    p->gotrxhead, ptr, *ptr, nni_msg_len(msg));
-	// first we collect complete Fixheader
-	if (p->tmp_msg == NULL && p->gotrxhead > 0) {
-		if ((rv = nni_msg_alloc(&p->tmp_msg, 0)) != 0) {
-			log_error("mem error %ld\n", (size_t) len);
-			p->err_code = SERVER_UNAVAILABLE;
-			goto reset;
-		}
-	}
-
-	if ((rv = nni_msg_append(p->tmp_msg, ptr, nni_msg_len(msg))) != 0) {
-		p->err_code = SERVER_UNAVAILABLE;
-		goto reset;
-	}
-	ptr = nni_msg_body(p->tmp_msg); // packet might be sticky?
-
-	if (p->wantrxhead == 0) {
-		if (p->gotrxhead == 1) {
-			goto recv;
-		}
-		pos = 1;
-		need_more = false;
-		len = 0;
-		rv = ws_parse_remaining_length(ptr, p->gotrxhead, &pos, &len, &need_more);
-		if (rv != 0) {
-			p->err_code = MALFORMED_PACKET;
-			goto reset;
-		}
-		if (need_more) {
-			// continue to next byte of remaining length
-			if (p->gotrxhead >= NNI_NANO_MAX_HEADER_SIZE) {
-				// length error
-				rv = NNG_EMSGSIZE;
-				p->err_code = MALFORMED_PACKET;
-				goto reset;
-			}
-			goto recv;
-		}
-		// Fixed header finished; sanity check size and overflow before storing.
-		if (len > (uint64_t) p->conf->max_packet_size) {
-			rv = NNG_EMSGSIZE;
-			p->err_code = PACKET_TOO_LARGE;
-			goto reset;
-		}
-		if (len > (uint64_t) SIZE_MAX - (size_t) pos) {
-			rv = NNG_EMSGSIZE;
-			p->err_code = PROTOCOL_ERROR;
-			goto reset;
-		}
-		p->wantrxhead = (size_t) len + (size_t) pos;
-		nni_msg_set_cmd_type(p->tmp_msg, *ptr & 0xf0);
-	}
-	if (p->wantrxhead > p->gotrxhead)
-		goto recv;
-
-	// Parse as many complete MQTT packets as possible from tmp_msg without
-	// trusting Remaining Length blindly (prevents OOB reads).
-	size_t  index    = 0;
-	// Negotiation shall be processed alone
-	if ((*ptr & 0xF0) == CMD_CONNECT) {
-		conn_msg = p->tmp_msg;
-		p->tmp_msg = NULL;
+	if (rv != 0) {
 		goto done;
 	}
-
-	uint8_t *baseptr = ptr;
-	// At least one msg is ready when we got here.
-	while (index < p->gotrxhead) {
-		size_t avail = p->gotrxhead - index;
-		if (avail < 2) {
-			// Need at least 1 byte fixed header + 1 byte Remaining Length.
-			break;
-		}
-		pos = 1;
-		need_more = false;
-		len = 0;
-		rv = ws_parse_remaining_length(baseptr + index, avail, &pos, &len, &need_more);
-		if (rv != 0) {
-			log_error("Malformed Remaining Length!");
-			p->err_code = MALFORMED_PACKET;
-			goto reset;
-		}
-		if (need_more) {
-			// Wait for more bytes of Remaining Length.
-			break;
-		}
-		if (len > (uint64_t) p->conf->max_packet_size) {
-			rv = NNG_EMSGSIZE;
-			p->err_code = PACKET_TOO_LARGE;
-			goto reset;
-		}
-		if (len > (uint64_t) SIZE_MAX - (size_t) pos) {
-			rv = NNG_EMSGSIZE;
-			p->err_code = PROTOCOL_ERROR;
-			goto reset;
-		}
-		size_t pkt_len = (size_t) len + (size_t) pos;
-		if (pkt_len > avail) {
-			// Packet not fully received yet.
-			break;
-		}
-
-		// The split point and body length have already been validated.
-		// Allocate the final body size and copy the packet just once.
-		nni_msg *new;
-		if ((rv = nni_msg_alloc(&new, (size_t) len)) != 0) {
-			p->err_code = SERVER_UNAVAILABLE;
-			goto reset;
-		}
-		p->count++;
-		if ((rv = nni_msg_header_append(new, baseptr + index, pos)) != 0) {
-			nni_msg_free(new);
-			p->err_code = SERVER_UNAVAILABLE;
-			goto reset;
-		}
-		memcpy(nni_msg_body(new), baseptr + index + pos, (size_t) len);
-		nni_msg_set_cmd_type(new, baseptr[index] & 0xf0);
-		nni_msg_set_conn_param(new, p->ws_param);
-		if (smsg == NULL) {
-			smsg = new;
-		} else {
-			if (nni_lmq_put(&p->recvlmq, new) != 0) {
-				log_warn(" WebSocket msg drop due to full lmq");
-				nni_msg_free(new);
-				new = NULL;
-			}
-		}
-		if (new != NULL) {
-			cvector_push_back(msg_vec, new);
-		}
-		index += pkt_len;
-	}
-
-	if (p->gotrxhead > index && index != 0) {
-		nni_msg *left = NULL;
-		if ((rv = nni_msg_alloc(&left, 0)) != 0) {
-			p->err_code = SERVER_UNAVAILABLE;
-			goto reset;
-		}
-		if ((rv = nni_msg_append(left, baseptr + index, p->gotrxhead - index)) != 0) {
-			nni_msg_free(left);
-			p->err_code = SERVER_UNAVAILABLE;
-			goto reset;
-		}
-		nni_msg_free(p->tmp_msg);
-		p->tmp_msg   = left;
-		p->gotrxhead = p->gotrxhead - index;
-		p->wantrxhead = 0;
+	// CONNECT must be the only packet during negotiation.
+	size_t buffered = p->tmp_msg == NULL ? 0 : nni_msg_len(p->tmp_msg);
+	if (p->ep_aio != NULL &&
+	    nni_msg_len(msg) > p->conf->max_packet_size - buffered) {
+		rv = PACKET_TOO_LARGE;
 		goto done;
-	} else if (index == p->gotrxhead) {
-		// Fully consumed current buffer; done() will free tmp_msg later.
-		nni_msg_free(p->tmp_msg);
-		p->tmp_msg = NULL;
-		goto done;
-	} else {
-		// drop msg & try to recover
-		log_error("Decoding error!");
 	}
-recv:
-	nni_msg_free(msg);
-	msg = NULL;
-	nng_stream_recv(p->ws, raio);
-	nni_mtx_unlock(&p->mtx);
-	return;
+	if (p->tmp_msg == NULL) {
+		p->tmp_msg = msg;
+		msg = NULL;
+	} else if (nni_msg_append(p->tmp_msg, nni_msg_body(msg),
+	               nni_msg_len(msg)) != 0) {
+		rv = SERVER_UNAVAILABLE;
+	}
 done:
-	nni_msg_free(msg);
-	msg = NULL;
-	if (uaio == NULL) {
-		// Processing CONNECT
-		uaio = p->ep_aio;
-	}
-	if (uaio == NULL) {
-		log_warn("No AIO waitting, Application error!");
-		p->err_code = SERVER_UNAVAILABLE;
-		goto reset;
-	}
-	if (p->gotrxhead+p->wantrxhead > p->conf->max_packet_size) {
-		log_trace("size error 0x95\n");
-		rv = NNG_ECLOSED;
-		p->err_code = PACKET_TOO_LARGE;
-		goto reset;
-	}
-	// If we preserved leftover bytes for next recv, do not reset/clear tmp_msg.
-	if (p->gotrxhead == index)
-		p->gotrxhead = 0;
-	p->wantrxhead = 0;
-	if (conn_msg != NULL && nni_msg_cmd_type(conn_msg) == CMD_CONNECT) {
-		// end of nego
-		if (p->ws_param == NULL) {
-			conn_param_alloc(&p->ws_param);
-		}
-		// CONNECT shall be sent & decode alone, or is a bug from Client
-		if (conn_handler(nni_msg_body(conn_msg), p->ws_param,
-		        nni_msg_len(conn_msg)) != 0) {
-			nni_atomic_set_bool(&p->closed, true);
-			p->err_code = PROTOCOL_ERROR;
-			goto reset;
-		}
-		log_trace("MQTT Clientid is %s", p->ws_param->clientid.body);
-		conn_param_clone(p->ws_param);
-		if (p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
-			p->qsend_quota = p->ws_param->rx_max;
-			if (p->ws_param->properties == NULL) {
-				p->ws_param->properties = property_alloc();
-			}
-		}
-		if (p->ws_param->max_packet_size == 0) {
-			// set default max packet size for client
-			p->ws_param->max_packet_size =
-			    p->conf->client_max_packet_size;
-		}
-		log_info("max_packet_size of *** is %d",
-				p->ws_param->max_packet_size);
-		log_debug("max_packet_size of %.*s is %d",
-				p->ws_param->clientid.len, p->ws_param->clientid.body,
-				p->ws_param->max_packet_size);
-		nni_msg_free(conn_msg);
-		conn_msg = NULL;
-		nni_aio_set_output(uaio, 0, p);
-		// pipe_start_cb send CONNACK
-		nni_aio_finish(uaio, 0, 0);
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	// CONNECT shall always be first msg
-	if (p->ws_param == NULL) {
-		log_warn("Malformed Packet!");
-		p->err_code = MALFORMED_PACKET;
-		goto reset;
-	}
-	for (size_t i = 0; i < cvector_size(msg_vec); i++) {
-		nni_msg  *vmsg = msg_vec[i];
-		uint8_t   qos_pac;
-		property *prop        = NULL;
-		uint8_t   reason_code = 0;
-		uint8_t   ack_cmd     = 0;
-		uint16_t  packet_id   = 0;
-		uint8_t   cmd         = nni_msg_cmd_type(vmsg);
-		if (cmd == CMD_PUBLISH) {
-			// timestamp at receipt, mirroring broker_tcp/broker_tls:
-			// the qos db's retry age gate relies on it to age
-			// stored msgs
-			nni_msg_set_timestamp(vmsg, nng_clock());
-			qos_pac = nni_msg_get_pub_qos(vmsg);
-			if (qos_pac > 0) {
-				// flow control, check rx_max
-				// recv_quota as length of lmq
-				if (p->ws_param->pro_ver == 5) {
-					if (p->qrecv_quota > 0) {
-						p->qrecv_quota--;
-					} else {
-						rv = NNG_ECLOSED;
-						p->err_code = QUOTA_EXCEEDED;
-						goto reset;
-					}
-				}
-
-				if (qos_pac == 1) {
-					ack_cmd = CMD_PUBACK;
-				} else if (qos_pac == 2) {
-					ack_cmd = CMD_PUBREC;
-				} else {
-					log_warn("Wrong QoS level!");
-					rv = NNG_ECLOSED;
-					p->err_code = PROTOCOL_ERROR;
-					goto reset;
-				}
-				if ((packet_id = nni_msg_get_pub_pid(vmsg)) ==
-				    0) {
-					log_warn("0 Packet ID in QoS Message!");
-					rv = NNG_ECLOSED;
-					p->err_code = PROTOCOL_ERROR;
-					goto reset;
-				}
-			}
-		} else if (cmd == CMD_PUBREC) {
-			if ((rv = nni_mqtt_pubres_decode(vmsg, &packet_id, &reason_code, &prop,
-			        p->ws_param->pro_ver)) != 0) {
-				log_warn("decode PUBREC variable header failed!");
-				p->err_code = PROTOCOL_ERROR;
-				goto reset;
-			}
-			ack_cmd = CMD_PUBREL;
-		} else if (cmd == CMD_PUBREL) {
-			if ((rv = nni_mqtt_pubres_decode(vmsg, &packet_id, &reason_code, &prop,
-			        p->ws_param->pro_ver)) != 0) {
-				log_warn("decode PUBREL variable header failed!");
-				p->err_code = PROTOCOL_ERROR;
-				goto reset;
-			}
-			ack_cmd = CMD_PUBCOMP;
-		} else if (cmd == CMD_PUBACK || cmd == CMD_PUBCOMP) {
-			if ((rv = nni_mqtt_pubres_decode(vmsg, &packet_id,
-			         &reason_code, &prop, p->ws_param->pro_ver)) !=
-			    0) {
-				log_warn(
-				    "decode PUBACK or PUBCOMP variable header "
-				    "failed!");
-				p->err_code = PROTOCOL_ERROR;
-				goto reset;
-			}
-			// MQTT V5 flow control
-			if (p->ws_param->pro_ver == 5) {
-				property_free(prop);
-				p->qsend_quota++;
-			}
-			uint8_t *ptr = nni_msg_body(vmsg);
-			uint16_t ackid;
-			NNI_GET16(ptr, ackid);
-			nni_msg *qos_msg;
-			if ((qos_msg = nni_qos_db_get(p->conf->sqlite.enable,
-			         p->npipe->nano_qos_db, p->npipe->p_id, ackid)) != NULL) {
-				nni_qos_db_remove_msg(p->conf->sqlite.enable,
-				    p->npipe->nano_qos_db, qos_msg);
-				nni_qos_db_remove(p->conf->sqlite.enable,
-				    p->npipe->nano_qos_db, p->npipe->p_id, ackid);
-			} else {
-				log_warn("ACK failed! qos msg %d not found!", ackid);
-			}
-		} else if (cmd == CMD_UNSUBSCRIBE) {
-			// extract sub id
-			// Remove Subid RAP Topic stored
-			if (nmq_unsubinfo_decode(vmsg, p->npipe->subinfol,
-			        p->ws_param->pro_ver) < 0) {
-				log_error("Invalid unsubscribe packet!");
-				rv = PROTOCOL_ERROR;
-				goto reset;
-			}
-		} else if (cmd == CMD_SUBSCRIBE) {
-			// extract sub id
-			// Store Subid RAP Topic for sub
-			if (nmq_subinfo_decode(vmsg, p->npipe->subinfol,
-					p->ws_param->pro_ver) < 0) {
-				log_error("Invalid subscribe packet!");
-				rv = PROTOCOL_ERROR;
-				goto reset;
-			}
-		}
-
-		if (ack_cmd != 0) {
-			nni_msg *qmsg;
-			bool id_only = reason_code == 0 && prop == NULL;
-			if ((rv = nni_msg_alloc(&qmsg, id_only ? 2 : 0)) != 0) {
-				property_free(prop);
-				log_error("ERROR: OOM in WebSocket");
-				p->err_code = SERVER_UNAVAILABLE;
-				goto reset;
-			}
-			nni_msg_set_cmd_type(qmsg, ack_cmd);
-			if (id_only) {
-				uint8_t *body = nni_msg_body(qmsg);
-				NNI_PUT16(body, packet_id);
-			} else {
-				nni_mqtt_msgack_encode(qmsg, packet_id, reason_code,
-				    prop, p->ws_param->pro_ver);
-				property_free(prop);
-			}
-			nni_mqtt_pubres_header_encode(qmsg, ack_cmd);
-			// The receive slots own the input packets. Reuse the front
-			// of the vector to own replies until this batch commits.
-			msg_vec[ack_count++] = qmsg;
-		}
-	}
-
-	// Return the first msg this time
-	nni_aio_set_msg(uaio, smsg);
-	// Release ownership of the user recv aio before finishing it, so a
-	// concurrent wstran_pipe_recv_cancel sees user_rxaio != aio and does
-	// not finish it a second time (mirrors wstran_pipe_send_cb).
-	if (uaio == p->user_rxaio) {
-		p->user_rxaio = NULL;
-	}
-	nni_aio_set_output(uaio, 0, p);
-	nni_aio_finish(uaio, p->err_code, 0);
-	// The first packet is handed off and the rest are committed to
-	// recvlmq. It drains before another batch can enter this callback.
-	for (size_t i = 0; i < ack_count; i++) {
-		wstran_pipe_submit_ack(p, msg_vec[i]);
-	}
-	nni_mtx_unlock(&p->mtx);
-	cvector_free(msg_vec);
-	return;
-reset:
-	p->gotrxhead  = 0;
-	p->wantrxhead = 0;
-	nni_lmq_flush(&p->recvlmq);
-	nni_msg_free(p->tmp_msg);
-	p->tmp_msg = NULL;
 	if (p->ep_aio != NULL) {
-	// If the connection is closed during MQTT Connect, we need to pass back a fixed
-	// error code to nng_listener which is NNG_ECONNABORTED. Otherwise it is confused 
-	// with the accept file descriptor being closed.
-	// listener will treat this errorcode as TCP err. so NNG_ECLOSED shall not be used.
-		rv = NNG_ECONNABORTED;
-		nni_aio_finish_error(p->ep_aio, rv);
-	} else if (uaio != NULL) {
-		if (uaio == p->user_rxaio) {
-			p->user_rxaio = NULL;
+		if (rv != 0 || wstran_split(p, NULL) != 0) {
+			nni_aio_finish_error(p->ep_aio, NNG_ECONNABORTED);
+			orphan = true;
+		} else if (p->ep_aio != NULL) {
+			nng_stream_recv(p->ws, p->rxaio);
 		}
-		nni_aio_set_msg(uaio, NULL);
-		nni_aio_finish_error(uaio,
-		    p->err_code == MQTT_SUCCESS ? rv : (int) p->err_code);
 	} else {
-		// Let protocol layer do the close first.
-		nng_stream_close(p->ws);
+		p->rx_busy = false;
+		p->rx_error = rv;
+		if (p->user_rxaio != NULL && nni_lmq_empty(&p->recvlmq)) {
+			wstran_pipe_recv_start(p, rv);
+		}
 	}
 	nni_mtx_unlock(&p->mtx);
-	if (smsg != NULL)
-		nni_msg_free(smsg);
-	nni_msg_free(conn_msg);
-	for (size_t i = 0; i < ack_count; i++) {
-		nni_msg_free(msg_vec[i]);
-	}
-	cvector_free(msg_vec);
 	nni_msg_free(msg);
-	return;
+	if (orphan) {
+		nni_reap(&ws_pipe_reap_list, p);
+	}
 }
 
 static void
 wstran_pipe_recv_cancel(nni_aio *aio, void *arg, int rv)
 {
 	ws_pipe *p = arg;
+
 	nni_mtx_lock(&p->mtx);
-	if (p->user_rxaio != aio) {
-		nni_mtx_unlock(&p->mtx);
-		return;
+	if (p->user_rxaio == aio) {
+		p->user_rxaio = NULL;
+		// A prefetched frame belongs to the pipe, even if this user
+		// receive is canceled.
+		nni_aio_finish_error(aio, rv);
 	}
-	p->user_rxaio = NULL;
-	nni_aio_abort(p->rxaio, rv);
 	nni_mtx_unlock(&p->mtx);
-	// The rxaio-completion path finishes the user recv aio only while
-	// p->user_rxaio still points at it; we just cleared it, so complete it
-	// here.  Otherwise its task_busy never drains and a later
-	// nni_aio_stop(&p->aio_recv) during pipe teardown -- run on the single
-	// nng reap thread -- blocks forever, halting all pipe reaping.
-	nni_aio_finish_error(aio, rv);
 }
 
 static void
 wstran_pipe_recv(void *arg, nni_aio *aio)
 {
-	nni_msg *msg = NULL;
 	ws_pipe *p = arg;
 	int      rv;
 
 	if (nni_aio_begin(aio) != 0) {
 		return;
 	}
-	if (p->err_code != SUCCESS) {
-		log_warn("Close WebSocket connection due to err %d", p->err_code);
-		nni_aio_finish_error(aio, p->err_code);
-		return;
-	}
 	nni_mtx_lock(&p->mtx);
-	// Get msg from recv lmq
-	if (nni_lmq_get(&p->recvlmq, &msg) == 0) {
-		nni_aio_set_msg(aio, msg);
-		nni_mtx_unlock(&p->mtx);
-		nni_aio_finish(aio, 0, nni_msg_len(msg));
-		return;
-	}
 	if ((rv = nni_aio_schedule(aio, wstran_pipe_recv_cancel, p)) != 0) {
-		nni_mtx_unlock(&p->mtx);
 		nni_aio_finish_error(aio, rv);
-		return;
+	} else {
+		p->user_rxaio = aio;
+		wstran_pipe_recv_start(p, 0);
 	}
-	p->user_rxaio = aio;
-	nng_stream_recv(p->ws, p->rxaio);
 	nni_mtx_unlock(&p->mtx);
 }
+
 static void
 wstran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 {
 	ws_pipe *p = arg;
+
 	nni_mtx_lock(&p->mtx);
-	if (p->user_txaio != aio) {
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	p->user_txaio = NULL;
-	nni_aio_abort(p->txaio, rv);
-	nni_mtx_unlock(&p->mtx);
-	// See wstran_pipe_recv_cancel: the send-completion path only finishes
-	// the user tx aio while p->user_txaio still points at it, so finish it
-	// here now that we cleared it, otherwise nni_aio_stop() on it hangs.
-	nni_aio_finish_error(aio, rv);
-}
-
-static inline void
-wstran_pipe_send_start_v4(ws_pipe *p, nni_msg *msg, nni_aio *aio)
-{
-	nni_msg  *smsg = NULL;
-	int       niov;
-	nni_iov   iov[8];
-	nni_pipe *pipe = p->npipe;
-	uint8_t   qos = 0;
-
-	if (nni_msg_get_type(msg) != CMD_PUBLISH)
-		goto send;
-
-	// never modify the original msg
-	int           len_offset = 0;
-	uint8_t *     body, *header, qos_pac, prop_bytes = 0;
-	uint16_t      pid;
-	uint32_t      property_len = 0;
-	size_t        tlen, rlen, mlen, qlength, plength;
-	bool          is_sqlite = p->conf->sqlite.enable;
-
-	body    = nni_msg_body(msg);
-	header  = nni_msg_header(msg);
-	niov    = 0;
-	qlength = 0;
-	plength = 0;
-	mlen    = nni_msg_len(msg);
-	qos_pac = nni_msg_get_pub_qos(msg);
-	NNI_GET16(body, tlen);
-
-	subinfo *info, *tinfo = NULL;
-	nni_msg_alloc(&smsg, 0);
-	if (nni_msg_cmd_type(msg) == CMD_PUBLISH_V5) {
-		// V5 to V4 shrink msg, remove property length
-		// APP layer must give topic name even if topic
-		// alias is set
-		if (qos_pac > 0) {
-			property_len =
-			    get_var_integer(body + 4 + tlen, &prop_bytes);
-
-		} else {
-			property_len =
-			    get_var_integer(body + 2 + tlen, &prop_bytes);
-		}
-		plength       = property_len + prop_bytes;
-	}
-
-	NNI_LIST_FOREACH (p->npipe->subinfol, info) {
-		if (tinfo != NULL && info != tinfo ) {
-			continue;
-		}
-		tinfo = NULL;
-		len_offset=0;
-		char *sub_topic = info->topic;
-		if (sub_topic[0] == '$') {
-			if (0 == strncmp(sub_topic, "$share/", strlen("$share/"))) {
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-			}
-		}
-		if (topic_filtern(sub_topic, (char *) (body + 2), tlen)) {
-			uint8_t pos    = 1, var_extra[2], fixheader,
-			        tmp[4] = { 0 };
-			qos            = info->qos;
-			fixheader      = *header;
-
-			if (info->rap == 0 &&
-			    !nni_mqtt_msg_get_sub_retain_bool(msg)) {
-				// reset retain flag to 0
-				fixheader = fixheader & 0xFE;
-			}
-
-			// get final qos
-			qos = qos_pac > qos ? qos : qos_pac;
-
-			// alter qos according to sub qos
-			if (qos_pac > qos) {
-				if (qos == 1) {
-					// set qos to 1
-					fixheader = fixheader & 0xF9;
-					fixheader = fixheader | 0x02;
-				} else {
-					// set qos to 0
-					fixheader = fixheader & 0xF9;
-					len_offset   = len_offset - 2;
-				}
-			}
-			// fixed header + remaining length
-			rlen = put_var_integer(tmp,
-			    get_var_integer(header, &pos) + len_offset -
-			        plength);
-			*(p->qos_buf + qlength) = fixheader;
-			// copy remaining length
-			memcpy(p->qos_buf + qlength + 1, tmp, rlen);
-			iov[niov].iov_buf = p->qos_buf + qlength;
-			iov[niov].iov_len = rlen + 1;
-			niov++;
-			qlength += rlen + 1;
-			// 1st part of variable header: topic + topic len
-			iov[niov].iov_buf = body;
-			iov[niov].iov_len = tlen+2;
-			niov++;
-			// len to indicate the offset in packet
-			len_offset = 0;
-			if (qos > 0) {
-				// set pid
-				len_offset = 2;
-				nni_msg *old;
-				// packetid in aio to differ resend msg
-				// TODO replace it with set prov data
-				pid = (uint16_t)(size_t) nni_aio_get_prov_data(aio);
-				if (pid == 0) {
-					// first time send this msg
-					pid = nni_pipe_inc_packetid(pipe);
-					// store msg for qos retrying
-					nni_msg_clone(msg);
-					if ((old = nni_qos_db_get(is_sqlite,
-					         pipe->nano_qos_db, pipe->p_id,
-					         pid)) != NULL) {
-						// TODO packetid already
-						// exists. we need to
-						// replace old with new one
-						// print warning to users
-						nni_println("ERROR: packet id "
-						            "duplicates in "
-						            "nano_qos_db");
-						nni_qos_db_remove_msg(
-						    is_sqlite,
-						    pipe->nano_qos_db, old);
-					}
-					old = msg;
-					nni_qos_db_set(is_sqlite,
-					    pipe->nano_qos_db, pipe->p_id, pid,
-					    old);
-					nni_qos_db_remove_oldest(is_sqlite,
-					    pipe->nano_qos_db,
-					    p->conf->sqlite.disk_cache_size);
-				}
-				NNI_PUT16(var_extra, pid);
-				// copy packet id
-				memcpy(p->qos_buf + qlength, var_extra, 2);
-			} else if (qos_pac > 0) {
-				//ignore the packet id of original packet
-				len_offset += 2;
-			}
-			// 2nd part of variable header: pid
-			iov[niov].iov_buf = p->qos_buf + qlength;
-			iov[niov].iov_len = qos > 0 ? 2 : 0;
-			niov++;
-			qlength += qos > 0 ? 2 : 0;
-			// body
-			iov[niov].iov_buf = body + 2 + tlen + len_offset + plength;
-			iov[niov].iov_len = mlen - 2 - len_offset - tlen - plength;
-			niov++;
-			// apending directly
-			for (int i = 0; i < niov; i++) {
-				nni_msg_append(
-				    smsg, iov[i].iov_buf, iov[i].iov_len);
-			}
-			niov = 0;
-			qlength = 0;
-		}
-	}
-
-	// duplicated msg is gonna be freed by http. so we free old one
-	// here
-	nni_msg_free(msg);
-	msg = smsg;
-
-	// normal sending if it is not PUBLISH
-send:
-	nni_aio_set_msg(p->txaio, msg);
-	nni_aio_set_msg(aio, NULL);
-	// verify connect
-	// for websocket, cmd type is 0x00 for PUBLISH
-	if (nni_msg_cmd_type(msg) == CMD_CONNACK) {
-		uint8_t *header = nni_msg_header(msg);
-		if (*(header + 3) != 0x00) {
-			nni_atomic_set_bool(&p->closed, true);
-			// TODO get err code from CONNACK
-			p->err_code = NOT_AUTHORIZED;
-		}
-	}
-	nng_stream_send(p->ws, p->txaio);
-}
-
-
-
-static inline void
-wstran_pipe_send_start_v5(ws_pipe *p, nni_msg *msg, nni_aio *aio)
-{
-	nni_msg  *smsg = NULL;
-	int       niov;
-	nni_iov   iov[8];
-	nni_pipe *pipe = p->npipe;
-	uint8_t   qos = 0;
-
-
-	if (nni_msg_get_type(msg) != CMD_PUBLISH)
-		goto send;
-
-	// never modify the original msg
-	uint8_t *     body, *header, qos_pac, tprop_bytes = 0, prop_bytes = 0;
-	target_prover target_prover;
-	int           len_offset = 0, sub_id = 0;
-	uint16_t      pid;
-	uint32_t      id_bytes = 0, property_len = 0;
-	size_t        tlen, rlen, mlen, hlen, qlength, plength;
-	bool          is_sqlite = p->conf->sqlite.enable;
-
-	body    = nni_msg_body(msg);
-	header  = nni_msg_header(msg);
-	niov    = 0;
-	qlength = 0;
-	plength = 0;
-	mlen    = nni_msg_len(msg);
-	hlen    = nni_msg_header_len(msg);
-	qos_pac = nni_msg_get_pub_qos(msg);
-	NNI_GET16(body, tlen);
-
-	// check max packet size for this client/msg
-	uint32_t total_len = mlen + hlen;
-	if (total_len > p->ws_param->max_packet_size) {
-		// drop msg and finish aio
-		// pretend it has been sent
-		log_warn("msg dropped due to exceed max packet size %ld %ld!",
-				total_len, p->ws_param->max_packet_size);
-		nni_msg_free(msg);
-		nni_aio_set_msg(aio, NULL);
-		nni_aio_list_remove(aio);
+	if (p->user_txaio == aio) {
 		p->user_txaio = NULL;
-		nni_aio_finish(aio, 0, 0);
-		return;
+		nni_aio_abort(p->txaio, rv);
+		nni_aio_finish_error(aio, rv);
 	}
-
-	if (nni_msg_cmd_type(msg) == CMD_PUBLISH_V5) {
-		// V5 to V4 shrink msg, remove property length
-		// APP layer must give topic name even if topic
-		// alias is set
-		if (qos_pac > 0) {
-			property_len = get_var_integer(
-			    body + 4 + tlen, &prop_bytes);
-
-		} else {
-			property_len = get_var_integer(
-			    body + 2 + tlen, &prop_bytes);
-		}
-		target_prover = MQTTV5;
-		plength = property_len + prop_bytes;
-	}
-
-	// subid
-	subinfo *info = NULL;
-	nni_msg_alloc(&smsg, 0);
-
-	NNI_LIST_FOREACH (p->npipe->subinfol, info) {
-		if (info->no_local == 1 &&
-		    p->npipe->p_id == nni_msg_get_pipe(msg)) {
-			continue;
-		}
-		len_offset      = 0;
-		char *sub_topic = info->topic;
-		if (sub_topic[0] == '$') {
-			if (0 ==
-			    strncmp(sub_topic, "$share/", strlen("$share/"))) {
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-			}
-		}
-		if (topic_filtern(sub_topic, (char *) (body + 2), tlen)) {
-			uint8_t  var_extra[2], fixheader, tmp[4] = { 0 }, pos = 1;
-			uint8_t  proplen[4] = { 0 }, var_subid[5] = { 0 };
-			sub_id       = info->subid;
-			qos          = info->qos;
-
-			//else use original var payload & pid
-			fixheader = *header;
-			if (nni_msg_cmd_type(msg) == CMD_PUBLISH) {
-				// V4 to V5 add 0 property length
-				target_prover = MQTTV4_V5;
-				prop_bytes    = 1;
-				tprop_bytes   = 1;
-				len_offset    = 1;
-			}
-			if (info->rap == 0 && !nni_mqtt_msg_get_sub_retain_bool(msg)) {
-				fixheader = fixheader & 0xFE;
-			}
-			if (sub_id != 0) {
-				var_subid[0] = 0x0B;
-				id_bytes = put_var_integer(var_subid+1, sub_id);
-				tprop_bytes = put_var_integer(proplen, property_len+1+id_bytes);
-				len_offset += (tprop_bytes - prop_bytes + 1 + id_bytes);
-			}
-
-			// get final qos
-			qos = qos_pac > qos ? qos : qos_pac;
-
-			// alter qos according to sub qos
-			if (qos_pac > qos) {
-				if (qos == 1) {
-					// set qos to 1
-					fixheader = fixheader & 0xF9;
-					fixheader = fixheader | 0x02;
-				} else {
-					// set qos to 0
-					fixheader = fixheader & 0xF9;
-					len_offset   = len_offset - 2;
-				}
-			}
-			// fixed header + remaining length
-			rlen = put_var_integer(
-			    tmp, get_var_integer(header, &pos) + len_offset);
-			// or just copy to qosbuf directly?
-			*(p->qos_buf + qlength) = fixheader;
-			memcpy(p->qos_buf + qlength + 1, tmp, rlen);
-			iov[niov].iov_buf = p->qos_buf + qlength;
-			iov[niov].iov_len = rlen + 1;
-			niov++;
-			qlength += rlen + 1;
-			// 1st part of variable header: topic + topic len
-			iov[niov].iov_buf = body;
-			iov[niov].iov_len = tlen+2;
-			niov++;
-			// len to indicate the offset in packet
-			len_offset = 0;
-			plength = 0;
-			if (qos > 0) {
-				// set pid
-				len_offset = 2;
-				nni_msg *old;
-				// packetid in aio to differ resend msg
-				// TODO replace it with set prov data
-				pid = (uint16_t)(size_t) nni_aio_get_prov_data(
-				    aio);
-				if (pid == 0) {
-					// first time send this msg
-					pid = nni_pipe_inc_packetid(pipe);
-					// store msg for qos retrying
-					nni_msg_clone(msg);
-					if ((old = nni_qos_db_get(is_sqlite,
-					         pipe->nano_qos_db, pipe->p_id,
-					         pid)) != NULL) {
-						// TODO packetid already exists. we need to
-						// replace old with new one
-						// print warning to users
-						log_warn("ERROR: packet id "
-						         "duplicates in nano_qos_db");
-						nni_qos_db_remove_msg(is_sqlite,
-						    pipe->nano_qos_db, old);
-					}
-					old = msg;
-					nni_qos_db_set(is_sqlite,
-					    pipe->nano_qos_db, pipe->p_id, pid,
-					    old);
-					nni_qos_db_remove_oldest(is_sqlite,
-					    pipe->nano_qos_db,
-					    p->conf->sqlite.disk_cache_size);
-				}
-				NNI_PUT16(var_extra, pid);
-				// copy packet id
-				memcpy(p->qos_buf + qlength, var_extra, 2);
-				qlength += 2;
-				plength += 2;
-			} else if (qos_pac > 0) {
-				//ignore the packet id of original packet
-				len_offset += 2;
-			}
-			// prop len + sub id if any
-			if (sub_id != 0) {
-				memcpy(p->qos_buf + qlength, proplen,
-				    tprop_bytes);
-				qlength += tprop_bytes;
-				plength += tprop_bytes;
-				memcpy(p->qos_buf + qlength, var_subid,
-				    id_bytes + 1);
-				qlength += id_bytes + 1;
-				plength += id_bytes + 1;
-				if (target_prover == MQTTV5)
-					len_offset += prop_bytes;
-			} else {
-				//need to add 0 len for V4 msg
-				if (target_prover == MQTTV4_V5) {
-					// add proplen even 0
-					memcpy(p->qos_buf + qlength, proplen,
-					    tprop_bytes);
-					qlength += tprop_bytes;
-					plength += tprop_bytes;
-				}
-			}
-			// 2nd part of variable header: pid + proplen+0x0B+subid
-			iov[niov].iov_buf = p->qos_buf+qlength-plength;
-			iov[niov].iov_len = plength;
-			niov++;
-			// prop + body
-			iov[niov].iov_buf = body + 2 + tlen + len_offset;
-			iov[niov].iov_len = mlen - 2 - len_offset - tlen;
-			niov++;
-			// apending directly
-			for (int i = 0; i < niov; i++) {
-				nni_msg_append(
-				    smsg, iov[i].iov_buf, iov[i].iov_len);
-			}
-			niov = 0;
-			qlength = 0;
-		}
-	}
-
-	// duplicated msg is gonna be freed by http. so we free old one
-	// here
-	nni_msg_free(msg);
-	msg = smsg;
-
-	// MQTT V5 flow control
-	if (qos > 0) {
-		if (p->qsend_quota > 0) {
-			p->qsend_quota--;
-		} else {
-			// what should broker does when exceed
-			// max_recv? msg lost, make it look like a
-			// normal send. qos msg will be resend afterwards
-			nni_msg_free(msg);
-			nni_aio_set_msg(aio, NULL);
-			p->user_txaio = NULL;
-			nni_aio_finish(aio, 0, 0);
-			return;
-		}
-	}
-
-	// normal sending if it is not PUBLISH
-send:
-	nni_aio_set_msg(aio, msg);
-	nni_aio_set_msg(p->txaio, msg);
-	nni_aio_set_msg(aio, NULL);
-	// verify connect
-	if (nni_msg_cmd_type(msg) == CMD_CONNACK) {
-		uint8_t *header = nni_msg_header(msg);
-		if (*(header + 3) != 0x00) {
-			nni_atomic_set_bool(&p->closed, true);
-			p->err_code = NOT_AUTHORIZED;
-		}
-	}
-	nng_stream_send(p->ws, p->txaio);
+	nni_mtx_unlock(&p->mtx);
 }
 
+// The retry cache holds one copy of the source PUBLISH, even when several
+// subscriptions match. Each QoS delivery still occupies its own window slot.
 static void
-wstran_pipe_send_start(ws_pipe *p)
+wstran_cache_publish(ws_pipe *p, nni_msg *msg, uint16_t id)
 {
-	nni_msg *msg;
-	nng_aio *aio = p->user_txaio;
-	msg          = nni_aio_get_msg(aio);
+	bool     sqlite = p->conf->sqlite.enable;
+	void    *db     = p->npipe->nano_qos_db;
+	uint32_t pipe   = p->npipe->p_id;
+	nni_msg *old;
 
-	if (msg == NULL || p->ws_param == NULL) {
-		// TODO error handler
-		log_error("ERROR: sending NULL msg or pipe is invalid!");
-		nni_aio_finish_error(aio, NNG_ECANCELED);
+	if (db == NULL) {
 		return;
 	}
-	if (nni_atomic_get_bool(&p->closed)) {
-		log_error("ERROR: sending NULL msg or pipe is closed!");
-		nni_aio_finish_error(aio, NNG_ECANCELED);
-		nni_msg_free(msg);
-		return;
+	if ((old = nni_qos_db_get(sqlite, db, pipe, id)) != NULL) {
+		nni_qos_db_remove_msg(sqlite, db, old);
 	}
-	if (p->ws_param->pro_ver == 4) {
-		wstran_pipe_send_start_v4(p, msg, aio);
-		return;
-	} else if (p->ws_param->pro_ver == 5) {
-		wstran_pipe_send_start_v5(p, msg, aio);
-		return;
-	}
+	nni_msg_clone(msg);
+	nni_qos_db_set(sqlite, db, pipe, id, msg);
+	nni_qos_db_remove_oldest(sqlite, db, p->conf->sqlite.disk_cache_size);
+}
 
+static uint16_t
+wstran_publish_id(ws_pipe *p, uint16_t id, uint8_t qos)
+{
+	uintptr_t ack = qos == 1 ? CMD_PUBACK : CMD_PUBCOMP;
+
+	if (p->ws_param->pro_ver != MQTT_PROTOCOL_VERSION_v5) {
+		return id != 0 ? id : nni_pipe_inc_packetid(p->npipe);
+	}
+	if (id != 0) {
+		uintptr_t expected = (uintptr_t) nni_id_get(&p->sent_qos, id);
+		if (expected != 0) {
+			return expected == ack ? id : 0;
+		}
+	}
+	if (nni_id_count(&p->sent_qos) >= p->ws_param->rx_max) {
+		return 0;
+	}
+	if (id == 0) {
+		do {
+			id = nni_pipe_inc_packetid(p->npipe);
+		} while (nni_id_get(&p->sent_qos, id) != NULL);
+	}
+	return nni_id_set(&p->sent_qos, id, (void *) ack) == 0 ? id : 0;
+}
+
+// A WebSocket message can contain several matching deliveries. Share the
+// topic and payload slices between MQTT versions and write each packet once.
+static int
+wstran_publish(ws_pipe *p, nni_msg *msg, uint16_t retry, bool offline,
+    nni_msg **out)
+{
+	bool      v5     = p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5;
+	bool      saved  = retry != 0;
+	uint8_t  *body   = nni_msg_body(msg);
+	uint8_t   flags  = *(uint8_t *) nni_msg_header(msg);
+	uint8_t   source = nni_msg_get_pub_qos(msg);
+	uint32_t  props  = 0;
+	int       tlen;
+	char     *topic  = nni_msg_get_pub_topic(msg, &tlen);
+	size_t    prefix = 2 + tlen;
+	size_t    offset = prefix + (source ? 2 : 0);
+	subinfo  *info;
+
+	if (offset > nni_msg_len(msg)) {
+		return NNG_EPROTO;
+	}
+	struct pos_buf tail = { body + offset, body + nni_msg_len(msg) };
+	if (nni_msg_cmd_type(msg) == CMD_PUBLISH_V5) {
+		if (read_variable_integer(&tail, &props) != 0 ||
+		    props > (size_t) (tail.endpos - tail.curpos)) {
+			return NNG_EPROTO;
+		}
+		if (!v5) {
+			tail.curpos += props;
+		}
+	}
+	size_t tail_len = tail.endpos - tail.curpos;
+
+	NNI_LIST_FOREACH (p->npipe->subinfol, info) {
+		uint8_t  qos = source < info->qos ? source : info->qos;
+		uint16_t id  = 0;
+
+		if ((v5 && info->no_local &&
+		        p->npipe->p_id == nni_msg_get_pipe(msg)) ||
+		    !topic_filtern(shared_filter_skip(info->topic), topic, tlen)) {
+			continue;
+		}
+		if (offline) {
+			if (qos != 0) {
+				wstran_cache_publish(p, msg,
+				    nni_pipe_inc_packetid(p->npipe));
+				break;
+			}
+			continue;
+		}
+
+		// Insert the subscription ID before the original v5 properties.
+		uint32_t subid = v5 ? info->subid : 0;
+		size_t   extra = subid
+		    ? 1 + byte_number_for_variable_length(subid) : 0;
+		size_t   len = prefix + (qos ? 2 : 0) + tail_len;
+		if (v5) {
+			len += byte_number_for_variable_length(props + extra) + extra;
+		}
+		size_t size = 1 + byte_number_for_variable_length(len) + len;
+		if (len > NANO_MAX_PACKET_SIZE ||
+		    (v5 && size > p->ws_param->max_packet_size)) {
+			continue;
+		}
+		if (qos != 0) {
+			if ((id = wstran_publish_id(p, retry, qos)) == 0) {
+				continue;
+			}
+			if (!saved) {
+				wstran_cache_publish(p, msg, id);
+				saved = true;
+			}
+		}
+
+		uint8_t *dst = wstran_append_packet(out, size);
+		if (dst == NULL) {
+			return NNG_ENOMEM;
+		}
+		// Preserve the PUBLISH type and retain bit. DUP belongs to this hop.
+		*dst = (flags & 0xf1) | (qos << 1);
+		if (qos && retry) {
+			*dst |= 0x08;
+		}
+		if (!info->rap && !nni_mqtt_msg_get_sub_retain_bool(msg)) {
+			*dst &= ~0x01;
+		}
+		dst++;
+		dst += put_var_integer(dst, len);
+		memcpy(dst, body, prefix);
+		dst += prefix;
+		if (qos) {
+			NNI_PUT16(dst, id);
+			dst += 2;
+		}
+		if (v5) {
+			dst += put_var_integer(dst, props + extra);
+			if (subid) {
+				*dst++ = SUBSCRIPTION_IDENTIFIER;
+				dst += put_var_integer(dst, subid);
+			}
+		}
+		memcpy(dst, tail.curpos, tail_len);
+	}
+	return 0;
 }
 
 static void
 wstran_pipe_send(void *arg, nni_aio *aio)
 {
-	ws_pipe *p = arg;
+	ws_pipe *p   = arg;
+	nni_msg *msg = nni_aio_get_msg(aio);
 	int      rv;
 
-	if ((rv = nni_aio_begin(aio)) != 0) {
-		log_error("MQTT WebSocket transport send aio begin error %d!", rv);
-		nni_msg_free(nni_aio_get_msg(aio));
+	if (nni_aio_begin(aio) != 0) {
 		nni_aio_set_msg(aio, NULL);
+		nni_msg_free(msg);
 		return;
 	}
 	nni_mtx_lock(&p->mtx);
-	nni_msg *msg = nni_aio_get_msg(aio);
-	if (msg == NULL || p->ws_param == NULL || nni_atomic_get_bool(&p->closed)) {
-		log_error("sending NULL msg or pipe is invalid!");
-		nni_mtx_unlock(&p->mtx);
-		if(msg) {
-			nni_aio_set_msg(aio, NULL);
-			nni_msg_free(msg);
-		}
-		nni_aio_finish(aio, NNG_ECANCELED, 0);
-		return;
+	if (nni_atomic_get_bool(&p->closed) || msg == NULL) {
+		rv = NNG_ECLOSED;
+		goto done;
 	}
-	if (nni_atomic_get_bool(&p->npipe->cache)) {
-		int        tlen_pac = 0;
-		uint8_t    qos_pac = 0, qos = 0;
-		uint16_t   packetid;
-		char      *pld_pac  = NULL;
+	bool offline = nni_atomic_get_bool(&p->npipe->cache);
+	if (nni_msg_get_type(msg) == CMD_PUBLISH) {
+		uint16_t retry =
+		    (uint16_t) (uintptr_t) nni_aio_get_prov_data(aio);
+		nni_msg *out = NULL;
 
-		if (nni_msg_get_type(msg) == CMD_PUBLISH) {
-			qos_pac = nni_msg_get_pub_qos(msg);
-			pld_pac = nni_msg_get_pub_topic(msg, &tlen_pac);
-		} else {
-			log_warn("Invalid msg type to a cached session");
-			nni_msg_free(msg);
-			nni_mtx_unlock(&p->mtx);
-			nni_aio_set_msg(aio, NULL);
-			p->user_txaio = NULL;
-			nni_aio_finish(aio, 0, 0);
-			return;
+		rv = wstran_publish(p, msg, retry, offline, &out);
+		if (rv != 0) {
+			nni_msg_free(out);
+			goto done;
 		}
-		subinfo *info = NULL;
-
-		if (p->npipe->subinfol != NULL) {
-			NNI_LIST_FOREACH(p->npipe->subinfol, info) {
-				if (!info)
-					continue;
-				if (topic_filtern(shared_filter_skip(info->topic),
-				        pld_pac, tlen_pac)) {
-					// keep the strongest matching subscription:
-					// an overlapping QoS>0 filter must not be
-					// shadowed by a QoS0 one matching first
-					uint8_t eff =
-					    qos_pac > info->qos ? info->qos : qos_pac;
-					if (eff > qos)
-						qos = eff;
-				}
-			}
-		} else {
-			nni_msg_free(msg);
-			nni_mtx_unlock(&p->mtx);
-			nni_aio_set_msg(aio, NULL);
-			p->user_txaio = NULL;
-			nni_aio_finish(aio, 0, 0);
-			return;
-		}
-
-		if (qos > 0 && p->npipe->nano_qos_db != NULL) {
-			packetid = nni_pipe_inc_packetid(p->npipe);
-			nni_msg *tmsg;
-			if ((tmsg = nni_qos_db_get(p->conf->sqlite.enable, p->npipe->nano_qos_db,
-									   p->npipe->p_id, packetid)) != NULL) {
-					log_error("packet id duplicates while caching msg");
-					nni_qos_db_remove_msg(p->conf->sqlite.enable,
-										  p->npipe->nano_qos_db, tmsg);
-				}
-			nni_qos_db_set(p->conf->sqlite.enable, p->npipe->nano_qos_db,
-			    p->npipe->p_id, packetid, msg);
-			nni_qos_db_remove_oldest(p->conf->sqlite.enable,
-			    p->npipe->nano_qos_db,
-			    p->conf->sqlite.disk_cache_size);
-			log_debug("msg cached for session");
-		} else {
-			// only cache QoS messages
-			log_info("Drop msg due to qos == 0");
-			nni_msg_free(msg);
-		}
-		// nni_msg_free(msg);
-		nni_mtx_unlock(&p->mtx);
+		nni_msg_free(msg);
+		nni_aio_set_msg(aio, out);
+		msg = out;
+	}
+	if (offline || msg == NULL) {
+		nni_msg_free(msg);
 		nni_aio_set_msg(aio, NULL);
-		nni_aio_finish(aio, 0, 0);
-		return;
+		rv = 0;
+		goto done;
 	}
-
 	if ((rv = nni_aio_schedule(aio, wstran_pipe_send_cancel, p)) != 0) {
-		nni_mtx_unlock(&p->mtx);
-		nni_aio_finish_error(aio, rv);
-		return;
+		goto done;
+	}
+	if (nni_msg_cmd_type(msg) == CMD_CONNACK &&
+	    ((uint8_t *) nni_msg_header(msg))[3] != 0) {
+		nni_atomic_set_bool(&p->closed, true);
+		p->err_code = NOT_AUTHORIZED;
 	}
 	p->user_txaio = aio;
-	wstran_pipe_send_start(p);
-
+	nni_aio_set_msg(aio, NULL);
+	nni_aio_set_msg(p->txaio, msg);
+	nng_stream_send(p->ws, p->txaio);
 	nni_mtx_unlock(&p->mtx);
+	return;
+
+done:
+	nni_mtx_unlock(&p->mtx);
+	nni_aio_finish(aio, rv, 0);
 }
 
 static void
@@ -1360,39 +757,21 @@ wstran_pipe_stop(void *arg)
 static int
 wstran_pipe_init(void *arg, nni_pipe *pipe)
 {
-	int      rv, id;
-	NNI_ARG_UNUSED(rv);
-	NNI_ARG_UNUSED(id);
-	ws_pipe *p            = arg;
-	// sth wrong with negotiation, close it
-	log_trace(" ************ wstran_pipe_init [%p] ************ ", arg);
+	ws_pipe *p   = arg;
+	char    *cid = (char *) conn_param_get_clientid(p->ws_param);
+	uint32_t key = nanomq_siphash_32(
+	    cid, conn_param_get_clientid_len(p->ws_param), NULL);
+
+	p->npipe = pipe;
 	nni_pipe_set_conn_param(pipe, p->ws_param);
-	p->npipe      = pipe;
-
-	p->gotrxhead  = 0;
-	p->wantrxhead = 0;
-	p->ep_aio     = NULL;
-
-	nni_atomic_init_bool(&p->closed);
-	char    *cid;
-	uint32_t clientid_key = 0;
-	cid = (char *) conn_param_get_clientid(p->ws_param);
-	clientid_key = nanomq_siphash_32(cid, conn_param_get_clientid_len(p->ws_param), NULL);
-	id = nni_pipe_id(pipe);
-	rv = nni_pipe_set_pid(pipe, clientid_key);
-	log_debug("change p_id by hashing from %d to %d rv %d",
-			   id, clientid_key, rv);
-
-	p->qos_buf = nng_zalloc(16 + NNI_NANO_MAX_PACKET_SIZE);
-	p->npipe->subinfol = nni_zalloc(sizeof(nni_list));
-	if (p->npipe->subinfol == NULL) {
+	(void) nni_pipe_set_pid(pipe, key);
+	if ((pipe->subinfol = nni_zalloc(sizeof(nni_list))) == NULL) {
 		return (NNG_ENOMEM);
 	}
-	NNI_LIST_INIT(p->npipe->subinfol, struct subinfo, node);
-	nni_lmq_init(&p->recvlmq, 1024);
-	nni_lmq_init(&p->rslmq, 1024);
-	// the size limit of qos_buf reserve 1 byte for property length
-	p->qlength = 16 + NNI_NANO_MAX_PACKET_SIZE;
+	NNI_LIST_INIT(pipe->subinfol, struct subinfo, node);
+
+	nni_id_map_init(&p->recv_qos2, 1, UINT16_MAX, false);
+	nni_id_map_init(&p->sent_qos, 1, UINT16_MAX, false);
 	if (!p->conf->sqlite.enable && pipe->nano_qos_db == NULL) {
 		nni_qos_db_init_id_hash(pipe->nano_qos_db);
 	}
@@ -1405,14 +784,10 @@ wstran_pipe_fini(void *arg)
 {
 	ws_pipe *p = arg;
 	nni_mtx_lock(&p->mtx);
-	// We have to free msg here for a failed send
-	// due to the messy design of NNG WebSocket
 	nni_msg_free(p->tmp_msg);
-	nni_lmq_flush(&p->recvlmq);
-	nng_free(p->qos_buf, 16 + NNI_NANO_MAX_PACKET_SIZE);
 	// must free nano_qos_db in fini for safety
-	if (p->npipe != NULL && p->conf != NULL &&
-		!p->conf->sqlite.enable && p->npipe->nano_qos_db != NULL) {
+	if (p->npipe != NULL && !p->conf->sqlite.enable &&
+	    p->npipe->nano_qos_db != NULL) {
 		void *nano_qos_db = p->npipe->nano_qos_db;
 		nni_qos_db_remove_all_msg(
 		    false, nano_qos_db, tran_close_unack_msg_cb);
@@ -1428,11 +803,11 @@ wstran_pipe_fini(void *arg)
 	nng_stream_free(p->ws);
 	nni_aio_free(p->rxaio);
 	nni_aio_free(p->txaio);
-	nni_aio_wait(p->qsaio);
 	nni_aio_free(p->qsaio);
 	nni_mtx_fini(&p->mtx);
+	nni_id_map_fini(&p->recv_qos2);
+	nni_id_map_fini(&p->sent_qos);
 	nni_lmq_fini(&p->recvlmq);
-	nni_lmq_fini(&p->rslmq);
 	log_trace(" ************ wstran_pipe_fini [%p] ************ ", p);
 	NNI_FREE_STRUCT(p);
 }
@@ -1447,32 +822,24 @@ wstran_pipe_close(void *arg)
 	}
 	nni_atomic_set_bool(&p->closed, true);
 	nni_mtx_lock(&p->mtx);
-	// Freed here
-	struct subinfo *s = NULL;
 	if (p->npipe->subinfol != NULL) {
 		while (!nni_list_empty(p->npipe->subinfol)) {
-			s = nni_list_last(p->npipe->subinfol);
+			subinfo *s = nni_list_last(p->npipe->subinfol);
+			nni_list_remove(p->npipe->subinfol, s);
 			if (s->topic != NULL) {
-				nni_list_remove(p->npipe->subinfol, s);
 				nng_free(s->topic, strlen(s->topic) + 1);
-				nng_free(s, sizeof(*s));
-			} else {
-				log_error("Invalid node/topic detected in subinfol !");
-				nni_list_remove(p->npipe->subinfol, s);
-				nng_free(s, sizeof(*s));
 			}
+			nng_free(s, sizeof(*s));
 		}
 		nni_free(p->npipe->subinfol, sizeof(nni_list));
 		p->npipe->subinfol = NULL;
 	}
 
-	nni_lmq_flush(&p->rslmq);
 	nni_mtx_unlock(&p->mtx);
 	nng_stream_close(p->ws);
 	nni_aio_close(p->rxaio);
-	nni_aio_abort(p->qsaio, NNG_ECANCELED);
-	nni_aio_close(p->qsaio);
 	nni_aio_close(p->txaio);
+	nni_aio_close(p->qsaio);
 }
 
 static int
@@ -1485,6 +852,8 @@ wstran_pipe_alloc(ws_pipe **pipep, void *ws)
 		return (NNG_ENOMEM);
 	}
 	nni_mtx_init(&p->mtx);
+	nni_atomic_init_bool(&p->closed);
+	nni_lmq_init(&p->recvlmq, 2);
 
 	// Initialize AIOs.
 	if (((rv = nni_aio_alloc(&p->txaio, wstran_pipe_send_cb, p)) != 0) ||
@@ -1736,7 +1105,6 @@ ws_pipe_start(ws_pipe *pipe, nng_stream *conn, ws_listener *l)
 	log_trace("ws_pipe_start!");
 	p->qrecv_quota = NANO_MAX_QOS_PACKET;
 	p->conf        = l->conf;
-	nni_atomic_set_bool(&p->closed, false);
 	nng_stream_recv(p->ws, p->rxaio);
 }
 
