@@ -109,7 +109,9 @@ create_pipe_client_table(sqlite3 *db)
 	char sql[] = "CREATE TABLE IF NOT EXISTS " table_pipe_client ""
 	             "(id INTEGER PRIMARY KEY  AUTOINCREMENT, "
 	             " pipe_id    INTEGER NOT NULL, "
-	             " client_id  TEXT NOT NULL)";
+	             " client_id  TEXT NOT NULL);"
+	             "CREATE INDEX IF NOT EXISTS idx_pipe_id ON "
+	             table_pipe_client "(pipe_id)";
 	return sqlite3_exec(db, sql, 0, 0, 0);
 }
 
@@ -123,7 +125,11 @@ create_main_table(sqlite3 *db)
 	             " qos  TINYINT NOT NULL , "
 	             " m_id INTEGER NOT NULL , "
 	             " ts DATETIME DEFAULT CURRENT_TIMESTAMP "
-	             " )";
+	             " );"
+	             "CREATE INDEX IF NOT EXISTS idx_main_pipe_packet ON "
+	             table_main "(p_id, packet_id);"
+	             "CREATE INDEX IF NOT EXISTS idx_main_message ON "
+	             table_main "(m_id)";
 
 	return sqlite3_exec(db, sql, 0, 0, 0);
 }
@@ -678,13 +684,36 @@ nni_mqtt_qos_db_get_one(sqlite3 *db, uint32_t pipe_id, uint16_t *packet_id)
 	return msg;
 }
 
+int
+nni_mqtt_qos_db_foreach_id(
+    sqlite3 *db, uint32_t pipe_id, nni_qos_db_id_cb cb, void *arg)
+{
+	const char sql[] = "SELECT packet_id FROM " table_main
+	    " WHERE p_id = (SELECT id FROM " table_pipe_client
+	    " WHERE pipe_id = ?) AND m_id > 0 ORDER BY id";
+	sqlite3_stmt *stmt;
+	int           rc, rv = 0;
+
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+		return NNG_EINTERNAL;
+	}
+	sqlite3_bind_int64(stmt, 1, pipe_id);
+	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+		if ((rv = cb(arg, (uint16_t) sqlite3_column_int(stmt, 0))) != 0) {
+			break;
+		}
+	}
+	sqlite3_finalize(stmt);
+	return rv != 0 || rc == SQLITE_DONE ? rv : NNG_EINTERNAL;
+}
+
 void
 nni_mqtt_qos_db_remove(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id)
 {
 	sqlite3_stmt *stmt;
-	char *sql = "DELETE FROM " table_main " AS main WHERE main.p_id = "
-	            "(SELECT pipe.id FROM " table_pipe_client ""
-	            " AS pipe where  pipe.pipe_id = ? AND packet_id = ?)";
+	char *sql = "DELETE FROM " table_main " WHERE p_id = "
+	            "(SELECT id FROM " table_pipe_client " WHERE pipe_id = ?)"
+	            " AND packet_id = ?";
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);

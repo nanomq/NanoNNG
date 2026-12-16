@@ -4,10 +4,12 @@
 #include "supplemental/mqtt/mqtt_qos_db_api.h"
 #include <nng/protocol/mqtt/mqtt_parser.h>
 #include <nng/protocol/mqtt/nmq_mqtt.h>
+#include <nng/supplemental/nanolib/hash_table.h>
 #include <nuts.h>
 
 typedef struct {
 	nng_socket         sock;
+	conf              *cfg;
 	nng_pipe           pipe;
 	nng_stream_dialer *dialer;
 	nng_stream        *ws;
@@ -31,6 +33,7 @@ start(client *c, bool batch, const char *dir)
 		cfg->sqlite.disk_cache_size   = 2;
 		cfg->sqlite.mounted_file_path = nng_strdup(dir);
 	}
+	c->cfg       = cfg;
 	c->sock.data = cfg;
 	NUTS_PASS(nng_nmq_tcp0_open(&c->sock));
 	NUTS_PASS(nng_socket_set_ms(c->sock, NNG_OPT_RECVTIMEO, 3000));
@@ -318,7 +321,99 @@ test_overlap(void)
 	stop(&c);
 }
 
+#ifdef NNG_TRANSPORT_MQTT_BROKER_TCP
+static void
+test_tcp_handoff(void)
+{
+	client       c = { 0 };
+	nng_listener tcp;
+	char        *url;
+
+	start(&c, true, NULL);
+	nng_stream_dialer *ws = c.dialer;
+	NUTS_PASS(nng_listener_create(&tcp, c.sock, "nmq-tcp://127.0.0.1:0"));
+	NUTS_PASS(nng_listener_set(tcp, NANO_CONF, c.cfg, sizeof(*c.cfg)));
+	NUTS_ASSERT(nng_listener_start(tcp, 0) == 0);
+	NUTS_PASS(nng_listener_get_string(tcp, NNG_OPT_URL, &url));
+	NUTS_PASS(nng_stream_dialer_alloc(&c.dialer, url + strlen("nmq-")));
+	nng_strfree(url);
+	connect_client(&c, 2, false, false);
+	subscribe(&c, 'a', 1, 1);
+	publish(&c, 1, 'x');
+	uint16_t id = expect_publish(&c, 0x32, 1, 'x');
+	NUTS_PASS(nng_pipe_close(c.pipe));
+	nng_stream_free(c.ws);
+	nng_stream_dialer_free(c.dialer);
+
+	// A fresh publication arrives before the first WebSocket timer tick.
+	// The unacknowledged TCP packet must still get the first window slot.
+	c.dialer = ws;
+	connect_client(&c, 1, false, true);
+	publish(&c, 1, 'y');
+	NUTS_ASSERT(expect_publish(&c, 0x3a, 1, 'x') == id);
+	ping(&c);
+	ack(&c, CMD_PUBACK, id);
+	uint16_t next = expect_publish(&c, 0x32, 1, 'y');
+	NUTS_TRUE(id != next);
+	ack(&c, CMD_PUBACK, next);
+	ping(&c);
+	stop(&c);
+}
+#endif
+
 #ifdef NNG_SUPP_SQLITE
+static void
+test_preset(void)
+{
+	client c = { 0 };
+	char   dir[64];
+	void  *db;
+	snprintf(dir, sizeof(dir), "ws-preset-%08x", nng_random());
+	char *path = nni_file_join(dir, "nano_qos_db.db");
+	NUTS_ASSERT(path != NULL && nni_make_parent_dirs(path) == 0);
+	start(&c, true, dir);
+	NUTS_ASSERT(nng_socket_get_ptr(c.sock, NMQ_OPT_MQTT_QOS_DB, &db) == 0);
+	c.pipe.id = nanomq_siphash_32("q", 1, NULL);
+	nni_qos_db_set_pipe(true, db, c.pipe.id, "q");
+	// Route through the broker before the preset client has a pipe.
+	publish(&c, 1, 'x');
+	uint16_t id = 0;
+	nng_msg *msg = nni_qos_db_get_one(true, db, c.pipe.id, &id);
+	NUTS_ASSERT(msg != NULL && id != 0);
+	nng_msg_free(msg);
+	// This row has no matching subscription when the first retry runs.
+	// It must not hold up 'y' and should become eligible on SUBSCRIBE.
+	c.cfg->sqlite.disk_cache_size = 3;
+	msg = nano_encode_publish_msg(5, 1, false, false,
+	    (const uint8_t *) "z", 1, NULL, "b", NULL);
+	NUTS_ASSERT(msg != NULL);
+	nni_msg_set_timestamp(msg, nng_clock());
+	broker_send(&c, msg);
+
+	connect_client(&c, 1, true, false);
+	subscribe(&c, 'a', 1, 1);
+	publish(&c, 1, 'y');
+	NUTS_ASSERT(expect_publish(&c, 0x3a, 1, 'x') == id);
+	ping(&c);
+	ack(&c, CMD_PUBACK, id);
+	uint16_t next = expect_publish(&c, 0x32, 1, 'y');
+	subscribe(&c, 'b', 1, 2);
+	ack(&c, CMD_PUBACK, next);
+	uint8_t packet[128];
+	receive_packet(&c, 0x3a, packet);
+	NUTS_ASSERT(packet[1] == 9 && packet[4] == 'b' &&
+	    packet[9] == 2 && packet[10] == 'z');
+	uint16_t last;
+	NNI_GET16(packet + 5, last);
+	NUTS_TRUE(last != id && last != next);
+	ack(&c, CMD_PUBACK, last);
+	ping(&c);
+	stop(&c);
+	NUTS_PASS(nni_file_delete(path));
+	NUTS_PASS(nni_file_delete(dir));
+	nng_strfree(path);
+}
+
 static void
 test_offline_fanout(void)
 {
@@ -335,7 +430,7 @@ test_offline_fanout(void)
 	ping(&c);
 
 	// Leave exactly one cache row free for this offline publication.
-	NUTS_PASS(nng_socket_get_ptr(c.sock, NMQ_OPT_MQTT_QOS_DB, &db));
+	NUTS_ASSERT(nng_socket_get_ptr(c.sock, NMQ_OPT_MQTT_QOS_DB, &db) == 0);
 	uint32_t other = c.pipe.id ^ 1;
 	nni_qos_db_set_pipe(true, db, other, "other");
 	nng_msg *msg = nano_encode_publish_msg(
@@ -363,7 +458,7 @@ test_offline_fanout(void)
 	ack(&c, CMD_PUBCOMP, second);
 	ping(&c);
 	uint16_t id = 1;
-	NUTS_NULL(nni_qos_db_get_one(true, db, c.pipe.id, &id));
+	NUTS_TRUE(nni_qos_db_get_one(true, db, c.pipe.id, &id) == NULL);
 	stop(&c);
 	NUTS_PASS(nni_file_delete(path));
 	NUTS_PASS(nni_file_delete(dir));
@@ -375,7 +470,11 @@ NUTS_TESTS = {
 	{ "deferred WebSocket QoS 1 and 2", test_window },
 	{ "WebSocket expiry before first delivery only", test_expiry },
 	{ "independent WebSocket retries after reconnect", test_overlap },
+#ifdef NNG_TRANSPORT_MQTT_BROKER_TCP
+	{ "TCP to WebSocket session handoff", test_tcp_handoff },
+#endif
 #ifdef NNG_SUPP_SQLITE
+	{ "preset SQLite rows precede new WebSocket deliveries", test_preset },
 	{ "offline WebSocket fanout shares one SQLite row", test_offline_fanout },
 #endif
 	{ NULL, NULL },

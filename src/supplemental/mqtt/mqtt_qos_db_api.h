@@ -43,6 +43,10 @@ extern nng_msg *nni_qos_db_get(
     bool is_sqlite, void *db, uint32_t pipe_id, uint16_t packet_id);
 extern nng_msg *nni_qos_db_get_one(
     bool is_sqlite, void *db, uint32_t pipe_id, uint16_t *packet_id);
+// Enumerate a session's packet IDs without fetching the message bodies.
+// The callback must not modify the cache.
+extern int nni_qos_db_foreach_id(
+    bool, void *, uint32_t, nni_qos_db_id_cb, void *);
 extern void nni_qos_db_remove(
     bool is_sqlite, void *db, uint32_t pipe_id, uint16_t packet_id);
 // Retire a single broker delivery. Pass the result of get/get_one if
