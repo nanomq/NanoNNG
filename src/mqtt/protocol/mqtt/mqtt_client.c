@@ -432,6 +432,22 @@ mqtt_sock_set_sqlite_option(
 }
 
 static void
+mqtt_close_unack_aio_cb(void *key, void *val)
+{
+	NNI_ARG_UNUSED(key);
+
+	nni_aio *aio = val;
+
+	if (aio != NULL) {
+		// mqtt_sock_close already detached this AIO under the socket lock.
+		nni_msg *msg = nni_aio_get_msg(aio);
+		nni_aio_set_msg(aio, NULL);
+		nni_msg_free(msg);
+		nni_aio_finish_error(aio, NNG_ECLOSED);
+	}
+}
+
+static void
 mqtt_sock_close(void *arg)
 {
 	mqtt_sock_t *s = arg;
