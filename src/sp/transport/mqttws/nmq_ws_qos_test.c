@@ -137,6 +137,34 @@ publish(client *c, uint8_t qos, uint8_t payload)
 	broker_send(c, msg);
 }
 
+static void
+publish_expiring(client *c, uint8_t payload)
+{
+	property *props = property_alloc();
+	NUTS_ASSERT(props != NULL);
+	property_append(props, property_set_value_u32(MESSAGE_EXPIRY_INTERVAL, 1));
+	nng_msg *msg = nano_encode_publish_msg(
+	    5, 1, false, false, &payload, 1, props, "a", NULL);
+	property_free(props);
+	NUTS_ASSERT(msg != NULL);
+	nni_msg_set_timestamp(msg, nng_clock());
+	broker_send(c, msg);
+}
+
+static uint16_t
+expect_expiring(client *c, uint8_t header)
+{
+	uint8_t  packet[128];
+	uint16_t id;
+	receive_packet(c, header, packet);
+	NUTS_ASSERT(packet[1] == 14 && packet[7] == 7);
+	NNI_GET16(packet + 5, id);
+	NUTS_TRUE(id != 0 && packet[8] == SUBSCRIPTION_IDENTIFIER &&
+	    packet[9] == 1 && packet[10] == MESSAGE_EXPIRY_INTERVAL &&
+	    packet[15] == 'a');
+	return id;
+}
+
 static uint16_t
 expect_publish(client *c, uint8_t header, uint8_t subid, uint8_t payload)
 {
@@ -215,6 +243,33 @@ test_window(void)
 }
 
 static void
+test_expiry(void)
+{
+	client c = { 0 };
+	start(&c, true);
+	connect_client(&c, 1, false, false);
+	subscribe(&c, 'a', 1, 1);
+	publish_expiring(&c, 'a');
+	uint16_t id = expect_expiring(&c, 0x32);
+	publish_expiring(&c, 'b');
+	publish(&c, 1, 'c');
+
+	// The first retry is due after expiry. Only A has started delivery.
+	NUTS_ASSERT(expect_expiring(&c, 0x3a) == id);
+	ping(&c);
+	NUTS_PASS(nng_pipe_close(c.pipe));
+	nng_stream_free(c.ws);
+	connect_client(&c, 1, false, true);
+	NUTS_ASSERT(expect_expiring(&c, 0x3a) == id);
+	ping(&c);
+	ack(&c, CMD_PUBACK, id);
+	uint16_t next = expect_publish(&c, 0x32, 1, 'c');
+	ack(&c, CMD_PUBACK, next);
+	ping(&c);
+	stop(&c);
+}
+
+static void
 test_overlap(void)
 {
 	client c = { 0 };
@@ -259,6 +314,7 @@ test_overlap(void)
 
 NUTS_TESTS = {
 	{ "deferred WebSocket QoS 1 and 2", test_window },
+	{ "WebSocket expiry before first delivery only", test_expiry },
 	{ "independent WebSocket retries after reconnect", test_overlap },
 	{ NULL, NULL },
 };
