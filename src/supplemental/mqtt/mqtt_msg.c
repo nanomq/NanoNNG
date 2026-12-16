@@ -1049,21 +1049,6 @@ mqtt_close_unack_msg_cb(void *key, void *val)
 
 }
 
-void
-mqtt_close_unack_aio_cb(void *key, void *val)
-{
-	NNI_ARG_UNUSED(key);
-
-	nni_aio * aio = val;
-
-	if (aio) {
-		nni_msg_free(nni_aio_get_msg(aio));
-		nni_aio_set_msg(aio, NULL);
-		nni_aio_set_prov_data(aio, NULL);
-		nni_aio_finish_error(aio, NNG_ECLOSED);
-	}
-}
-
 /**
  * @brief alloc and set a new connection parameters from CONNECT msg
  * 	  be aware of the life & memory cycle of this conn_param!
