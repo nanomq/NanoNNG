@@ -271,9 +271,6 @@ wstran_packet(ws_pipe *p, nni_msg *msg, nni_msg **acks, bool *deliver)
 	size_t    len = 2; // Most replies contain only the packet ID.
 
 	switch (cmd) {
-	case CMD_CONNECT:
-	case CMD_CONNACK:
-		return PROTOCOL_ERROR;
 	case CMD_SUBSCRIBE:
 		return nmq_subinfo_decode(msg, p->npipe->subinfol, ver) < 0
 		    ? PROTOCOL_ERROR : MQTT_SUCCESS;
@@ -370,6 +367,21 @@ wstran_split(ws_pipe *p, nni_msg **acks)
 		bool     deliver = true;
 		int      rv;
 
+		if (avail == 0) {
+			break;
+		}
+		uint8_t cmd = *buf & 0xf0;
+		// Reject a second handshake before releasing any buffered replies,
+		// even if only its first byte arrived in this WebSocket message.
+		if (p->ep_aio == NULL) {
+			switch (cmd) {
+			case CMD_CONNECT:
+				return PROTOCOL_ERROR;
+			case CMD_CONNACK:
+				// Match the TCP and TLS brokers for a client CONNACK.
+				return MALFORMED_PACKET;
+			}
+		}
 		if (avail < 2) {
 			break;
 		}
@@ -389,7 +401,7 @@ wstran_split(ws_pipe *p, nni_msg **acks)
 			break;
 		}
 		if (p->ep_aio != NULL) {
-			if ((*buf & 0xf0) != CMD_CONNECT || size != avail) {
+			if (cmd != CMD_CONNECT || size != avail) {
 				return MALFORMED_PACKET;
 			}
 			return wstran_connect(p);
@@ -408,7 +420,7 @@ wstran_split(ws_pipe *p, nni_msg **acks)
 			nni_msg_trim(p->tmp_msg, size);
 		}
 		nni_msg_header_append(msg, buf, hlen);
-		nni_msg_set_cmd_type(msg, *buf & 0xf0);
+		nni_msg_set_cmd_type(msg, cmd);
 		nni_msg_set_conn_param(msg, p->ws_param);
 		if ((rv = wstran_packet(p, msg, acks, &deliver)) != 0) {
 			nni_msg_free(msg);
