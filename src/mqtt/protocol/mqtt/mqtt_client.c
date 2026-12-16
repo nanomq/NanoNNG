@@ -438,7 +438,11 @@ mqtt_sock_close(void *arg)
 	mqtt_ctx_t * ctx;
 	nni_aio *    aio;
 	nni_msg *    msg;
+	nni_list     pending;
+	uint32_t     cursor = 0;
+	void        *entry;
 
+	nni_aio_list_init(&pending);
 	nni_mtx_lock(&s->mtx);
 	nni_atomic_set_bool(&s->closed, true);
 	nni_cv_wake(&s->send_ready);
@@ -471,8 +475,20 @@ mqtt_sock_close(void *arg)
 		// there should be no msg waiting
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 	}
+	// Invalidate the cancel path's borrowed message pointers under the
+	// same lock it uses. Removing individual IDs can resize the map.
+	while (nni_id_visit(&s->sent_unack, NULL, &entry, &cursor)) {
+		aio = entry;
+		nni_aio_set_prov_data(aio, NULL);
+		nni_aio_list_append(&pending, aio);
+	}
+	nni_id_map_fini(&s->sent_unack);
 	nni_mtx_unlock(&s->mtx);
-	nni_id_map_foreach(&s->sent_unack, mqtt_close_unack_aio_cb);
+
+	while ((aio = nni_list_first(&pending)) != NULL) {
+		nni_aio_list_remove(aio);
+		mqtt_close_unack_aio_cb(NULL, aio);
+	}
 }
 
 static void
@@ -685,7 +701,8 @@ mqtt_send_msg(nni_aio *aio, mqtt_sock_t *s)
 			result = NNG_ECANCELED;
 		} else {
 			int rv;
-			if ((rv = nni_aio_schedule(aio, mqtt_cancel_send, s)) != 0) {
+			if ((rv = nni_aio_schedule(aio, mqtt_cancel_send,
+			         (void *) (uintptr_t) nni_sock_id(s->nsock))) != 0) {
 				log_warn("Cancel_Func scheduling failed, send abort!");
 				nni_id_remove(&s->sent_unack, packet_id);
 				if (ptype == NNG_MQTT_SUBSCRIBE) {
@@ -1487,12 +1504,27 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 {
 	NNI_ARG_UNUSED(rv);
 	uint16_t             packet_id = 1;
-	mqtt_sock_t         *s = arg;
+	nni_sock            *sock;
+	mqtt_sock_t         *s;
 	nni_aio             *taio      = NULL;
 	nni_msg             *tmsg      = NULL;
 	nni_mqtt_proto_data *proto_data;
 
+	// Expiry holds the AIO alive, but the socket may already be gone.
+	if (nni_sock_find(&sock, (uint32_t) (uintptr_t) arg) != 0) {
+		return;
+	}
+	if (nni_sock_proto_ops(sock)->sock_send != mqtt_sock_send) {
+		nni_sock_rele(sock);
+		return;
+	}
+	s = nni_sock_proto_data(sock);
 	nni_mtx_lock(&s->mtx);
+	if (nni_atomic_get_bool(&s->closed)) {
+		nni_mtx_unlock(&s->mtx);
+		nni_sock_rele(sock);
+		return;
+	}
 	// A disconnected send on the same context has a separate owner.
 	proto_data = nni_aio_get_prov_data(aio);
 	if (proto_data) {
@@ -1544,6 +1576,7 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 		}
 	}
 	nni_mtx_unlock(&s->mtx);
+	nni_sock_rele(sock);
 }
 
 static void
