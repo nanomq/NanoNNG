@@ -77,7 +77,9 @@ struct ws_pipe {
 	nni_id_map      recv_qos2; // inbound IDs awaiting PUBREL
 	nni_id_map      deliveries;
 	nni_list        order;    // session deliveries in publication order
+	nni_list        unmatched; // inherited rows awaiting a subscription
 	ws_delivery    *pending;  // first delivery outside this connection's window
+	bool            cache_loaded;
 	uint16_t        inflight;
 	uint16_t        refunds;   // slots released by the current ACK write
 	bool            ack_busy;
@@ -132,37 +134,105 @@ wstran_window_full(ws_pipe *p)
 }
 
 static void
-wstran_remove_publish(ws_pipe *p, uint16_t id, nni_msg *msg)
+wstran_queue_delivery(ws_pipe *p, ws_delivery *d)
 {
-	ws_delivery *d      = nni_id_get(&p->deliveries, id);
-	bool         sqlite = p->conf->sqlite.enable;
-	void        *db     = p->npipe->nano_qos_db;
-
-	if (d != NULL) {
-		if (p->pending == d) {
-			p->pending = nni_list_next(&p->order, d);
-		}
-		if (d->active) {
-			p->inflight--;
-			d->active = false;
-		}
-		nni_list_remove(&p->order, d);
-		// Offline SQLite matches share one row. Keep its ID reserved in
-		// the map even if the corresponding delivery finishes first.
-		if (d->cache_id != id) {
-			id = d->cache_id;
-			nni_id_remove(&p->deliveries, d->id);
-			NNI_FREE_STRUCT(d);
-			d = nni_id_get(&p->deliveries, id);
-		}
-		if (--d->cache_refs != 0) {
-			nni_msg_free(msg); // owned SQLite lookup, if any
-			return;
-		}
-		nni_id_remove(&p->deliveries, id);
-		NNI_FREE_STRUCT(d);
+	nni_list_append(&p->order, d);
+	if (p->pending == NULL) {
+		p->pending = d;
 	}
-	nni_qos_db_remove_delivery(sqlite, db, p->npipe->p_id, id, msg);
+}
+
+static void
+wstran_requeue_unmatched(ws_pipe *p)
+{
+	ws_delivery *d;
+	while ((d = nni_list_first(&p->unmatched)) != NULL) {
+		nni_list_remove(&p->unmatched, d);
+		wstran_queue_delivery(p, d);
+	}
+}
+
+static int
+wstran_track(ws_pipe *p, uint16_t id, ws_delivery **match)
+{
+	ws_delivery *d = NNI_ALLOC_STRUCT(d);
+	int          rv;
+	if (d == NULL) {
+		return NNG_ENOMEM;
+	}
+	if ((rv = nni_id_set(&p->deliveries, id, d)) != 0) {
+		NNI_FREE_STRUCT(d);
+		return rv;
+	}
+	if (match != NULL) {
+		*d = **match;
+		*match = d;
+	}
+	d->id         = id;
+	d->cache_id   = id;
+	d->cache_refs = 1;
+	wstran_queue_delivery(p, d);
+	return 0;
+}
+
+static int
+wstran_restore_id(void *arg, uint16_t id)
+{
+	ws_pipe *p = arg;
+
+	// A previous attempt may have stopped after a partial allocation.
+	if (id == 0 || nni_id_get(&p->deliveries, id) != NULL) {
+		return 0;
+	}
+	// QoS zero marks an inherited row whose subscription is resolved
+	// when the existing retry path fetches the publication.
+	return wstran_track(p, id, NULL);
+}
+
+static int
+wstran_load_cache(ws_pipe *p)
+{
+	if (!p->cache_loaded) {
+		// The protocol installs the session DB after transport init.
+		// Import just the IDs before the first QoS allocation or retry.
+		int rv = nni_qos_db_foreach_id(p->conf->sqlite.enable,
+		    p->npipe->nano_qos_db, p->npipe->p_id, wstran_restore_id, p);
+		if (rv != 0) {
+			return rv;
+		}
+		p->cache_loaded = true;
+	}
+	return 0;
+}
+
+static void
+wstran_remove_publish(ws_pipe *p, ws_delivery *d, nni_msg *msg)
+{
+	uint16_t id = d->cache_id;
+
+	if (p->pending == d) {
+		p->pending = nni_list_next(&p->order, d);
+	}
+	if (d->active) {
+		p->inflight--;
+		d->active = false;
+	}
+	nni_list_remove(&p->order, d);
+	// Offline SQLite matches share one row. Keep its ID reserved in
+	// the map even if the corresponding delivery finishes first.
+	if (d->id != id) {
+		nni_id_remove(&p->deliveries, d->id);
+		NNI_FREE_STRUCT(d);
+		d = nni_id_get(&p->deliveries, id);
+	}
+	if (--d->cache_refs != 0) {
+		nni_msg_free(msg); // owned SQLite lookup, if any
+		return;
+	}
+	nni_id_remove(&p->deliveries, id);
+	NNI_FREE_STRUCT(d);
+	nni_qos_db_remove_delivery(p->conf->sqlite.enable,
+	    p->npipe->nano_qos_db, p->npipe->p_id, id, msg);
 }
 
 static bool
@@ -176,6 +246,45 @@ wstran_expired(nni_msg *msg)
 	    nni_clock() > nni_msg_get_timestamp(msg) + (nni_time) seconds * 1000;
 }
 
+static bool
+wstran_match(ws_pipe *p, nni_msg *msg, subinfo *info, char *topic, int tlen,
+    uint8_t source, ws_delivery *d)
+{
+	if ((p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
+	        info->no_local && p->npipe->p_id == nni_msg_get_pipe(msg)) ||
+	    !topic_filtern(shared_filter_skip(info->topic), topic, tlen)) {
+		return false;
+	}
+	d->qos    = source < info->qos ? source : info->qos;
+	d->subid  = info->subid;
+	d->retain = (*(uint8_t *) nni_msg_header(msg) & 1) &&
+	    (info->rap || nni_mqtt_msg_get_sub_retain_bool(msg));
+	return true;
+}
+
+static bool
+wstran_bind_delivery(ws_pipe *p, ws_delivery *d, nni_msg *msg)
+{
+	int      tlen;
+	char    *topic  = nni_msg_get_pub_topic(msg, &tlen);
+	uint8_t  source = nni_msg_get_pub_qos(msg);
+	subinfo *info;
+
+	// An inherited packet ID represents a single QoS delivery.
+	NNI_LIST_FOREACH (p->npipe->subinfol, info) {
+		if (info->qos && wstran_match(p, msg, info, topic, tlen, source, d)) {
+			d->sent_at = nni_clock(); // retain the cache retry DUP flag
+			return true;
+		}
+	}
+	// A preset session may subscribe later. Skip this row until then
+	// without delaying the next eligible packet by another timer tick.
+	p->pending = nni_list_next(&p->order, d);
+	nni_list_remove(&p->order, d);
+	nni_list_append(&p->unmatched, d);
+	return false;
+}
+
 // Return one owned reference in either cache mode. New deliveries have
 // priority when there is room. Only retransmissions wait for the timer.
 static nni_msg *
@@ -186,6 +295,9 @@ wstran_next_publish(ws_pipe *p, uint16_t *id)
 	void     *db     = pipe->nano_qos_db;
 	nni_msg  *msg;
 
+	if (wstran_load_cache(p) != 0) {
+		return NULL;
+	}
 	for (;;) {
 		ws_delivery *d = p->pending;
 		bool         ready = d != NULL && !wstran_window_full(p);
@@ -204,36 +316,30 @@ wstran_next_publish(ws_pipe *p, uint16_t *id)
 				d = nni_list_first(&p->order);
 			}
 		}
-		if (d != NULL) {
-			*id = d->id;
-			msg = nni_qos_db_get(sqlite, db, pipe->p_id, d->cache_id);
-			if (msg == NULL) {
-				// A bounded SQLite cache can evict older entries.
-				wstran_remove_publish(p, *id, NULL);
-				continue;
-			}
-		} else {
-			// Preset sessions and other transports supply only a DB row.
-			msg = nni_qos_db_get_one(sqlite, db, pipe->p_id, id);
-			if (msg == NULL) {
-				return NULL;
-			}
+		if (d == NULL || (!ready && (!d->active ||
+		        nni_clock() - d->sent_at <
+		            (nni_time) p->conf->qos_duration * 1250))) {
+			return NULL;
+		}
+		*id = d->id;
+		msg = nni_qos_db_get(sqlite, db, pipe->p_id, d->cache_id);
+		if (msg == NULL) {
+			// A bounded SQLite cache can evict older entries.
+			wstran_remove_publish(p, d, NULL);
+			continue;
 		}
 		msg = MQTT_DB_GET_MSG_POINTER(msg);
 		// Expiry only applies before the first transmission. A session
 		// handoff resets active, but keeps sent_at for unacknowledged IDs.
-		if ((d == NULL || (!d->active && d->sent_at == 0)) &&
-		    wstran_expired(msg)) {
-			wstran_remove_publish(p, *id, msg);
+		if (!d->active && d->sent_at == 0 && wstran_expired(msg)) {
+			wstran_remove_publish(p, d, msg);
 			continue;
 		}
-		nni_time sent = d ? d->sent_at : nni_msg_get_timestamp(msg);
-		if (!ready && nni_clock() - sent <
-		        (nni_time) p->conf->qos_duration * 1250) {
+		if (d->qos == 0 && !wstran_bind_delivery(p, d, msg)) {
 			if (sqlite) {
 				nni_msg_free(msg);
 			}
-			return NULL;
+			continue;
 		}
 		if (!sqlite) {
 			nni_msg_clone(msg);
@@ -253,7 +359,7 @@ wstran_publish_acked(ws_pipe *p, uint8_t cmd, uint16_t id)
 	    cmd != (d->qos == 1 ? CMD_PUBACK : CMD_PUBCOMP)) {
 		return false;
 	}
-	wstran_remove_publish(p, id, NULL);
+	wstran_remove_publish(p, d, NULL);
 	return true;
 }
 
@@ -290,8 +396,11 @@ wstran_packet(ws_pipe *p, nni_msg *msg, nni_msg **acks, bool *deliver)
 
 	switch (cmd) {
 	case CMD_SUBSCRIBE:
-		return nmq_subinfo_decode(msg, p->npipe->subinfol, ver) < 0
-		    ? PROTOCOL_ERROR : MQTT_SUCCESS;
+		if (nmq_subinfo_decode(msg, p->npipe->subinfol, ver) < 0) {
+			return PROTOCOL_ERROR;
+		}
+		wstran_requeue_unmatched(p);
+		return MQTT_SUCCESS;
 	case CMD_UNSUBSCRIBE:
 		return nmq_unsubinfo_decode(msg, p->npipe->subinfol, ver) < 0
 		    ? PROTOCOL_ERROR : MQTT_SUCCESS;
@@ -672,21 +781,6 @@ wstran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 	nni_mtx_unlock(&p->mtx);
 }
 
-static bool
-wstran_cached(ws_pipe *p, uint16_t id)
-{
-	bool     sqlite = p->conf->sqlite.enable;
-	nni_msg *msg = nni_qos_db_get(sqlite, p->npipe->nano_qos_db,
-	    p->npipe->p_id, id);
-	if (msg == NULL) {
-		return false;
-	}
-	if (sqlite) {
-		nni_msg_free(MQTT_DB_GET_MSG_POINTER(msg));
-	}
-	return true;
-}
-
 // The broker-wide SQLite limit counts rows. Charge an offline session
 // once per publication, even when several subscriptions match.
 static int
@@ -696,52 +790,40 @@ wstran_cache_publish(ws_pipe *p, nni_msg *msg, ws_delivery **match,
 	nni_pipe    *pipe   = p->npipe;
 	bool         sqlite = p->conf->sqlite.enable;
 	void        *db     = pipe->nano_qos_db;
-	ws_delivery *d;
-	uint16_t     id = (*match)->id;
+	uint16_t     id = 0;
 	int          rv;
 
 	if (db == NULL) {
 		return NNG_ECLOSED;
 	}
-	// On wrap, skip IDs still owned by this session.
+	if ((rv = wstran_load_cache(p)) != 0) {
+		return rv;
+	}
+	// The delivery map now covers all rows, including inherited IDs.
 	for (unsigned i = 0; id == 0 && i < UINT16_MAX; i++) {
 		uint16_t pid = nni_pipe_inc_packetid(pipe);
-		if (nni_id_get(&p->deliveries, pid) == NULL &&
-		    !wstran_cached(p, pid)) {
+		if (nni_id_get(&p->deliveries, pid) == NULL) {
 			id = pid;
 		}
 	}
 	if (id == 0) {
 		return NNG_ENOSPC;
 	}
-	if ((d = NNI_ALLOC_STRUCT(d)) == NULL) {
-		return NNG_ENOMEM;
-	}
-	if ((rv = nni_id_set(&p->deliveries, id, d)) != 0) {
-		NNI_FREE_STRUCT(d);
+	if ((rv = wstran_track(p, id, match)) != 0) {
 		return rv;
 	}
-	*d            = **match;
-	d->cache_id   = id;
-	d->cache_refs = 1;
 	if (offline_row != NULL && *offline_row != NULL) {
-		d->cache_id = (*offline_row)->id;
+		(*match)->cache_id = (*offline_row)->id;
 		(*offline_row)->cache_refs++;
-	} else if (d->id == 0) {
+	} else {
 		nni_msg_clone(msg);
 		nni_qos_db_set(sqlite, db, pipe->p_id, id, msg);
 		nni_qos_db_remove_oldest(
 		    sqlite, db, p->conf->sqlite.disk_cache_size);
 		if (offline_row != NULL) {
-			*offline_row = d;
+			*offline_row = *match;
 		}
 	}
-	d->id = id;
-	nni_list_append(&p->order, d);
-	if (p->pending == NULL) {
-		p->pending = d;
-	}
-	*match = d;
 	return 0;
 }
 
@@ -774,7 +856,7 @@ wstran_publish_one(ws_pipe *p, ws_publish *pub, ws_delivery *delivery,
 	    (!offline && v5 && size > p->ws_param->max_packet_size)) {
 		// A smaller limit on reconnect must not block later deliveries.
 		if (delivery->id != 0) {
-			wstran_remove_publish(p, delivery->id, NULL);
+			wstran_remove_publish(p, delivery, NULL);
 		}
 		return 0;
 	}
@@ -825,9 +907,7 @@ static int
 wstran_publish(ws_pipe *p, nni_msg *msg, uint16_t retry, bool offline,
     nni_msg **out)
 {
-	bool       v5     = p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5;
 	uint8_t   *body   = nni_msg_body(msg);
-	uint8_t    flags  = *(uint8_t *) nni_msg_header(msg);
 	uint8_t    source = nni_msg_get_pub_qos(msg);
 	int        tlen;
 	char      *topic  = nni_msg_get_pub_topic(msg, &tlen);
@@ -844,7 +924,7 @@ wstran_publish(ws_pipe *p, nni_msg *msg, uint16_t retry, bool offline,
 		    pub.props > (size_t) (tail.endpos - tail.curpos)) {
 			return NNG_EPROTO;
 		}
-		if (!v5) {
+		if (p->ws_param->pro_ver != MQTT_PROTOCOL_VERSION_v5) {
 			tail.curpos += pub.props;
 		}
 	}
@@ -853,41 +933,20 @@ wstran_publish(ws_pipe *p, nni_msg *msg, uint16_t retry, bool offline,
 
 	// A retry belongs to exactly one delivery, even after a resubscribe.
 	if (retry != 0) {
-		ws_delivery *delivery = nni_id_get(&p->deliveries, retry);
-		if (delivery != NULL) {
-			if (!nni_list_node_active(&delivery->node)) {
-				return 0; // ACKed while another ID still uses its row.
-			}
-			return wstran_publish_one(p, &pub, delivery, offline, out);
-		}
+		ws_delivery *saved = nni_id_get(&p->deliveries, retry);
 		// An ACK can race the interval between GET_QOS_RESEND and send.
-		if (!wstran_cached(p, retry)) {
+		if (saved == NULL || !nni_list_node_active(&saved->node)) {
 			return 0;
 		}
+		return wstran_publish_one(p, &pub, saved, offline, out);
 	}
 	NNI_LIST_FOREACH (p->npipe->subinfol, info) {
-		if ((v5 && info->no_local &&
-		        p->npipe->p_id == nni_msg_get_pipe(msg)) ||
-		    !topic_filtern(shared_filter_skip(info->topic), topic, tlen)) {
+		ws_delivery delivery = { 0 };
+		if (!wstran_match(p, msg, info, topic, tlen, source, &delivery)) {
 			continue;
 		}
-		ws_delivery delivery = {
-			.id     = retry,
-			.qos    = source < info->qos ? source : info->qos,
-			.subid  = info->subid,
-			.retain = (flags & 1) &&
-			    (info->rap || nni_mqtt_msg_get_sub_retain_bool(msg)),
-		};
-		// A preconfigured session or another transport may supply only
-		// a source row. Use its ID for a single matching QoS delivery.
-		if (retry != 0) {
-			if (delivery.qos == 0) {
-				continue;
-			}
-			delivery.sent_at = nni_clock();
-		}
 		int rv = wstran_publish_one(p, &pub, &delivery, offline, out);
-		if (rv != 0 || retry != 0) {
+		if (rv != 0) {
 			return rv;
 		}
 	}
@@ -981,6 +1040,7 @@ wstran_pipe_init(void *arg, nni_pipe *pipe)
 	nni_id_map_init(&p->recv_qos2, 1, UINT16_MAX, false);
 	nni_id_map_init(&p->deliveries, 1, UINT16_MAX, false);
 	NNI_LIST_INIT(&p->order, ws_delivery, node);
+	NNI_LIST_INIT(&p->unmatched, ws_delivery, node);
 	if (!p->conf->sqlite.enable && pipe->nano_qos_db == NULL) {
 		nni_qos_db_init_id_hash(pipe->nano_qos_db);
 	}
@@ -1140,7 +1200,9 @@ wstran_pipe_peer(void *arg)
 		// starts with its own Receive Maximum and no occupied slots.
 		ws_pipe *next = npipe->p_tran_data;
 		next->deliveries = p->deliveries;
+		next->cache_loaded = p->cache_loaded;
 		nni_id_map_init(&p->deliveries, 1, UINT16_MAX, false);
+		wstran_requeue_unmatched(p);
 		while (!nni_list_empty(&p->order)) {
 			ws_delivery *d = nni_list_first(&p->order);
 			d->active = false;
