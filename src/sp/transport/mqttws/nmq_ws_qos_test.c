@@ -1,0 +1,264 @@
+// Exercise the broker's timer and ACK-driven WebSocket sends on the wire.
+#include "core/nng_impl.h"
+#include "core/sockimpl.h"
+#include <nng/protocol/mqtt/mqtt_parser.h>
+#include <nng/protocol/mqtt/nmq_mqtt.h>
+#include <nuts.h>
+
+typedef struct {
+	nng_socket         sock;
+	nng_pipe           pipe;
+	nng_stream_dialer *dialer;
+	nng_stream        *ws;
+	nng_aio           *aio;
+} client;
+
+static void
+start(client *c, bool batch)
+{
+	conf        *cfg = nng_zalloc(sizeof(*cfg));
+	nng_listener listener;
+	int          port;
+	char         url[64];
+
+	NUTS_ASSERT(cfg != NULL);
+	conf_init(cfg);
+	cfg->qos_duration = 1;
+	cfg->batch_resend = batch;
+	c->sock.data = cfg;
+	NUTS_PASS(nng_nmq_tcp0_open(&c->sock));
+	NUTS_PASS(nng_socket_set_ms(c->sock, NNG_OPT_RECVTIMEO, 3000));
+	NUTS_PASS(nng_listener_create(
+	    &listener, c->sock, "nmq-ws://127.0.0.1:0/mqtt"));
+	NUTS_PASS(nng_listener_set(listener, NANO_CONF, cfg, sizeof(*cfg)));
+	NUTS_ASSERT(nng_listener_start(listener, 0) == 0);
+	NUTS_PASS(nng_listener_get_int(listener, NNG_OPT_TCP_BOUND_PORT, &port));
+	snprintf(url, sizeof(url), "ws://127.0.0.1:%d/mqtt", port);
+	NUTS_PASS(nng_stream_dialer_alloc(&c->dialer, url));
+	NUTS_PASS(nng_stream_dialer_set_string(
+	    c->dialer, NNG_OPT_WS_PROTOCOL, "mqtt"));
+	NUTS_PASS(nng_aio_alloc(&c->aio, NULL, NULL));
+	nng_aio_set_timeout(c->aio, 3000);
+}
+
+static void
+send_packet(client *c, uint8_t *packet)
+{
+	NUTS_ASSERT(nuts_stream_wait(nuts_stream_send_start(
+	    c->ws, packet, 2 + packet[1])) == 0);
+}
+
+static void
+receive_packet(client *c, uint8_t header, uint8_t *packet)
+{
+	NUTS_ASSERT(nuts_stream_wait(
+	    nuts_stream_recv_start(c->ws, packet, 2)) == 0);
+	NUTS_ASSERT(packet[0] == header && packet[1] < 126);
+	if (packet[1] != 0) {
+		NUTS_ASSERT(nuts_stream_wait(nuts_stream_recv_start(
+		    c->ws, packet + 2, packet[1])) == 0);
+	}
+}
+
+static void
+broker_send(client *c, nng_msg *msg)
+{
+	nng_aio_set_prov_data(c->aio, &c->pipe.id);
+	nng_aio_set_msg(c->aio, msg);
+	nng_send_aio(c->sock, c->aio);
+	NUTS_ASSERT(nng_aio_get_msg(c->aio) == NULL);
+	nng_aio_finish(c->aio, 0);
+	nng_aio_wait(c->aio);
+}
+
+static void
+connect_client(client *c, uint8_t window, bool clean, bool resume)
+{
+	uint8_t packet[] = { CMD_CONNECT, 22, 0, 4, 'M', 'Q', 'T', 'T',
+	    5, clean ? 2 : 0, 0, 60, 8, RECEIVE_MAXIMUM, 0, window,
+	    SESSION_EXPIRY_INTERVAL, 0, 0, 0, resume ? 0 : 60, 0, 1, 'q' };
+	uint8_t  reply[128];
+	nng_msg *msg;
+
+	nng_stream_dialer_dial(c->dialer, c->aio);
+	nng_aio_wait(c->aio);
+	NUTS_ASSERT(nng_aio_result(c->aio) == 0);
+	c->ws = nng_aio_get_output(c->aio, 0);
+	send_packet(c, packet);
+	NUTS_ASSERT(nng_recvmsg(c->sock, &msg, 0) == 0);
+	NUTS_ASSERT(nng_msg_cmd_type(msg) == CMD_CONNACK);
+	c->pipe = nng_msg_get_pipe(msg);
+	conn_param *cp = nng_msg_get_conn_param(msg);
+	broker_send(c, msg);
+	conn_param_free(cp);
+	receive_packet(c, CMD_CONNACK, reply);
+	NUTS_ASSERT(reply[1] >= 2 && reply[2] == resume && reply[3] == 0);
+}
+
+static void
+stop(client *c)
+{
+	nng_msg *event;
+	nng_stream_free(c->ws);
+	NUTS_ASSERT(nng_recvmsg(c->sock, &event, 0) == 0);
+	NUTS_ASSERT(nng_msg_cmd_type(event) == CMD_DISCONNECT_EV);
+	nng_stream_dialer_free(c->dialer);
+	nng_aio_free(c->aio);
+	NUTS_CLOSE(c->sock);
+	nni_reap_drain();
+	// The broker application releases both session and notification refs.
+	conn_param *cp = nng_msg_get_conn_param(event);
+	NUTS_ASSERT(conn_param_ref(cp) == 2);
+	conn_param_free(cp);
+	conn_param_free(cp);
+	nng_msg_free(event);
+}
+
+static void
+subscribe(client *c, uint8_t filter, uint8_t qos, uint8_t subid)
+{
+	uint8_t packet[] = { 0x82, 9, 0, subid, 2, SUBSCRIPTION_IDENTIFIER,
+	    subid, 0, 1, filter, qos };
+	nng_msg *msg;
+	send_packet(c, packet);
+	NUTS_ASSERT(nng_recvmsg(c->sock, &msg, 0) == 0);
+	NUTS_ASSERT(nng_msg_cmd_type(msg) == CMD_SUBSCRIBE);
+	conn_param_free(nng_msg_get_conn_param(msg));
+	nng_msg_free(msg);
+}
+
+static void
+publish(client *c, uint8_t qos, uint8_t payload)
+{
+	nng_msg *msg = nano_encode_publish_msg(
+	    5, qos, false, false, &payload, 1, NULL, "a", NULL);
+	NUTS_ASSERT(msg != NULL);
+	nni_msg_set_timestamp(msg, nng_clock());
+	broker_send(c, msg);
+}
+
+static uint16_t
+expect_publish(client *c, uint8_t header, uint8_t subid, uint8_t payload)
+{
+	uint8_t  packet[128];
+	uint16_t id = 0;
+	size_t   pos = 5;
+	receive_packet(c, header, packet);
+	NUTS_ASSERT(packet[1] == ((header & 6) ? 9 : 7));
+	NUTS_ASSERT(memcmp(packet + 2, "\0\1a", 3) == 0);
+	if (header & 6) {
+		NNI_GET16(packet + pos, id);
+		NUTS_ASSERT(id != 0);
+		pos += 2;
+	}
+	NUTS_TRUE(packet[pos] == 2 && packet[pos + 1] == SUBSCRIPTION_IDENTIFIER);
+	NUTS_TRUE(packet[pos + 2] == subid && packet[pos + 3] == payload);
+	return id;
+}
+
+static void
+ack(client *c, uint8_t cmd, uint16_t id)
+{
+	uint8_t packet[] = { cmd, 2, id >> 8, id & 0xff };
+	send_packet(c, packet);
+	if (cmd == CMD_PUBREC) {
+		uint8_t reply[128];
+		receive_packet(c, CMD_PUBREL | 2, reply);
+		NUTS_ASSERT(reply[1] == 2 && memcmp(packet + 2, reply + 2, 2) == 0);
+	}
+}
+
+// A PINGRESP also checks that no unexpected copy precedes it.
+static void
+ping(client *c)
+{
+	uint8_t packet[128] = { CMD_PINGREQ, 0 };
+	send_packet(c, packet);
+	receive_packet(c, CMD_PINGRESP, packet);
+	NUTS_TRUE(packet[1] == 0);
+}
+
+static void
+test_window(void)
+{
+	client c = { 0 };
+	start(&c, false);
+	connect_client(&c, 1, true, false);
+	subscribe(&c, 'a', 2, 1);
+	publish(&c, 1, 'x');
+	uint16_t first = expect_publish(&c, 0x32, 1, 'x');
+	publish(&c, 2, 'y');
+	ping(&c);
+	// Force the allocator to wrap past both a sent and a waiting ID.
+	nni_pipe *pipe;
+	NUTS_ASSERT(nni_pipe_find(&pipe, c.pipe.id) == 0);
+	pipe->packet_id = UINT16_MAX;
+	nni_pipe_rele(pipe);
+	publish(&c, 1, 'z');
+	ack(&c, CMD_PUBCOMP, first + 1); // A waiting ID cannot be acknowledged.
+	ping(&c);
+	// Batch resend is disabled. The timer must pick up each waiting
+	// publication after the preceding delivery is acknowledged.
+	ack(&c, CMD_PUBACK, first);
+	uint16_t second = expect_publish(&c, 0x34, 1, 'y');
+	NUTS_TRUE(second != first);
+	ack(&c, CMD_PUBREC, second);
+	ack(&c, CMD_PUBACK, first);
+	ack(&c, CMD_PUBACK, second);
+	ping(&c);
+	ack(&c, CMD_PUBCOMP, second);
+	uint16_t third = expect_publish(&c, 0x32, 1, 'z');
+	NUTS_TRUE(third != second);
+	ack(&c, CMD_PUBACK, third);
+	ping(&c);
+	stop(&c);
+}
+
+static void
+test_overlap(void)
+{
+	client c = { 0 };
+	start(&c, true);
+	connect_client(&c, 2, false, false);
+	subscribe(&c, '#', 0, 1);
+	subscribe(&c, 'a', 1, 2);
+	subscribe(&c, '+', 2, 3);
+	// Both QoS subscriptions receive QoS 1. Acknowledging the first
+	// must leave just the second ID, without another QoS 0 copy.
+	publish(&c, 1, 'q');
+	expect_publish(&c, 0x30, 1, 'q');
+	uint16_t first  = expect_publish(&c, 0x32, 2, 'q');
+	uint16_t second = expect_publish(&c, 0x32, 3, 'q');
+	NUTS_ASSERT(first != second);
+	ack(&c, CMD_PUBACK, first);
+	NUTS_TRUE(expect_publish(&c, 0x3a, 3, 'q') == second);
+	ping(&c);
+	ack(&c, CMD_PUBACK, second);
+	ping(&c);
+
+	publish(&c, 2, 'x');
+	expect_publish(&c, 0x30, 1, 'x');
+	first  = expect_publish(&c, 0x32, 2, 'x');
+	second = expect_publish(&c, 0x34, 3, 'x');
+	NUTS_ASSERT(first != second);
+	ack(&c, CMD_PUBACK, first);
+	ping(&c);
+	subscribe(&c, '+', 1, 4); // Must not change an outstanding delivery.
+
+	// Only the second packet survives the session handoff. It must keep
+	// its original subscription identifier and use just one window slot.
+	NUTS_PASS(nng_pipe_close(c.pipe));
+	nng_stream_free(c.ws);
+	connect_client(&c, 1, false, true);
+	NUTS_TRUE(expect_publish(&c, 0x3c, 3, 'x') == second);
+	ack(&c, CMD_PUBREC, second);
+	ack(&c, CMD_PUBCOMP, second);
+	ping(&c);
+	stop(&c);
+}
+
+NUTS_TESTS = {
+	{ "deferred WebSocket QoS 1 and 2", test_window },
+	{ "independent WebSocket retries after reconnect", test_overlap },
+	{ NULL, NULL },
+};

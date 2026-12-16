@@ -82,6 +82,25 @@ nni_qos_db_remove(
 }
 
 void
+nni_qos_db_remove_delivery(bool is_sqlite, void *db, uint32_t pipe_id,
+    uint16_t packet_id, nng_msg *msg)
+{
+	if (msg == NULL) {
+		msg = nni_qos_db_get(is_sqlite, db, pipe_id, packet_id);
+	}
+	msg = MQTT_DB_GET_MSG_POINTER(msg);
+	nni_qos_db_remove(is_sqlite, db, pipe_id, packet_id);
+#ifdef NNG_SUPP_SQLITE
+	// Other IDs can reference this blob. Check just the affected message
+	// instead of sweeping every client's cache for each acknowledgment.
+	if (is_sqlite && msg != NULL) {
+		nni_mqtt_qos_db_check_remove_msg(db, msg);
+	}
+#endif
+	nni_msg_free(msg);
+}
+
+void
 nni_qos_db_remove_oldest(bool is_sqlite, void *db, uint64_t limit)
 {
 	if (is_sqlite) {

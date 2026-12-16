@@ -261,10 +261,8 @@ nano_pipe_timer_cb(void *arg)
 	p->ka_refresh++;
 
 	if (!p->busy && p->connacked) {
-		nmq_req req;
-		uint16_t       pid = p->rid;
-		req.packet_id  = pid;
-		req.msg = NULL;
+		uint16_t pid = p->rid;
+		nmq_req  req = { .packet_id = pid };
 		size_t         sz = sizeof(nmq_req);
 		int rv_opt = nni_pipe_getopt(p->pipe, NMQ_OPT_MQTT_GET_QOS_RESEND,
 		    &req, &sz, NNI_TYPE_OPAQUE);
@@ -273,7 +271,9 @@ nano_pipe_timer_cb(void *arg)
 			uint16_t real_pid  = req.packet_id;
 			p->rid        = real_pid == 0xFFFF ? 1 : real_pid + 1;
 			p->busy       = true;
-			nano_msg_set_dup(rmsg);
+			if (!req.transport_sets_dup) {
+				nano_msg_set_dup(rmsg);
+			}
 			nni_aio_set_prov_data(
 			    &p->aio_send, (void *) (uintptr_t) real_pid);
 			nni_aio_set_msg(&p->aio_send, rmsg);
@@ -1284,10 +1284,8 @@ nano_pipe_recv_cb(void *arg)
 		p->rid = ackid == UINT16_MAX ? 1 : ackid + 1;
 		// resend QoS cache msg if in batch mode
 		if (s->conf->batch_resend && !p->busy) {
-			nmq_req req;
-			uint16_t       pid = p->rid;
-			req.packet_id  = pid;
-			req.msg = NULL;
+			uint16_t pid = p->rid;
+			nmq_req  req = { .packet_id = pid };
 			size_t         sz = sizeof(nmq_req);
 			int rv_opt = nni_pipe_getopt(p->pipe, NMQ_OPT_MQTT_GET_QOS_RESEND,
 				&req, &sz, NNI_TYPE_OPAQUE);
@@ -1297,7 +1295,9 @@ nano_pipe_recv_cb(void *arg)
 				// Packet ID is lost if put it to lmq
 				// only resend when pipe is free
 				p->busy = true;
-				nano_msg_set_dup(rmsg);
+				if (!req.transport_sets_dup) {
+					nano_msg_set_dup(rmsg);
+				}
 				p->rid = real_pid == 0xFFFF ? 1 : real_pid + 1;
 				nni_aio_set_prov_data(&p->aio_send,
 					(void *) (uintptr_t) real_pid);
