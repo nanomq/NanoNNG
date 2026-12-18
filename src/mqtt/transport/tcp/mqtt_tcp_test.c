@@ -14,10 +14,10 @@
 #include <nng/mqtt/mqtt_client.h>
 #include <nng/nng.h>
 
-#include <nuts.h>
-
 #include "core/nng_impl.h"
 #include "core/sockimpl.h"
+
+#include <nuts.h>
 
 extern bool nni_mqtt_tcptran_test_has_waiting_pipe(void *);
 
