@@ -137,6 +137,11 @@ mqtt_tcptran_pipe_close(void *arg)
 	if (true == nni_atomic_swap_bool(&p->closed, true)) {
 		return;
 	}
+	// Let a receive callback that did not see closed yet finish
+	// restarting rxaio before rxaio closes; see
+	// mqtt_tcptran_pipe_recv_cb.
+	nni_mtx_lock(&p->mtx);
+	nni_mtx_unlock(&p->mtx);
 
 	nni_aio_close(p->rxaio);
 	nni_aio_close(p->txaio);
@@ -727,6 +732,16 @@ mqtt_tcptran_pipe_recv_cb(void *arg)
 	if ((rv = nni_aio_result(rxaio)) != 0) {
 		log_info("aio result %s", nng_strerror(rv));
 		rv = SERVER_UNAVAILABLE;
+		goto recv_error;
+	}
+	// The pipe closed while this callback was pending. rxaio is closed
+	// as well, so a further nng_stream_recv() on it would be dropped
+	// without a callback, and the user aio would stay at the head of
+	// recvq forever. pipe_close sets closed and takes p->mtx before it
+	// closes rxaio, so if closed is still false here, rxaio stays open
+	// until we unlock.
+	if (nni_atomic_get_bool(&p->closed)) {
+		rv = SERVER_SHUTTING_DOWN;
 		goto recv_error;
 	}
 
