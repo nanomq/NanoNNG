@@ -16,6 +16,11 @@
 
 #include <nuts.h>
 
+#include "core/nng_impl.h"
+#include "core/sockimpl.h"
+
+extern bool nni_mqtt_tcptran_test_has_waiting_pipe(void *);
+
 #define MQTT_V311_NOT_AUTHORIZED 0x05
 
 typedef struct {
@@ -349,8 +354,8 @@ peer_stop(peer *p)
 	nng_free(p, sizeof(*p));
 }
 
-static void
-client_connect(nng_socket *socket, const char *url)
+static nng_dialer
+client_connect(nng_socket *socket, const char *url, int flags)
 {
 	nng_dialer dialer;
 	nng_msg   *connmsg = NULL;
@@ -363,7 +368,8 @@ client_connect(nng_socket *socket, const char *url)
 	    connmsg, MQTT_PROTOCOL_VERSION_v311);
 	nng_mqtt_msg_set_connect_clean_session(connmsg, true);
 	NUTS_PASS(nng_dialer_set_ptr(dialer, NNG_OPT_MQTT_CONNMSG, connmsg));
-	NUTS_PASS(nng_dialer_start(dialer, 0));
+	NUTS_PASS(nng_dialer_start(dialer, flags));
+	return (dialer);
 }
 
 typedef struct {
@@ -429,7 +435,7 @@ test_close_while_receiving(void)
 		char       url[64];
 
 		p = peer_start(url, sizeof(url));
-		client_connect(&socket, url);
+		client_connect(&socket, url, 0);
 		// The publishes are flowing ...
 		NUTS_TRUE(peer_wait_sent(p, sizeof(p->out)));
 		// ... and the close lands somewhere in them.
@@ -437,6 +443,100 @@ test_close_while_receiving(void)
 		close_or_abort(socket);
 		peer_stop(p);
 	}
+}
+
+static void
+close_while_negotiating(bool cancel)
+{
+	for (size_t len = cancel ? sizeof(peer_connack) : 0;
+	     len <= sizeof(peer_connack); len++) {
+		nng_stream_listener *listener;
+		nng_stream          *stream;
+		nng_socket           socket;
+		nng_dialer           dialer;
+		nni_dialer          *d = NULL;
+		nng_aio             *accept_aio;
+		nng_aio             *aio;
+		nng_iov              iov;
+		uint8_t              header[2];
+		char                 url[64];
+		int                  port;
+
+		NUTS_PASS(nng_aio_alloc(&accept_aio, NULL, NULL));
+		NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+		nng_aio_set_timeout(accept_aio, 5000);
+		nng_aio_set_timeout(aio, 5000);
+		NUTS_PASS(nng_stream_listener_alloc(
+		    &listener, "tcp://127.0.0.1"));
+		NUTS_PASS(nng_stream_listener_listen(listener));
+		NUTS_PASS(nng_stream_listener_get_int(
+		    listener, NNG_OPT_TCP_BOUND_PORT, &port));
+		snprintf(url, sizeof(url), "mqtt-tcp://127.0.0.1:%d", port);
+		nng_stream_listener_accept(listener, accept_aio);
+		dialer = client_connect(&socket, url, NNG_FLAG_NONBLOCK);
+		nng_aio_wait(accept_aio);
+		NUTS_PASS(nng_aio_result(accept_aio));
+		stream = nng_aio_get_output(accept_aio, 0);
+
+		// Wait for CONNECT, then stop at each boundary of CONNACK.
+		iov.iov_buf = header;
+		iov.iov_len = sizeof(header);
+		NUTS_PASS(nng_aio_set_iov(aio, 1, &iov));
+		nng_stream_recv(stream, aio);
+		nng_aio_wait(aio);
+		NUTS_PASS(nng_aio_result(aio));
+		NUTS_TRUE(nng_aio_count(aio) > 0);
+		if (cancel) {
+			// Stop the consumer before CONNACK, as dialer_stop does
+			// just before closing the transport endpoint.
+			NUTS_PASS(nni_dialer_find(&d, nng_dialer_id(dialer)));
+			nni_aio_stop(&d->d_con_aio);
+		}
+		for (size_t sent = 0; sent < len;) {
+			iov.iov_buf = (void *) (peer_connack + sent);
+			iov.iov_len = len - sent;
+			NUTS_PASS(nng_aio_set_iov(aio, 1, &iov));
+			nng_stream_send(stream, aio);
+			nng_aio_wait(aio);
+			NUTS_PASS(nng_aio_result(aio));
+			TEST_ASSERT(nng_aio_count(aio) > 0);
+			sent += nng_aio_count(aio);
+		}
+		if (cancel) {
+			bool waiting = false;
+			for (int i = 0; i < 5000; i++) {
+				waiting = nni_mqtt_tcptran_test_has_waiting_pipe(
+				    d->d_data);
+				if (waiting) {
+					break;
+				}
+				nng_msleep(1);
+			}
+			NUTS_TRUE(waiting);
+			nni_dialer_stop(d);
+			nni_reap_drain();
+			NUTS_TRUE(!nni_mqtt_tcptran_test_has_waiting_pipe(
+			    d->d_data));
+			nni_dialer_rele(d);
+		}
+		close_or_abort(socket);
+		nng_stream_free(stream);
+		nng_stream_listener_free(listener);
+		nng_aio_free(aio);
+		nng_aio_free(accept_aio);
+	}
+}
+
+void
+test_close_while_negotiating(void)
+{
+	close_while_negotiating(false);
+}
+
+void
+test_close_unmatched_pipe(void)
+{
+	close_while_negotiating(true);
 }
 
 NUTS_TESTS = {
@@ -450,5 +550,7 @@ NUTS_TESTS = {
 	    test_v5_scram_connack_without_properties },
 #endif
 	{ "close while receiving", test_close_while_receiving },
+	{ "close while negotiating", test_close_while_negotiating },
+	{ "close unmatched pipe", test_close_unmatched_pipe },
 	{ NULL, NULL },
 };

@@ -141,7 +141,9 @@ mqtts_tcptran_pipe_close(void *arg)
 	nni_aio *aio;
 	mqtts_tcptran_pipe *p = arg;
 
-	nni_atomic_set_bool(&p->closed, true);
+	if (nni_atomic_swap_bool(&p->closed, true)) {
+		return;
+	}
 	// in case reap blocking
 	nni_mtx_lock(&p->mtx);
 	while ((aio = nni_list_first(&p->sendq)) != NULL) {
@@ -174,8 +176,6 @@ mqtts_tcptran_pipe_init(void *arg, nni_pipe *npipe)
 
 	p->npipe = npipe;
 	// nni_lmq_init(&p->rslmq, 16);
-	nni_atomic_init_bool(&p->closed);
-	nni_atomic_set_bool(&p->closed, false);
 	// set max value by default
 	p->packmax == 0 ? p->packmax = (uint32_t)0xFFFFFFFF : p->packmax;
 	p->qosmax  == 0 ? p->qosmax  = 2 : p->qosmax;
@@ -210,6 +210,7 @@ mqtts_tcptran_pipe_fini(void *arg)
 	// nni_lmq_fini(&p->rslmq);
 	nni_mtx_fini(&p->mtx);
 #ifdef NNG_HAVE_MQTT_BROKER
+	nni_msg_free(p->connack);
 	conn_param_free(p->cparam);
 #endif
 	NNI_FREE_STRUCT(p);
@@ -236,6 +237,8 @@ mqtts_tcptran_pipe_alloc(mqtts_tcptran_pipe **pipep)
 		return (NNG_ENOMEM);
 	}
 	nni_mtx_init(&p->mtx);
+	// The negotiation reads closed, and it runs before pipe_init.
+	nni_atomic_init_bool(&p->closed);
 	if (((rv = nni_aio_alloc(&p->txaio, mqtts_tcptran_pipe_send_cb, p)) != 0) ||
 	    ((rv = nni_aio_alloc(&p->rxaio, mqtts_tcptran_pipe_recv_cb, p)) != 0) ||
 	    ((rv = nni_aio_alloc(&p->rpaio, mqtts_tcptran_pipe_rp_send_cb, p)) != 0) ||
@@ -293,6 +296,13 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 	if ((rv = nni_aio_result(aio)) != 0) {
 		log_info("aio result %s", nng_strerror(rv));
 		rv = SERVER_UNAVAILABLE;
+		goto error;
+	}
+	// The endpoint closed this pipe while the callback was pending.
+	// negoaio is closed as well, so the next step of the handshake
+	// would be dropped without a callback and the pipe never reaped.
+	if (nni_atomic_get_bool(&p->closed)) {
+		rv = NNG_ECLOSED;
 		goto error;
 	}
 	// We start transmitting before we receive.
@@ -662,6 +672,18 @@ mqtts_tcptran_pipe_send_cb(void *arg)
 		return;
 	}
 
+	// The pipe closed while this callback was pending. txaio is closed
+	// as well, so sending the rest on it would be dropped without a
+	// callback and leave the user aio at the head of sendq forever.
+	if (nni_atomic_get_bool(&p->closed)) {
+		if (aio != NULL) {
+			nni_aio_list_remove(aio);
+			nni_aio_finish_error(aio, SERVER_SHUTTING_DOWN);
+		}
+		nni_mtx_unlock(&p->mtx);
+		return;
+	}
+
 	n = nni_aio_count(txaio);
 	nni_aio_iov_advance(txaio, n);
 	if (nni_aio_iov_count(txaio) > 0) {
@@ -669,7 +691,7 @@ mqtts_tcptran_pipe_send_cb(void *arg)
 		nni_mtx_unlock(&p->mtx);
 		return;
 	}
-	if (nni_atomic_get_bool(&p->closed) || aio == NULL) {
+	if (aio == NULL) {
 		// connection aborted at other place.
 		nni_mtx_unlock(&p->mtx);
 		return;
@@ -1344,6 +1366,8 @@ mqtts_tcptran_ep_close(void *arg)
 	}
 	NNI_LIST_FOREACH (&ep->waitpipes, p) {
 		mqtts_tcptran_pipe_close(p);
+		// Not yet handed to the socket, so nobody else will reap it.
+		mqtts_tcptran_pipe_reap(p);
 	}
 	NNI_LIST_FOREACH (&ep->busypipes, p) {
 		mqtts_tcptran_pipe_close(p);
@@ -1355,6 +1379,20 @@ mqtts_tcptran_ep_close(void *arg)
 
 	nni_mtx_unlock(&ep->mtx);
 }
+
+#ifdef NNG_TEST_LIB
+bool
+nni_mqtts_tcptran_test_has_waiting_pipe(void *arg)
+{
+	mqtts_tcptran_ep *ep = arg;
+	bool             waiting;
+
+	nni_mtx_lock(&ep->mtx);
+	waiting = !nni_list_empty(&ep->waitpipes);
+	nni_mtx_unlock(&ep->mtx);
+	return (waiting);
+}
+#endif
 
 // This parses off the optional source address that this transport
 // uses. The special handling of this URL format is quite honestly an
