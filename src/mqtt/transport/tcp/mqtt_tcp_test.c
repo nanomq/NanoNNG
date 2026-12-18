@@ -14,6 +14,10 @@
 #include <nng/nng.h>
 #include <nng/supplemental/util/platform.h>
 
+#ifdef NNG_SUPP_SQLITE
+#include "mqtt/protocol/mqtt/sqlite_handler.h"
+#endif
+
 #include <nuts.h>
 
 #define MQTT_V311_NOT_AUTHORIZED 0x05
@@ -358,6 +362,159 @@ done:
 	nng_aio_free(wire);
 }
 
+#ifdef NNG_SUPP_SQLITE
+static nng_mqtt_sqlite_option *
+enable_cache(nng_socket sock, conf_bridge_node *node, char *filename, size_t size)
+{
+	nng_mqtt_sqlite_option *opt;
+
+	snprintf(filename, size, "mqtt-tcp-%08x.db", (unsigned) nng_random());
+	NUTS_PASS(nng_mqtt_alloc_sqlite_opt(&opt));
+	nng_mqtt_set_sqlite_conf(opt, node, "tcp-test",
+	    MQTT_PROTOCOL_VERSION_v311, node->sqlite);
+	nng_mqtt_sqlite_db_init(opt, filename);
+	NUTS_PASS(nng_socket_set_ptr(sock, NNG_OPT_MQTT_SQLITE, opt));
+	return opt; // Owned by the socket.
+}
+
+static void
+test_full_offline_cache(void)
+{
+	conf_sqlite      cfg  = { .enable = true, .flush_mem_threshold = 0 };
+	conf_bridge_node node = { .sqlite = &cfg };
+	char             filename[64];
+	nng_socket       sock;
+	nng_aio         *aio;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	nng_mqtt_sqlite_option *opt =
+	    enable_cache(sock, &node, filename, sizeof(filename));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_msg(aio, publish_msg(1, 'X'));
+	nng_send_aio(sock, aio);
+	NUTS_TRUE(!nng_aio_busy(aio));
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECLOSED);
+	NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
+	NUTS_TRUE(sqlite_get_cache_msg_count(opt) == 0);
+	NUTS_CLOSE(sock);
+	nng_aio_free(aio);
+	NUTS_TRUE(remove(filename) == 0);
+}
+#endif
+
+static void
+test_cancel_and_reuse_send(void)
+{
+	connack_server server = { .connack = { 0x20, 0x02, 0, 0 } };
+	nng_aio       *aio, *wire;
+	nng_msg       *msg;
+	uint8_t        packet[15];
+	nng_mqtt_topic_qos sub = {
+		.topic = { .buf = (uint8_t *) "out/test", .length = 8 }, .qos = 1
+	};
+
+	connack_server_open(&server);
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(wire, 3000);
+	NUTS_PASS(nng_socket_set_ms(
+	    server.socket, NNG_OPT_MQTT_RETRY_INTERVAL, 60000));
+	// Queue control packets if the preceding transport send is still busy.
+	NUTS_PASS(nng_socket_set_bool(
+	    server.socket, NNG_OPT_MQTT_RETRY_QOS_0, true));
+#ifdef NNG_SUPP_SQLITE
+	conf_sqlite cfg = {
+		.enable = true, .flush_mem_threshold = 2, .disk_cache_size = 8
+	};
+	conf_bridge_node node = { .sqlite = &cfg };
+	char             filename[64];
+	nng_mqtt_sqlite_option *opt =
+	    enable_cache(server.socket, &node, filename, sizeof(filename));
+	NUTS_CASE("QoS 0 retry does not persist offline control packets");
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
+	nng_mqtt_msg_set_subscribe_topics(msg, &sub, 1);
+	nng_aio_set_msg(aio, msg);
+	nng_send_aio(server.socket, aio);
+	NUTS_ASSERT(!nng_aio_busy(aio));
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECLOSED);
+	NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
+	NUTS_TRUE(nni_lmq_empty(&opt->offline_cache));
+
+	NUTS_CASE("offline QoS 2 publish starts the batch");
+	nng_aio_set_msg(aio, publish_msg(2, 'A'));
+	nng_send_aio(server.socket, aio);
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECLOSED);
+	NUTS_TRUE(nni_lmq_len(&opt->offline_cache) == 1);
+#endif
+
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	nng_aio_wait(server.accept_aio);
+	read_connect(&server, wire);
+	NUTS_CASE("explicit cancellation does not cache a publish");
+	nng_aio_set_timeout(aio, 5000);
+	nng_aio_set_msg(aio, publish_msg(1, 'X'));
+	nng_send_aio(server.socket, aio);
+	read_exact(server.stream, wire, packet, sizeof(packet));
+	NUTS_ASSERT(packet[0] == 0x32 && packet[14] == 'X');
+	nng_aio_cancel(aio);
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+	NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
+
+	NUTS_CASE("subscription timeouts do not enter the publish cache");
+	nng_aio_set_timeout(aio, 100);
+	for (unsigned i = 0; i < 2; i++) {
+		NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+		if (i == 0) {
+			nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
+			nng_mqtt_msg_set_subscribe_topics(msg, &sub, 1);
+		} else {
+			nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_UNSUBSCRIBE);
+			nng_mqtt_msg_set_unsubscribe_topics(msg, &sub.topic, 1);
+		}
+		nng_aio_set_msg(aio, msg);
+		nng_send_aio(server.socket, aio);
+		read_exact(server.stream, wire, packet, sizeof(packet) - i);
+		NUTS_TRUE(packet[0] == (i == 0 ? 0x82 : 0xa2));
+		nng_aio_wait(aio);
+		NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+		NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
+	}
+#ifdef NNG_SUPP_SQLITE
+	NUTS_TRUE(sqlite_get_cache_msg_count(opt) == 0);
+	NUTS_TRUE(nni_lmq_len(&opt->offline_cache) == 1);
+#endif
+
+	NUTS_CASE("QoS 1 acknowledgment timeout on the reused AIO");
+	nng_aio_set_msg(aio, publish_msg(1, 'B'));
+	nng_send_aio(server.socket, aio);
+	read_exact(server.stream, wire, packet, sizeof(packet));
+	NUTS_ASSERT(packet[0] == 0x32 && packet[14] == 'B');
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+	NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
+#ifdef NNG_SUPP_SQLITE
+	NUTS_TRUE(sqlite_get_cache_msg_count(opt) == 2);
+	for (unsigned i = 0; i < 2; i++) {
+		uint32_t len;
+		msg = sqlite_get_cache_msg(opt);
+		NUTS_ASSERT(msg != NULL);
+		uint8_t *payload = nng_mqtt_msg_get_publish_payload(msg, &len);
+		NUTS_TRUE(len == 1 && payload[0] == 'A' + i);
+		NUTS_TRUE(nng_mqtt_msg_get_publish_qos(msg) == 2 - i);
+		nng_msg_free(msg);
+	}
+#endif
+	connack_server_close(&server);
+	nng_aio_free(aio);
+	nng_aio_free(wire);
+#ifdef NNG_SUPP_SQLITE
+	NUTS_TRUE(remove(filename) == 0);
+#endif
+}
+
 NUTS_TESTS = {
 	{ "rejected CONNACK fails negotiation",
 	    test_rejected_connack_fails_negotiation },
@@ -368,5 +525,9 @@ NUTS_TESTS = {
 	    test_qos0_sends_in_order_after_connect },
 	{ "QoS 1 timeout preserves an offline queued send",
 	    test_qos1_timeout_preserves_queued_send },
+	{ "cancel and reuse a send AIO", test_cancel_and_reuse_send },
+#ifdef NNG_SUPP_SQLITE
+	{ "full offline cache releases the publish", test_full_offline_cache },
+#endif
 	{ NULL, NULL },
 };
