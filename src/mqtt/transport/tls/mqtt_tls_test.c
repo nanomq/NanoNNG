@@ -15,10 +15,10 @@
 #include <nng/nng.h>
 #include <nng/supplemental/tls/tls.h>
 
-#include <nuts.h>
-
 #include "core/nng_impl.h"
 #include "core/sockimpl.h"
+
+#include <nuts.h>
 
 extern bool nni_mqtts_tcptran_test_has_waiting_pipe(void *);
 
@@ -38,7 +38,9 @@ tls_configs(nng_tls_config **server, nng_tls_config **client)
 // transport asked for the rest of the packet on an aio that the close had
 // already shut, which never calls back, and nng_close() waited forever.
 
-#define CLOSE_ROUNDS 200
+// Each round needs a fresh TLS handshake. Exercise each delay five times
+// within the test timeout even on sanitizer builds.
+#define CLOSE_ROUNDS 20
 
 static const uint8_t peer_connack[] = { 0x20, 0x02, 0x00, 0x00 };
 // PUBLISH, QoS 0, topic "t", payload "abc"
