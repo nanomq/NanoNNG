@@ -739,6 +739,16 @@ mqtts_tcptran_pipe_recv_cb(void *arg)
 		rv = SERVER_UNAVAILABLE;
 		goto recv_error;
 	}
+	// The pipe closed while this callback was pending. rxaio is closed
+	// as well, so a further nng_stream_recv() on it would be dropped
+	// without a callback, and the user aio would stay at the head of
+	// recvq forever. pipe_close sets closed and takes p->mtx before it
+	// closes rxaio, so if closed is still false here, rxaio stays open
+	// until we unlock.
+	if (nni_atomic_get_bool(&p->closed)) {
+		rv = SERVER_SHUTTING_DOWN;
+		goto recv_error;
+	}
 
 	n = nni_aio_count(rxaio);
 	p->gotrxhead += n;
