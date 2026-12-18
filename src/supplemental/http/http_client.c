@@ -56,6 +56,8 @@ http_dial_free(nng_aio *aio, void *arg, int rv)
 {
 	nni_http_client *c = arg;
 	nni_aio_reap(c->free_aio);
+	NNI_ARG_UNUSED(aio);
+	NNI_ARG_UNUSED(rv);
 	return;
 }
 
@@ -131,18 +133,22 @@ nni_http_client_fini(nni_http_client *c)
 {
 	nni_mtx_lock(&c->mtx);
 	c->closed = true;
-	// schedule a cancel func to reap
-	if ((nni_aio_schedule(c->aio, http_dial_free, c)) != 0) {
-		log_error("cancel fn schedule failed!");
-		return;
+	if (c->aio) {
+		// schedule a cancel func to reap
+		if ((nni_aio_schedule(c->aio, http_dial_free, c)) != 0) {
+			log_error("cancel fn schedule failed!");
+			return;
+		}
+		if (nni_aio_list_active(c->aio))
+			nni_aio_list_remove(c->aio);
 	}
-	if (nni_aio_list_active(c->aio))
-		nni_aio_list_remove(c->aio);
 	nni_mtx_unlock(&c->mtx);
-	if (nni_aio_busy(c->aio))
-		nni_aio_reap(c->aio);
-	else {
-		nni_aio_free(c->aio);
+	if (c->aio) {
+		if (nni_aio_busy(c->aio))
+			nni_aio_reap(c->aio);
+		else {
+			nni_aio_free(c->aio);
+		}
 	}
 }
 
@@ -184,6 +190,7 @@ nni_http_client_init(nni_http_client **cp, const nni_url *url)
 	if ((c = NNI_ALLOC_STRUCT(c)) == NULL) {
 		return (NNG_ENOMEM);
 	}
+	c->aio = NULL;
 	nni_mtx_init(&c->mtx);
 	nni_aio_list_init(&c->aios);
 
