@@ -1049,6 +1049,15 @@ mqtt_close_unack_msg_cb(void *key, void *val)
 
 }
 
+// Omitted CONNECT fields can have a NULL buffer. Preserve the owned
+// empty string expected by the bridge without passing NULL to strndup.
+static char *
+mqtt_dup_connect_field(const mqtt_buf *field)
+{
+	return nng_strndup(field->length == 0 ? "" : (const char *) field->buf,
+	    field->length);
+}
+
 /**
  * @brief alloc and set a new connection parameters from CONNECT msg
  * 	  be aware of the life & memory cycle of this conn_param!
@@ -1083,48 +1092,24 @@ nni_get_conn_param_from_msg(nni_msg *msg)
 	    proto_data->var_header.connect.conn_flags.will_retain;
 	conn_ctx->keepalive_mqtt = proto_data->var_header.connect.keep_alive;
 
-	conn_ctx->pro_name.len =
-	    proto_data->var_header.connect.protocol_name.length;
-	conn_ctx->pro_name.body = nng_strndup(
-	    (const char *) proto_data->var_header.connect.protocol_name.buf,
-	    conn_ctx->pro_name.len);
-	// conn_ctx->pro_name.body =
-	//     (char *) proto_data->var_header.connect.protocol_name.buf;
-
-	conn_ctx->clientid.len  = proto_data->payload.connect.client_id.length;
-	conn_ctx->clientid.body = nng_strndup(
-	    (const char *) proto_data->payload.connect.client_id.buf,
-	    conn_ctx->clientid.len);
-	// conn_ctx->clientid.body =
-	//     (char *) proto_data->payload.connect.client_id.buf;
-
-	conn_ctx->will_topic.len =
-	    proto_data->payload.connect.will_topic.length;
-	conn_ctx->will_topic.body = nng_strndup(
-	    (const char *) proto_data->payload.connect.will_topic.buf,
-	    conn_ctx->will_topic.len);
-	// conn_ctx->will_topic.body =
-	//     (char *) proto_data->payload.connect.will_topic.buf;
-
-	conn_ctx->will_msg.len  = proto_data->payload.connect.will_msg.length;
-	conn_ctx->will_msg.body = nng_strndup(
-	    (const char *) proto_data->payload.connect.will_msg.buf,
-	    conn_ctx->will_msg.len);
-	// conn_ctx->will_msg.body =
-	//     (char *) proto_data->payload.connect.will_msg.buf;
-
-	conn_ctx->username.len  = proto_data->payload.connect.user_name.length;
-	conn_ctx->username.body = nng_strndup(
-	    (const char *) proto_data->payload.connect.user_name.buf,
-	    conn_ctx->username.len);
-	//     (char *) copyn_utf8_str(packet, &pos, &len_of_str, max-pos);
-	// conn_ctx->username.body =
-	//     (char *) proto_data->payload.connect.user_name.buf;
-
-	conn_ctx->password.len  = proto_data->payload.connect.password.length;
-	conn_ctx->password.body = (uint8_t *)nng_strndup(
-	    (const char *)proto_data->payload.connect.password.buf, conn_ctx->password.len);
-	// conn_ctx->password.body = proto_data->payload.connect.password.buf;
+	conn_ctx->pro_name.len = proto_data->var_header.connect.protocol_name.length;
+	conn_ctx->pro_name.body =
+	    mqtt_dup_connect_field(&proto_data->var_header.connect.protocol_name);
+	conn_ctx->clientid.len = proto_data->payload.connect.client_id.length;
+	conn_ctx->clientid.body =
+	    mqtt_dup_connect_field(&proto_data->payload.connect.client_id);
+	conn_ctx->will_topic.len = proto_data->payload.connect.will_topic.length;
+	conn_ctx->will_topic.body =
+	    mqtt_dup_connect_field(&proto_data->payload.connect.will_topic);
+	conn_ctx->will_msg.len = proto_data->payload.connect.will_msg.length;
+	conn_ctx->will_msg.body =
+	    mqtt_dup_connect_field(&proto_data->payload.connect.will_msg);
+	conn_ctx->username.len = proto_data->payload.connect.user_name.length;
+	conn_ctx->username.body =
+	    mqtt_dup_connect_field(&proto_data->payload.connect.user_name);
+	conn_ctx->password.len = proto_data->payload.connect.password.length;
+	conn_ctx->password.body = (uint8_t *)
+	    mqtt_dup_connect_field(&proto_data->payload.connect.password);
 
 	// property is not concerned in bridging
 	conn_ctx->assignedid      = false;
