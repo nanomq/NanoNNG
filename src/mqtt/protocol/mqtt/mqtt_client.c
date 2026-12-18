@@ -432,13 +432,33 @@ mqtt_sock_set_sqlite_option(
 }
 
 static void
+mqtt_close_unack_aio_cb(void *key, void *val)
+{
+	NNI_ARG_UNUSED(key);
+
+	nni_aio *aio = val;
+
+	if (aio != NULL) {
+		// mqtt_sock_close already detached this AIO under the socket lock.
+		nni_msg *msg = nni_aio_get_msg(aio);
+		nni_aio_set_msg(aio, NULL);
+		nni_msg_free(msg);
+		nni_aio_finish_error(aio, NNG_ECLOSED);
+	}
+}
+
+static void
 mqtt_sock_close(void *arg)
 {
 	mqtt_sock_t *s = arg;
 	mqtt_ctx_t * ctx;
 	nni_aio *    aio;
 	nni_msg *    msg;
+	nni_list     pending;
+	uint32_t     cursor = 0;
+	void        *entry;
 
+	nni_aio_list_init(&pending);
 	nni_mtx_lock(&s->mtx);
 	nni_atomic_set_bool(&s->closed, true);
 	nni_cv_wake(&s->send_ready);
@@ -471,8 +491,20 @@ mqtt_sock_close(void *arg)
 		// there should be no msg waiting
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 	}
+	// Invalidate the cancel path's borrowed message pointers under the
+	// same lock it uses. Removing individual IDs can resize the map.
+	while (nni_id_visit(&s->sent_unack, NULL, &entry, &cursor)) {
+		aio = entry;
+		nni_aio_set_prov_data(aio, NULL);
+		nni_aio_list_append(&pending, aio);
+	}
+	nni_id_map_fini(&s->sent_unack);
 	nni_mtx_unlock(&s->mtx);
-	nni_id_map_foreach(&s->sent_unack, mqtt_close_unack_aio_cb);
+
+	while ((aio = nni_list_first(&pending)) != NULL) {
+		nni_aio_list_remove(aio);
+		mqtt_close_unack_aio_cb(NULL, aio);
+	}
 }
 
 static void
@@ -685,7 +717,8 @@ mqtt_send_msg(nni_aio *aio, mqtt_sock_t *s)
 			result = NNG_ECANCELED;
 		} else {
 			int rv;
-			if ((rv = nni_aio_schedule(aio, mqtt_cancel_send, s)) != 0) {
+			if ((rv = nni_aio_schedule(aio, mqtt_cancel_send,
+			         (void *) (uintptr_t) nni_sock_id(s->nsock))) != 0) {
 				log_warn("Cancel_Func scheduling failed, send abort!");
 				nni_id_remove(&s->sent_unack, packet_id);
 				if (ptype == NNG_MQTT_SUBSCRIBE) {
@@ -848,29 +881,34 @@ mqtt_pipe_close(void *arg)
 	}
 
 	// Return disconnect event to broker, only when compiled with nanomq
-	uint16_t count = 0;
+	bool notified = false;
 	mqtt_ctx_t *ctx;
 	// event msg with retain flag, only for bridging
 	nni_msg *tmsg = nano_msg_notify(p->cparam, SERVER_SHUTTING_DOWN, 1, false);
-	nni_msg_set_cmd_type(tmsg, CMD_DISCONNECT_EV);
-	// clone once for DISCONNECT_EV state
-	conn_param_clone(p->cparam);
-	nni_msg_set_conn_param(tmsg, p->cparam);
+	if (tmsg != NULL) {
+		nni_msg_set_cmd_type(tmsg, CMD_DISCONNECT_EV);
+		// The one notification recipient owns this connection reference.
+		conn_param_clone(p->cparam);
+		nni_msg_set_conn_param(tmsg, p->cparam);
+	}
 	// return error to all receving aio
 	// emulate disconnect notify msg as a normal publish
 	while ((ctx = nni_list_first(&s->recv_queue)) != NULL) {
 		nni_list_remove(&s->recv_queue, ctx);
 		user_aio  = ctx->raio;
 		ctx->raio = NULL;
-		nni_aio_set_msg(user_aio, tmsg);
-		// only return pipe closed error once for notification
-		// sync action to avoid NULL conn param
-		count == 0 ? nni_aio_finish_sync(user_aio, NNG_ECONNSHUT, 0)
-		           : nni_aio_finish_error(user_aio, NNG_ECLOSED);
-		// there should be no msg waiting
-		count++;
+		if (!notified && tmsg != NULL) {
+			notified = true;
+			nni_aio_set_msg(user_aio, tmsg);
+			// Only one receiver owns the disconnect notification.
+			nni_aio_finish_sync(user_aio, NNG_ECONNSHUT, 0);
+		} else {
+			// Error-only receivers must never borrow that message.
+			nni_aio_set_msg(user_aio, NULL);
+			nni_aio_finish_error(user_aio, NNG_ECLOSED);
+		}
 	}
-	if (count == 0) {
+	if (!notified && tmsg != NULL) {
 		log_warn("disconnect msg of bridging is lost due to no ctx on receving");
 		nni_msg_free(tmsg);
 		conn_param_free(p->cparam);
@@ -1482,12 +1520,27 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 {
 	NNI_ARG_UNUSED(rv);
 	uint16_t             packet_id = 1;
-	mqtt_sock_t         *s = arg;
+	nni_sock            *sock;
+	mqtt_sock_t         *s;
 	nni_aio             *taio      = NULL;
 	nni_msg             *tmsg      = NULL;
 	nni_mqtt_proto_data *proto_data;
 
+	// Expiry holds the AIO alive, but the socket may already be gone.
+	if (nni_sock_find(&sock, (uint32_t) (uintptr_t) arg) != 0) {
+		return;
+	}
+	if (nni_sock_proto_ops(sock)->sock_send != mqtt_sock_send) {
+		nni_sock_rele(sock);
+		return;
+	}
+	s = nni_sock_proto_data(sock);
 	nni_mtx_lock(&s->mtx);
+	if (nni_atomic_get_bool(&s->closed)) {
+		nni_mtx_unlock(&s->mtx);
+		nni_sock_rele(sock);
+		return;
+	}
 	// A disconnected send on the same context has a separate owner.
 	proto_data = nni_aio_get_prov_data(aio);
 	if (proto_data) {
@@ -1539,6 +1592,7 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 		}
 	}
 	nni_mtx_unlock(&s->mtx);
+	nni_sock_rele(sock);
 }
 
 static void

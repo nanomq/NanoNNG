@@ -21,7 +21,9 @@
 #include "nng/protocol/mqtt/mqtt_parser.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 
 static void conf_bridge_parse(conf *nanomq_conf, const char *path);
 static void conf_aws_bridge_parse(conf *nanomq_conf, const char *path);
@@ -456,9 +458,16 @@ conf_basic_parse(conf *config, const char *path)
 			nng_strfree(value);
 		} else if ((value = get_conf_value(line, sz, "parallel")) !=
 		    NULL) {
-			n = atoi(value);
-			if (n > 0)
-				config->parallel = n;
+			char *end = NULL;
+			errno = 0;
+			unsigned long long count = strtoull(value, &end, 10);
+			if (value[0] == '-' || end == value || *end != '\0' ||
+			    errno == ERANGE || count > INT_MAX) {
+				log_error("invalid system parallel value");
+				config->parallel = UINT32_MAX;
+			} else if (count > 0) {
+				config->parallel = (uint32_t) count;
+			}
 			nng_strfree(value);
 		} else if ((value = get_conf_value(
 		                line, sz, "property_size")) != NULL) {
@@ -3471,6 +3480,7 @@ conf_bridge_node_init(conf_bridge_node *node)
 	node->will_retain  = false;
 
 	node->bridge_aio   = NULL;
+	node->bridge_aio_count = 0;
 	node->bridge_arg   = NULL;
 
 	node->sqlite       = NULL;
@@ -3672,7 +3682,16 @@ conf_bridge_node_parse_with_name(const char *path,const char *key_prefix, const 
 			free(value);
 		} else if ((value = get_conf_value_with_prefix2(line, sz,
 		                key_prefix, name, ".parallel")) != NULL) {
-			node->parallel = atoi(value);
+			char *end = NULL;
+			errno = 0;
+			unsigned long long count = strtoull(value, &end, 10);
+			if (value[0] == '-' || end == value || *end != '\0' ||
+			    errno == ERANGE || count > INT_MAX) {
+				log_error("invalid bridge parallel value");
+				node->parallel = UINT64_MAX;
+			} else {
+				node->parallel = count;
+			}
 			free(value);
 		} else if ((value = get_conf_value_with_prefix2(line, sz,
 		                key_prefix, name, ".max_send_queue_len")) != NULL) {
