@@ -14,9 +14,13 @@
 #include <nng/nng.h>
 #include <nng/supplemental/util/platform.h>
 
+#include "core/nng_impl.h"
+
 #include <nuts.h>
 
 #define MQTT_V311_NOT_AUTHORIZED 0x05
+
+extern bool nni_mqtt_client_test_cancel_unack(nng_socket);
 
 typedef struct {
 	nng_stream_listener *listener;
@@ -151,6 +155,8 @@ typedef struct {
 	nng_socket      sock;
 	nng_msg        *msg;
 	nng_atomic_int *state;
+	nng_duration    timeout;
+	bool            use_timeout;
 	int             rv;
 } waiting_sender;
 
@@ -159,7 +165,9 @@ send_while_disconnected(void *arg)
 {
 	waiting_sender *s = arg;
 	nng_atomic_set(s->state, 1);
-	s->rv = nng_mqtt_client_send_qos0(s->sock, s->msg);
+	s->rv = s->use_timeout
+	    ? nng_mqtt_client_send_qos0_timeout(s->sock, s->msg, s->timeout)
+	    : nng_mqtt_client_send_qos0(s->sock, s->msg);
 	nng_atomic_set(s->state, 2);
 }
 
@@ -181,8 +189,10 @@ test_qos0_send_wakes_on_close(void)
 
 	NUTS_PASS(nng_mqtt_client_open(&sock));
 	for (unsigned i = 0; i < 2; i++) {
-		senders[i].sock = sock;
-		senders[i].msg  = publish_msg(0, (uint8_t) i);
+		senders[i] = (waiting_sender) {
+			.sock = sock,
+			.msg  = publish_msg(0, (uint8_t) i),
+		};
 		NUTS_PASS(nng_atomic_alloc(&senders[i].state));
 		nng_atomic_set(senders[i].state, 0);
 		NUTS_PASS(nng_thread_create(
@@ -237,7 +247,7 @@ static void
 test_qos0_sends_in_order_after_connect(void)
 {
 	connack_server server = { .connack = { 0x20, 0x02, 0, 0 } };
-	waiting_sender sender;
+	waiting_sender sender = { 0 };
 	nng_thread    *thread;
 	nng_aio       *aio;
 	uint8_t        buf[128];
@@ -271,6 +281,46 @@ test_qos0_sends_in_order_after_connect(void)
 		read_exact(server.stream, aio, buf, sizeof(publish));
 		NUTS_TRUE(memcmp(buf, publish, sizeof(publish)) == 0);
 	}
+	nng_aio_free(aio);
+	connack_server_close(&server);
+}
+
+static void
+test_qos0_send_timeout_succeeds_after_connect(void)
+{
+	connack_server server = { .connack = { 0x20, 0x02, 0, 0 } };
+	waiting_sender sender = { 0 };
+	nng_thread    *thread;
+	nng_aio       *aio;
+	uint8_t        buf[128];
+	uint8_t        publish[] = {
+		0x30, 11, 0, 8, 'o', 'u', 't', '/', 't', 'e', 's', 't', 3,
+	};
+
+	connack_server_open(&server);
+	sender.sock        = server.socket;
+	sender.msg         = publish_msg(0, 3);
+	sender.use_timeout = true;
+	sender.timeout     = 2000;
+	NUTS_PASS(nng_atomic_alloc(&sender.state));
+	nng_atomic_set(sender.state, 0);
+	NUTS_PASS(nng_thread_create(&thread, send_while_disconnected, &sender));
+	wait_for_sender(&sender);
+	NUTS_SLEEP(20);
+	NUTS_TRUE(nng_atomic_get(sender.state) == 1);
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	nng_thread_destroy(thread);
+	NUTS_PASS(sender.rv);
+	nng_atomic_free(sender.state);
+
+	nng_aio_wait(server.accept_aio);
+	NUTS_PASS(nng_aio_result(server.accept_aio));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, 2000);
+	read_connect(&server, aio);
+	read_exact(server.stream, aio, buf, sizeof(publish));
+	NUTS_TRUE(memcmp(buf, publish, sizeof(publish)) == 0);
+
 	nng_aio_free(aio);
 	connack_server_close(&server);
 }
@@ -319,7 +369,9 @@ test_qos1_timeout_preserves_queued_send(void)
 	NUTS_ASSERT(nng_aio_busy(unacked));
 
 	// No second CONNACK until A has timed out while B shares its context.
-	nng_aio_set_timeout(queued, 1000);
+	// Keep B's deadline beyond A's remaining timeout so this case verifies
+	// that A's cancellation does not disturb B's own queued send.
+	nng_aio_set_timeout(queued, 5000);
 	nng_aio_set_msg(queued, publish_msg(1, 'B'));
 	nng_send_aio(server.socket, queued);
 	uint64_t deadline = nuts_clock() + 3000;
@@ -358,6 +410,221 @@ done:
 	nng_aio_free(wire);
 }
 
+static void
+test_qos1_offline_send_times_out(void)
+{
+	nng_socket sock;
+	nng_aio   *aio;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, 50);
+	nng_aio_set_msg(aio, publish_msg(1, 'A'));
+	nng_send_aio(sock, aio);
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
+	NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
+	NUTS_CLOSE(sock);
+	nng_aio_free(aio);
+}
+
+static void
+test_offline_send_shared_context_rejects_second(void)
+{
+	nng_socket sock;
+	nng_aio   *first;
+	nng_aio   *second;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_PASS(nng_aio_alloc(&first, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&second, NULL, NULL));
+	nng_aio_set_timeout(first, 5000);
+	nng_aio_set_msg(first, publish_msg(1, 'A'));
+	nng_aio_set_timeout(second, 100);
+	nng_aio_set_msg(second, publish_msg(1, 'B'));
+
+	nng_send_aio(sock, first);
+	NUTS_TRUE(nng_aio_busy(first));
+	nng_send_aio(sock, second);
+	nng_aio_wait(second);
+	NUTS_FAIL(nng_aio_result(second), NNG_EBUSY);
+	NUTS_TRUE(nng_aio_get_msg(second) == NULL);
+	NUTS_TRUE(nng_aio_busy(first));
+
+	NUTS_CLOSE(sock);
+	nng_aio_wait(first);
+	NUTS_FAIL(nng_aio_result(first), NNG_ECLOSED);
+	NUTS_TRUE(nng_aio_get_msg(first) == NULL);
+	nng_aio_free(first);
+	nng_aio_free(second);
+}
+
+static void
+test_offline_send_separate_contexts_timeout(void)
+{
+	nng_socket sock;
+	nng_ctx    ctx[2];
+	nng_aio   *aio[2];
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	for (size_t i = 0; i < 2; i++) {
+		NUTS_PASS(nng_ctx_open(&ctx[i], sock));
+		NUTS_PASS(nng_aio_alloc(&aio[i], NULL, NULL));
+		nng_aio_set_timeout(aio[i], 50);
+		nng_aio_set_msg(aio[i], publish_msg(1, (uint8_t) i));
+		nng_ctx_send(ctx[i], aio[i]);
+	}
+	for (size_t i = 0; i < 2; i++) {
+		nng_aio_wait(aio[i]);
+		NUTS_FAIL(nng_aio_result(aio[i]), NNG_ETIMEDOUT);
+		NUTS_TRUE(nng_aio_get_msg(aio[i]) == NULL);
+		nng_aio_free(aio[i]);
+		nng_ctx_close(ctx[i]);
+	}
+	NUTS_CLOSE(sock);
+}
+
+static void
+test_offline_send_timeout_not_sent_after_connect(void)
+{
+	connack_server server = { .connack = { 0x20, 0x02, 0, 0 } };
+	nng_aio       *stale;
+	nng_aio       *wire;
+	uint8_t        buf[2];
+	nng_iov        iov = { .iov_buf = buf, .iov_len = sizeof(buf) };
+
+	connack_server_open(&server);
+	NUTS_PASS(nng_aio_alloc(&stale, NULL, NULL));
+	nng_aio_set_timeout(stale, 50);
+	nng_aio_set_msg(stale, publish_msg(1, 'S'));
+	nng_send_aio(server.socket, stale);
+	nng_aio_wait(stale);
+	NUTS_FAIL(nng_aio_result(stale), NNG_ETIMEDOUT);
+	NUTS_TRUE(nng_aio_get_msg(stale) == NULL);
+
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	nng_aio_wait(server.accept_aio);
+	NUTS_PASS(nng_aio_result(server.accept_aio));
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(wire, 2000);
+	read_connect(&server, wire);
+
+	/* Reconnect must not replay the timed-out offline PUBLISH. */
+	nng_aio_set_timeout(wire, 100);
+	NUTS_PASS(nng_aio_set_iov(wire, 1, &iov));
+	nng_stream_recv(server.stream, wire);
+	nng_aio_wait(wire);
+	NUTS_FAIL(nng_aio_result(wire), NNG_ETIMEDOUT);
+
+	nng_aio_free(wire);
+	nng_aio_free(stale);
+	connack_server_close(&server);
+}
+
+static void
+test_cached_send_context_close_is_safe(void)
+{
+	connack_server server = { .connack = { 0x20, 0x02, 0, 0 } };
+	nng_ctx        ctx;
+	nng_aio       *aio;
+	nng_aio       *wire;
+	uint8_t        publish[15]; // Header, "out/test", packet ID and 'C'.
+
+	connack_server_open(&server);
+	NUTS_PASS(nng_ctx_open(&ctx, server.socket));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, 2000);
+	nng_aio_set_msg(aio, publish_msg(1, 'C'));
+	nng_ctx_send(ctx, aio);
+	NUTS_TRUE(nng_aio_busy(aio));
+
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	nng_aio_wait(server.accept_aio);
+	NUTS_PASS(nng_aio_result(server.accept_aio));
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(wire, 3000);
+	read_connect(&server, wire);
+	read_exact(server.stream, wire, publish, sizeof(publish));
+	NUTS_ASSERT(publish[0] == 0x32 && publish[14] == 'C');
+
+	/* The cached AIO is now awaiting PUBACK; closing its ctx must not leave
+	 * the timeout callback holding a freed context pointer. */
+	NUTS_PASS(nng_ctx_close(ctx));
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+	NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
+
+	nng_aio_free(wire);
+	nng_aio_free(aio);
+	connack_server_close(&server);
+}
+
+static void
+test_qos0_send_timeout_while_disconnected(void)
+{
+	nng_socket sock;
+	nng_msg   *msg;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	msg = publish_msg(0, 1);
+	NUTS_FAIL(nng_mqtt_client_send_qos0_timeout(sock, msg, 50),
+	    NNG_ETIMEDOUT);
+	nng_mqtt_msg_free_publish_buf(msg);
+	nng_msg_free(msg);
+
+	msg = publish_msg(0, 2);
+	NUTS_FAIL(nng_mqtt_client_send_qos0_timeout(sock, msg, 0),
+	    NNG_ETIMEDOUT);
+	nng_mqtt_msg_free_publish_buf(msg);
+	nng_msg_free(msg);
+	NUTS_CLOSE(sock);
+}
+
+static void
+test_cancel_unack_removes_queued_send(void)
+{
+	nng_socket sock;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_TRUE(nni_mqtt_client_test_cancel_unack(sock));
+	NUTS_CLOSE(sock);
+}
+
+static void
+test_lmq_remove_preserves_order(void)
+{
+	nni_lmq  q;
+	nng_msg *a;
+	nng_msg *b;
+	nng_msg *c;
+	nng_msg *out;
+
+	NUTS_PASS(nng_msg_alloc(&a, 0));
+	NUTS_PASS(nng_msg_alloc(&b, 0));
+	NUTS_PASS(nng_msg_alloc(&c, 0));
+
+	nni_lmq_init(&q, 4);
+	NUTS_PASS(nni_lmq_put(&q, a));
+	nni_msg_clone(b);
+	NUTS_PASS(nni_lmq_put(&q, b));
+	NUTS_PASS(nni_lmq_put(&q, c));
+	nni_msg_clone(b);
+	NUTS_PASS(nni_lmq_put(&q, b));
+
+	NUTS_TRUE(nni_lmq_remove(&q, b) == 2);
+	NUTS_TRUE(nni_lmq_len(&q) == 2);
+	NUTS_PASS(nni_lmq_get(&q, &out));
+	NUTS_TRUE(out == a);
+	nni_msg_free(out);
+	NUTS_PASS(nni_lmq_get(&q, &out));
+	NUTS_TRUE(out == c);
+	nni_msg_free(out);
+	NUTS_TRUE(nni_lmq_empty(&q));
+
+	nni_lmq_fini(&q);
+	nni_msg_free(b);
+}
+
 NUTS_TESTS = {
 	{ "rejected CONNACK fails negotiation",
 	    test_rejected_connack_fails_negotiation },
@@ -366,7 +633,25 @@ NUTS_TESTS = {
 	{ "QoS 0 send wakes on close", test_qos0_send_wakes_on_close },
 	{ "QoS 0 sends in order after connect",
 	    test_qos0_sends_in_order_after_connect },
+	{ "QoS 0 send timeout succeeds after connect",
+	    test_qos0_send_timeout_succeeds_after_connect },
 	{ "QoS 1 timeout preserves an offline queued send",
 	    test_qos1_timeout_preserves_queued_send },
+	{ "QoS 1 offline send times out",
+	    test_qos1_offline_send_times_out },
+	{ "offline send rejects a second send on one context",
+	    test_offline_send_shared_context_rejects_second },
+	{ "offline sends on separate contexts time out",
+	    test_offline_send_separate_contexts_timeout },
+	{ "timed-out offline send is not replayed after connect",
+	    test_offline_send_timeout_not_sent_after_connect },
+	{ "closing ctx after cached send is safe",
+	    test_cached_send_context_close_is_safe },
+	{ "QoS 0 send timeout while disconnected",
+	    test_qos0_send_timeout_while_disconnected },
+	{ "timeout removes a queued unacknowledged send",
+	    test_cancel_unack_removes_queued_send },
+	{ "lmq remove preserves remaining order",
+	    test_lmq_remove_preserves_order },
 	{ NULL, NULL },
 };

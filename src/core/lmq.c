@@ -116,6 +116,35 @@ nni_lmq_get(nni_lmq *lmq, nng_msg **mp)
 	return (0);
 }
 
+size_t
+nni_lmq_remove(nni_lmq *lmq, nng_msg *msg)
+{
+	size_t get;
+	size_t len;
+	size_t write = 0;
+	size_t removed = 0;
+
+	if (lmq == NULL || msg == NULL) {
+		return (0);
+	}
+	get = lmq->lmq_get;
+	len = lmq->lmq_len;
+	for (size_t i = 0; i < len; i++) {
+		nng_msg *item = lmq->lmq_msgs[(get + i) & lmq->lmq_mask];
+
+		if (item == msg) {
+			nni_msg_free(item);
+			removed++;
+			continue;
+		}
+		lmq->lmq_msgs[(get + write) & lmq->lmq_mask] = item;
+		write++;
+	}
+	lmq->lmq_len = write;
+	lmq->lmq_put = (get + write) & lmq->lmq_mask;
+	return (removed);
+}
+
 int
 nni_lmq_resize(nni_lmq *lmq, size_t cap)
 {

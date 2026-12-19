@@ -567,6 +567,13 @@ NNG_DECL int nng_mqttv5_client_open(nng_socket *);
 // Closing the socket wakes waiting senders with NNG_ECLOSED.
 NNG_DECL int nng_mqtt_client_send_qos0(nng_socket, nng_msg *);
 
+// Wait up to timeout milliseconds for the TCP MQTT client's transport to be
+// ready for a QoS 0 PUBLISH. A zero timeout checks readiness without waiting.
+// NNG_DURATION_INFINITE waits until the socket is ready or closed. Ownership
+// and buffer freeing follow nng_mqtt_client_send_qos0().
+NNG_DECL int nng_mqtt_client_send_qos0_timeout(
+    nng_socket, nng_msg *, nng_duration);
+
 // Note that there is a single implicit dialer for the client,
 // and options may be set on the socket to configure dial options.
 // Those options should be set before doing nng_dial().
