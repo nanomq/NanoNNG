@@ -161,6 +161,7 @@ extern int nni_aio_set_iov(nni_aio *, unsigned, const nni_iov *);
 extern void         nni_aio_set_timeout(nni_aio *, nng_duration);
 extern void         nni_aio_set_expire(nni_aio *, nni_time);
 extern nng_duration nni_aio_get_timeout(nni_aio *);
+extern nni_time     nni_aio_get_expire(nni_aio *);
 extern void         nni_aio_get_iov(nni_aio *, unsigned *, nni_iov **);
 extern void         nni_aio_normalize_timeout(nni_aio *, nng_duration);
 extern void         nni_aio_bump_count(nni_aio *, size_t);

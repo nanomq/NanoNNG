@@ -38,5 +38,6 @@ extern int    nni_lmq_get(nni_lmq *lmq, nng_msg **mp);
 extern int    nni_lmq_resize(nni_lmq *, size_t);
 extern bool   nni_lmq_full(nni_lmq *);
 extern bool   nni_lmq_empty(nni_lmq *);
+extern size_t nni_lmq_remove(nni_lmq *, nng_msg *);
 
 #endif // CORE_LMQ_H

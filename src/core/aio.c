@@ -252,6 +252,12 @@ nni_aio_get_timeout(nni_aio *aio)
 	return (aio->a_timeout);
 }
 
+nni_time
+nni_aio_get_expire(nni_aio *aio)
+{
+	return (aio->a_expire);
+}
+
 void
 nni_aio_set_msg(nni_aio *aio, nni_msg *msg)
 {

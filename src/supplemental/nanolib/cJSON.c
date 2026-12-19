@@ -678,6 +678,14 @@ utf16_literal_to_utf8(const unsigned char *const input_pointer,
 		codepoint       = first_code;
 	}
 
+	/*
+	 * cJSON strings are NUL terminated and cannot represent an embedded
+	 * U+0000 code point. Reject it instead of silently truncating later.
+	 */
+	if (codepoint == 0) {
+		goto fail;
+	}
+
 	/* encode as UTF-8
 	 * takes at maximum 4 bytes to encode:
 	 * 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx */
@@ -782,6 +790,10 @@ parse_string(cJSON *const item, parse_buffer *const input_buffer)
 	/* loop through the string literal */
 	while (input_pointer < input_end) {
 		if (*input_pointer != '\\') {
+			/* JSON forbids unescaped control characters. */
+			if (*input_pointer < 0x20) {
+				goto fail;
+			}
 			*output_pointer++ = *input_pointer++;
 		}
 		/* escape sequence */
