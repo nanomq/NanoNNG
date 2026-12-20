@@ -18,6 +18,7 @@
 #include "core/thread.h"
 
 typedef void (*nni_aio_cancel_fn)(nni_aio *, void *, int);
+typedef void (*nni_aio_cancel_cleanup_fn)(void *);
 
 // nni_aio_init initializes an aio object.  The callback is called with
 // the supplied argument when the operation is complete.  If NULL is
@@ -162,9 +163,9 @@ extern void         nni_aio_set_timeout(nni_aio *, nng_duration);
 extern void         nni_aio_set_expire(nni_aio *, nni_time);
 extern nng_duration nni_aio_get_timeout(nni_aio *);
 extern nni_time     nni_aio_get_expire(nni_aio *);
-// nni_aio_wait_cancel waits until an in-progress expiration callback has
-// returned. Callers reusing an AIO must not hold locks required by that
-// callback.
+// nni_aio_wait_cancel waits until an in-progress expiration or cancellation
+// callback has returned. Callers reusing an AIO must not hold locks required
+// by that callback.
 extern void         nni_aio_wait_cancel(nni_aio *);
 extern void         nni_aio_get_iov(nni_aio *, unsigned *, nni_iov **);
 extern void         nni_aio_normalize_timeout(nni_aio *, nng_duration);
@@ -179,6 +180,20 @@ extern void         nni_aio_bump_count(nni_aio *, size_t);
 // error to its caller, or possibly cause an asynchronous error by calling
 // nni_aio_finish_error on this aio.)
 extern int nni_aio_schedule(nni_aio *, nni_aio_cancel_fn, void *);
+// nni_aio_schedule_cleanup arms the timeout and registers a cleanup hook that
+// runs exactly once after natural completion or cancellation. Cleanup runs
+// before the AIO completion task is dispatched.
+extern int nni_aio_schedule_cleanup(
+    nni_aio *, nni_aio_cancel_fn, void *, nni_aio_cancel_cleanup_fn);
+// nni_aio_schedule_cancel registers cancellation and cleanup without arming
+// the timeout. Call nni_aio_arm_timeout when the operation is actually sent.
+extern int nni_aio_schedule_cancel(
+    nni_aio *, nni_aio_cancel_fn, void *, nni_aio_cancel_cleanup_fn);
+extern int nni_aio_arm_timeout(nni_aio *);
+// nni_aio_generation identifies an AIO operation. It increments on every
+// successful or rejected nni_aio_begin, allowing stale callbacks to be
+// ignored.
+extern uint64_t nni_aio_generation(nni_aio *);
 
 extern void nni_sleep_aio(nni_duration, nni_aio *);
 
@@ -235,6 +250,7 @@ struct nng_aio {
 	bool         a_sleep;      // Sleeping with no action
 	bool         a_expire_ok;  // Expire from sleep is ok
 	bool         a_expiring;   // Expiration in progress
+	bool         a_canceling;  // Cancel callback in progress
 	bool         a_use_expire; // Use expire instead of timeout
 	bool         a_abort;      // Abort the operation.
 	nni_task     a_task;
@@ -253,13 +269,15 @@ struct nng_aio {
 	void *a_outputs[4];
 
 	// Provider-use fields.
-	nni_aio_cancel_fn a_cancel_fn;
-	void             *a_cancel_arg;
-	void             *a_prov_data;
-	nni_list_node     a_prov_node; // Linkage on provider list.
-	nni_aio_expire_q *a_expire_q;
-	nni_list_node     a_expire_node; // Expiration node
-	nni_reap_node     a_reap_node;
+	nni_aio_cancel_fn         a_cancel_fn;
+	nni_aio_cancel_cleanup_fn a_cancel_cleanup;
+	void                     *a_cancel_arg;
+	uint64_t                  a_serial;
+	void                     *a_prov_data;
+	nni_list_node             a_prov_node; // Linkage on provider list.
+	nni_aio_expire_q         *a_expire_q;
+	nni_list_node             a_expire_node; // Expiration node
+	nni_reap_node             a_reap_node;
 };
 
 #endif // CORE_AIO_H

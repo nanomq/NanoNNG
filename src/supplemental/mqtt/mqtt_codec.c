@@ -78,12 +78,14 @@ static void destory_suback(nni_mqtt_proto_data *);
 static void destory_unsubscribe(nni_mqtt_proto_data *);
 static void destory_unsuback(nni_mqtt_proto_data *);
 
-static void dup_connect(nni_mqtt_proto_data *, nni_mqtt_proto_data *);
-static void dup_publish(nni_mqtt_proto_data *, nni_mqtt_proto_data *);
-static void dup_subscribe(nni_mqtt_proto_data *, nni_mqtt_proto_data *);
-static void dup_suback(nni_mqtt_proto_data *, nni_mqtt_proto_data *);
-static void dup_unsuback(nni_mqtt_proto_data *, nni_mqtt_proto_data *);
-static void dup_unsubscribe(nni_mqtt_proto_data *, nni_mqtt_proto_data *);
+static int mqtt_buf_dup_checked(mqtt_buf *, const mqtt_buf *);
+static int mqtt_property_dup_checked(property **, const property *);
+static int dup_connect(nni_mqtt_proto_data *, const nni_mqtt_proto_data *);
+static int dup_publish(nni_mqtt_proto_data *, const nni_mqtt_proto_data *);
+static int dup_subscribe(nni_mqtt_proto_data *, const nni_mqtt_proto_data *);
+static int dup_suback(nni_mqtt_proto_data *, const nni_mqtt_proto_data *);
+static int dup_unsuback(nni_mqtt_proto_data *, const nni_mqtt_proto_data *);
+static int dup_unsubscribe(nni_mqtt_proto_data *, const nni_mqtt_proto_data *);
 
 static void mqtt_msg_content_free(nni_mqtt_proto_data *);
 
@@ -458,131 +460,177 @@ nni_mqtt_msg_free(void *self)
 int
 nni_mqtt_msg_dup(void **dest, const void *src)
 {
-	int rv = 0;
-	nni_mqtt_proto_data *mqtt = (nni_mqtt_proto_data *) *dest;
-	nni_mqtt_proto_data *s    = (nni_mqtt_proto_data *) src;
+	const nni_mqtt_proto_data *s = src;
+	nni_mqtt_proto_data       *mqtt;
+	int                        rv;
 
-	mqtt = NNI_ALLOC_STRUCT(mqtt);
-	memcpy(mqtt, (nni_mqtt_proto_data *) src, sizeof(nni_mqtt_proto_data));
+	if (dest == NULL || src == NULL) {
+		return (NNG_EINVAL);
+	}
+	if ((mqtt = NNI_ALLOC_STRUCT(mqtt)) == NULL) {
+		return (NNG_ENOMEM);
+	}
+	memcpy(mqtt, s, sizeof(*mqtt));
 	mqtt->initialized = false;
+	mqtt->is_copied   = false;
+	mqtt->aio         = NULL;
 
 	switch (mqtt->fixed_header.common.packet_type) {
 	case NNG_MQTT_CONNECT:
-		if (mqtt->is_copied) {
-			dup_connect(mqtt, s);
+		memset(&mqtt->var_header.connect.protocol_name, 0,
+		    sizeof(mqtt_buf));
+		mqtt->var_header.connect.properties = NULL;
+		memset(
+		    &mqtt->payload.connect, 0, sizeof(mqtt_connect_payload));
+		mqtt->is_copied = true;
+		if ((rv = dup_connect(mqtt, s)) != 0) {
+			goto fail;
 		}
-		if (s->var_header.connect.properties) {
-			rv += property_dup(&mqtt->var_header.connect.properties,
-			    s->var_header.connect.properties);
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.connect.properties,
+		         s->var_header.connect.properties)) != 0) {
+			goto fail;
 		}
-		if (s->payload.connect.will_properties) {
-			rv += property_dup(&mqtt->var_header.connect.properties,
-			    s->payload.connect.will_properties);
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->payload.connect.will_properties,
+		         s->payload.connect.will_properties)) != 0) {
+			goto fail;
 		}
 		break;
 	case NNG_MQTT_CONNACK:
-		if (s->var_header.connack.properties) {
-			rv += property_dup(&mqtt->var_header.connack.properties,
-			    s->var_header.connack.properties);
+		mqtt->var_header.connack.properties = NULL;
+		mqtt->is_copied                     = true;
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.connack.properties,
+		         s->var_header.connack.properties)) != 0) {
+			goto fail;
 		}
 		break;
 	case NNG_MQTT_PUBLISH:
-		if (mqtt->is_copied) {
-			dup_publish(mqtt, s);
+		memset(
+		    &mqtt->var_header.publish.topic_name, 0, sizeof(mqtt_buf));
+		mqtt->var_header.publish.properties = NULL;
+		memset(
+		    &mqtt->payload.publish, 0, sizeof(mqtt_publish_payload));
+		mqtt->is_copied = true;
+		if ((rv = dup_publish(mqtt, s)) != 0) {
+			goto fail;
 		}
-		if (s->var_header.publish.properties) {
-			rv += property_dup(&mqtt->var_header.publish.properties,
-			    s->var_header.publish.properties);
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.publish.properties,
+		         s->var_header.publish.properties)) != 0) {
+			goto fail;
 		}
 		break;
 	case NNG_MQTT_PUBACK:
-		if (s->var_header.puback.properties) {
-			rv += property_dup(&mqtt->var_header.puback.properties,
-			    s->var_header.puback.properties);
+		mqtt->var_header.puback.properties = NULL;
+		mqtt->is_copied                    = true;
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.puback.properties,
+		         s->var_header.puback.properties)) != 0) {
+			goto fail;
 		}
 		break;
 	case NNG_MQTT_PUBREC:
-		if (s->var_header.pubrec.properties) {
-			rv += property_dup(&mqtt->var_header.pubrec.properties,
-			    s->var_header.pubrec.properties);
+		mqtt->var_header.pubrec.properties = NULL;
+		mqtt->is_copied                    = true;
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.pubrec.properties,
+		         s->var_header.pubrec.properties)) != 0) {
+			goto fail;
 		}
 		break;
 	case NNG_MQTT_PUBREL:
-		if (s->var_header.pubrel.properties) {
-			rv += property_dup(&mqtt->var_header.pubrel.properties,
-			    s->var_header.pubrel.properties);
+		mqtt->var_header.pubrel.properties = NULL;
+		mqtt->is_copied                    = true;
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.pubrel.properties,
+		         s->var_header.pubrel.properties)) != 0) {
+			goto fail;
 		}
 		break;
 	case NNG_MQTT_PUBCOMP:
-		if (s->var_header.pubcomp.properties) {
-			rv += property_dup(&mqtt->var_header.pubcomp.properties,
-			    s->var_header.pubcomp.properties);
+		mqtt->var_header.pubcomp.properties = NULL;
+		mqtt->is_copied                     = true;
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.pubcomp.properties,
+		         s->var_header.pubcomp.properties)) != 0) {
+			goto fail;
 		}
 		break;
 	case NNG_MQTT_SUBSCRIBE:
-		if (mqtt->is_copied) {
-			dup_subscribe(mqtt, s);
-		} else {
-			mqtt->payload.subscribe.topic_arr =
-			    nni_alloc(s->payload.subscribe.topic_count *
-			        sizeof(nni_mqtt_topic_qos));
-			mqtt->payload.subscribe.topic_count =
-			    s->payload.subscribe.topic_count;
-			memcpy(mqtt->payload.subscribe.topic_arr,
-			    s->payload.subscribe.topic_arr,
-			    s->payload.subscribe.topic_count *
-			        sizeof(nni_mqtt_topic_qos));
+		memset(&mqtt->payload.subscribe, 0,
+		    sizeof(mqtt_subscribe_payload));
+		mqtt->var_header.subscribe.properties = NULL;
+		mqtt->is_copied                       = true;
+		if ((rv = dup_subscribe(mqtt, s)) != 0) {
+			goto fail;
 		}
-		if (s->var_header.subscribe.properties) {
-			rv += property_dup(&mqtt->var_header.subscribe.properties,
-			    s->var_header.subscribe.properties);
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.subscribe.properties,
+		         s->var_header.subscribe.properties)) != 0) {
+			goto fail;
 		}
 		break;
 	case NNG_MQTT_SUBACK:
-		dup_suback(mqtt, s);
-		if (s->var_header.suback.properties) {
-			rv += property_dup(&mqtt->var_header.suback.properties,
-			    s->var_header.suback.properties);
+		memset(&mqtt->payload.suback, 0, sizeof(mqtt_suback_payload));
+		mqtt->var_header.suback.properties = NULL;
+		mqtt->is_copied                    = true;
+		if ((rv = dup_suback(mqtt, s)) != 0) {
+			goto fail;
+		}
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.suback.properties,
+		         s->var_header.suback.properties)) != 0) {
+			goto fail;
 		}
 		break;
 	case NNG_MQTT_UNSUBACK:
-		dup_unsuback(mqtt, s);
-		if (s->var_header.unsuback.properties) {
-			rv += property_dup(&mqtt->var_header.unsuback.properties,
-			    s->var_header.unsuback.properties);
+		memset(
+		    &mqtt->payload.unsuback, 0, sizeof(mqtt_unsuback_payload));
+		mqtt->var_header.unsuback.properties = NULL;
+		mqtt->is_copied                      = true;
+		if ((rv = dup_unsuback(mqtt, s)) != 0) {
+			goto fail;
+		}
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.unsuback.properties,
+		         s->var_header.unsuback.properties)) != 0) {
+			goto fail;
 		}
 		break;
 	case NNG_MQTT_UNSUBSCRIBE:
-		if (mqtt->is_copied) {
-			dup_unsubscribe(mqtt, s);
-		} else {
-			mqtt->payload.unsubscribe.topic_arr =
-			    nni_alloc(s->payload.unsubscribe.topic_count *
-			        sizeof(nni_mqtt_topic));
-			mqtt->payload.unsubscribe.topic_count =
-			    s->payload.unsubscribe.topic_count;
-			memcpy(mqtt->payload.unsubscribe.topic_arr,
-			    s->payload.unsubscribe.topic_arr,
-			    s->payload.unsubscribe.topic_count *
-			        sizeof(nni_mqtt_topic));
+		memset(&mqtt->payload.unsubscribe, 0,
+		    sizeof(mqtt_unsubscribe_payload));
+		mqtt->var_header.unsubscribe.properties = NULL;
+		mqtt->is_copied                         = true;
+		if ((rv = dup_unsubscribe(mqtt, s)) != 0) {
+			goto fail;
 		}
-		if (s->var_header.unsubscribe.properties) {
-			rv += property_dup(&mqtt->var_header.unsubscribe.properties,
-			    s->var_header.unsubscribe.properties);
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.unsubscribe.properties,
+		         s->var_header.unsubscribe.properties)) != 0) {
+			goto fail;
 		}
 		break;
 
 	case NNG_MQTT_DISCONNECT:
-		if (mqtt->var_header.disconnect.properties) {
-			rv += property_dup(&mqtt->var_header.disconnect.properties,
-			    s->var_header.disconnect.properties);
+		mqtt->var_header.disconnect.properties = NULL;
+		mqtt->is_copied                        = true;
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.disconnect.properties,
+		         s->var_header.disconnect.properties)) != 0) {
+			goto fail;
 		}
 		break;
 
 	case NNG_MQTT_AUTH:
-		if (s->var_header.auth.properties) {
-			rv += property_dup(&mqtt->var_header.auth.properties,
-			    s->var_header.auth.properties);
+		mqtt->var_header.auth.properties = NULL;
+		mqtt->is_copied                  = true;
+		if ((rv = mqtt_property_dup_checked(
+		         &mqtt->var_header.auth.properties,
+		         s->var_header.auth.properties)) != 0) {
+			goto fail;
 		}
 		break;
 
@@ -592,97 +640,209 @@ nni_mqtt_msg_dup(void **dest, const void *src)
 
 	*dest = mqtt;
 
-	return rv;
+	return (0);
+
+fail:
+	mqtt_msg_content_free(mqtt);
+	NNI_FREE_STRUCT(mqtt);
+	*dest = NULL;
+	return (rv);
 }
 
-static void
-dup_connect(nni_mqtt_proto_data *dest, nni_mqtt_proto_data *src)
+static int
+mqtt_buf_dup_checked(mqtt_buf *dest, const mqtt_buf *src)
 {
-	mqtt_buf_dup(&dest->var_header.connect.protocol_name,
-	    &src->var_header.connect.protocol_name);
-	mqtt_buf_dup(
-	    &dest->payload.connect.client_id, &src->payload.connect.client_id);
-	mqtt_buf_dup(
-	    &dest->payload.connect.user_name, &src->payload.connect.user_name);
-	mqtt_buf_dup(
-	    &dest->payload.connect.password, &src->payload.connect.password);
-	mqtt_buf_dup(&dest->payload.connect.will_topic,
-	    &src->payload.connect.will_topic);
-	mqtt_buf_dup(
-	    &dest->payload.connect.will_msg, &src->payload.connect.will_msg);
-}
-
-static void
-dup_publish(nni_mqtt_proto_data *dest, nni_mqtt_proto_data *src)
-{
-	mqtt_buf_dup(&dest->var_header.publish.topic_name,
-	    &src->var_header.publish.topic_name);
-	mqtt_buf_dup(
-	    &dest->payload.publish.payload, &src->payload.publish.payload);
-}
-
-static void
-dup_subscribe(nni_mqtt_proto_data *dest, nni_mqtt_proto_data *src)
-{
-	dest->payload.subscribe.topic_arr = nni_mqtt_topic_qos_array_create(
-	    src->payload.subscribe.topic_count);
-	dest->payload.subscribe.topic_count =
-	    src->payload.subscribe.topic_count;
-
-	for (size_t i = 0; i < src->payload.subscribe.topic_count; i++) {
-		nni_mqtt_topic_qos_array_set(dest->payload.subscribe.topic_arr,
-		    i, (const char *) src->payload.subscribe.topic_arr[i].topic.buf,
-			src->payload.subscribe.topic_arr[i].topic.length,
-		    src->payload.subscribe.topic_arr[i].qos,
-			src->payload.subscribe.topic_arr[i].nolocal,
-			src->payload.subscribe.topic_arr[i].rap,
-			src->payload.subscribe.topic_arr[i].retain_handling
-			);
+	if (src->length == 0) {
+		return (0);
 	}
+	if (src->buf == NULL) {
+		return (NNG_EINVAL);
+	}
+	if ((dest->buf = nni_alloc(src->length)) == NULL) {
+		return (NNG_ENOMEM);
+	}
+	memcpy(dest->buf, src->buf, src->length);
+	dest->length = src->length;
+	return (0);
 }
 
-static void
-dup_suback(nni_mqtt_proto_data *dest, nni_mqtt_proto_data *src)
+static int
+mqtt_property_dup_checked(property **dest, const property *src)
 {
-	dest->payload.suback.ret_code_arr =
-	    nni_alloc(src->payload.suback.ret_code_count);
-	dest->payload.suback.ret_code_count =
-	    src->payload.suback.ret_code_count;
+	*dest = NULL;
+	if (src == NULL) {
+		return (0);
+	}
+	if (property_dup(dest, src) != 0) {
+		return (NNG_ENOMEM);
+	}
+	return (0);
+}
+
+static int
+dup_connect(nni_mqtt_proto_data *dest, const nni_mqtt_proto_data *src)
+{
+	int rv;
+
+	if ((rv = mqtt_buf_dup_checked(&dest->var_header.connect.protocol_name,
+	         &src->var_header.connect.protocol_name)) != 0) {
+		return (rv);
+	}
+	if ((rv = mqtt_buf_dup_checked(&dest->payload.connect.client_id,
+	         &src->payload.connect.client_id)) != 0) {
+		return (rv);
+	}
+	if ((rv = mqtt_buf_dup_checked(&dest->payload.connect.user_name,
+	         &src->payload.connect.user_name)) != 0) {
+		return (rv);
+	}
+	if ((rv = mqtt_buf_dup_checked(&dest->payload.connect.password,
+	         &src->payload.connect.password)) != 0) {
+		return (rv);
+	}
+	if ((rv = mqtt_buf_dup_checked(&dest->payload.connect.will_topic,
+	         &src->payload.connect.will_topic)) != 0) {
+		return (rv);
+	}
+	return (mqtt_buf_dup_checked(
+	    &dest->payload.connect.will_msg, &src->payload.connect.will_msg));
+}
+
+static int
+dup_publish(nni_mqtt_proto_data *dest, const nni_mqtt_proto_data *src)
+{
+	int rv;
+
+	if ((rv = mqtt_buf_dup_checked(&dest->var_header.publish.topic_name,
+	         &src->var_header.publish.topic_name)) != 0) {
+		return (rv);
+	}
+	return (mqtt_buf_dup_checked(
+	    &dest->payload.publish.payload, &src->payload.publish.payload));
+}
+
+static int
+dup_subscribe(nni_mqtt_proto_data *dest, const nni_mqtt_proto_data *src)
+{
+	uint32_t            n          = src->payload.subscribe.topic_count;
+	mqtt_topic_qos     *src_topics = src->payload.subscribe.topic_arr;
+	nni_mqtt_topic_qos *arr;
+
+	if (n == 0) {
+		return (0);
+	}
+	if (src_topics == NULL) {
+		return (NNG_EINVAL);
+	}
+	if ((arr = NNI_ALLOC_STRUCTS(arr, n)) == NULL) {
+		return (NNG_ENOMEM);
+	}
+	dest->payload.subscribe.topic_arr   = arr;
+	dest->payload.subscribe.topic_count = n;
+
+	for (uint32_t i = 0; i < n; i++) {
+		mqtt_buf *topic = &src_topics[i].topic;
+		uint8_t  *buf;
+
+		if ((buf = nni_alloc((size_t) topic->length + 1)) == NULL) {
+			return (NNG_ENOMEM);
+		}
+		if (topic->length > 0) {
+			if (topic->buf == NULL) {
+				nni_free(buf, (size_t) topic->length + 1);
+				return (NNG_EINVAL);
+			}
+			memcpy(buf, topic->buf, topic->length);
+		}
+		buf[topic->length]     = '\0';
+		arr[i].topic.buf       = buf;
+		arr[i].topic.length    = topic->length;
+		arr[i].qos             = src_topics[i].qos;
+		arr[i].nolocal         = src_topics[i].nolocal;
+		arr[i].rap             = src_topics[i].rap;
+		arr[i].retain_handling = src_topics[i].retain_handling;
+	}
+	return (0);
+}
+
+static int
+dup_suback(nni_mqtt_proto_data *dest, const nni_mqtt_proto_data *src)
+{
+	uint32_t n = src->payload.suback.ret_code_count;
+
+	if (n == 0) {
+		return (0);
+	}
+	if (src->payload.suback.ret_code_arr == NULL) {
+		return (NNG_EINVAL);
+	}
+	if ((dest->payload.suback.ret_code_arr = nni_alloc(n)) == NULL) {
+		return (NNG_ENOMEM);
+	}
+	dest->payload.suback.ret_code_count = n;
 	memcpy(dest->payload.suback.ret_code_arr,
-	    src->payload.suback.ret_code_arr,
-	    src->payload.suback.ret_code_count);
+	    src->payload.suback.ret_code_arr, n);
+	return (0);
 }
 
-static void
-dup_unsuback(nni_mqtt_proto_data *dest, nni_mqtt_proto_data *src)
+static int
+dup_unsuback(nni_mqtt_proto_data *dest, const nni_mqtt_proto_data *src)
 {
-	if (src->payload.unsuback.ret_code_count > 0) {
-		dest->payload.unsuback.ret_code_arr =
-		    nni_alloc(src->payload.unsuback.ret_code_count);
-		dest->payload.unsuback.ret_code_count =
-		    src->payload.unsuback.ret_code_count;
-		memcpy(dest->payload.unsuback.ret_code_arr,
-		    src->payload.unsuback.ret_code_arr,
-		    src->payload.unsuback.ret_code_count);
-	} else {
-		dest->payload.unsuback.ret_code_arr = NULL;
+	uint32_t n = src->payload.unsuback.ret_code_count;
+
+	if (n == 0) {
+		return (0);
 	}
+	if (src->payload.unsuback.ret_code_arr == NULL) {
+		return (NNG_EINVAL);
+	}
+	if ((dest->payload.unsuback.ret_code_arr = nni_alloc(n)) == NULL) {
+		return (NNG_ENOMEM);
+	}
+	dest->payload.unsuback.ret_code_count = n;
+	memcpy(dest->payload.unsuback.ret_code_arr,
+	    src->payload.unsuback.ret_code_arr, n);
+	return (0);
 }
 
-static void
-dup_unsubscribe(nni_mqtt_proto_data *dest, nni_mqtt_proto_data *src)
+static int
+dup_unsubscribe(nni_mqtt_proto_data *dest, const nni_mqtt_proto_data *src)
 {
-	dest->payload.unsubscribe.topic_arr =
-	    nni_mqtt_topic_array_create(src->payload.unsubscribe.topic_count);
-	dest->payload.unsubscribe.topic_count =
-	    src->payload.unsubscribe.topic_count;
+	uint32_t        n          = src->payload.unsubscribe.topic_count;
+	mqtt_buf       *src_topics = src->payload.unsubscribe.topic_arr;
+	nni_mqtt_topic *arr;
 
-	for (size_t i = 0; i < src->payload.unsubscribe.topic_count; i++) {
-		nni_mqtt_topic_array_set(dest->payload.unsubscribe.topic_arr,
-		    i,
-		    (const char *) src->payload.unsubscribe.topic_arr[i].buf,
-		    src->payload.unsubscribe.topic_arr[i].length);
+	if (n == 0) {
+		return (0);
 	}
+	if (src_topics == NULL) {
+		return (NNG_EINVAL);
+	}
+	if ((arr = NNI_ALLOC_STRUCTS(arr, n)) == NULL) {
+		return (NNG_ENOMEM);
+	}
+	dest->payload.unsubscribe.topic_arr   = arr;
+	dest->payload.unsubscribe.topic_count = n;
+
+	for (uint32_t i = 0; i < n; i++) {
+		mqtt_buf *topic = &src_topics[i];
+		uint8_t  *buf;
+
+		if ((buf = nni_alloc((size_t) topic->length + 1)) == NULL) {
+			return (NNG_ENOMEM);
+		}
+		if (topic->length > 0) {
+			if (topic->buf == NULL) {
+				nni_free(buf, (size_t) topic->length + 1);
+				return (NNG_EINVAL);
+			}
+			memcpy(buf, topic->buf, topic->length);
+		}
+		buf[topic->length] = '\0';
+		arr[i].buf         = buf;
+		arr[i].length      = topic->length;
+	}
+	return (0);
 }
 
 static void
@@ -3965,63 +4125,84 @@ mqtt_property_get(property *prop, uint8_t prop_id)
 	return NULL;
 }
 
+static int
+property_item_dup(property *dst, const property *src)
+{
+	property_type_enum type = property_get_value_type(src->id);
+	int                rv;
+
+	dst->id          = src->id;
+	dst->data.p_type = type;
+	switch (type) {
+	case U8:
+		dst->data.p_value.u8 = src->data.p_value.u8;
+		break;
+	case U16:
+		dst->data.p_value.u16 = src->data.p_value.u16;
+		break;
+	case U32:
+		dst->data.p_value.u32 = src->data.p_value.u32;
+		break;
+	case VARINT:
+		dst->data.p_value.varint = src->data.p_value.varint;
+		break;
+	case BINARY:
+		dst->data.is_copy = true;
+		return (mqtt_buf_dup_checked(
+		    &dst->data.p_value.binary, &src->data.p_value.binary));
+	case STR:
+		dst->data.is_copy = true;
+		return (mqtt_buf_dup_checked(
+		    &dst->data.p_value.str, &src->data.p_value.str));
+	case STR_PAIR:
+		dst->data.is_copy = true;
+		if ((rv = mqtt_buf_dup_checked(&dst->data.p_value.strpair.key,
+		         &src->data.p_value.strpair.key)) != 0) {
+			return (rv);
+		}
+		return (mqtt_buf_dup_checked(&dst->data.p_value.strpair.value,
+		    &src->data.p_value.strpair.value));
+	default:
+		dst->data         = src->data;
+		dst->data.is_copy = false;
+		break;
+	}
+	return (0);
+}
+
 int
 property_dup(property **dup, const property *src)
 {
-	property *item = NULL;
-	if (src == NULL) {
-		return -1;
-	}
-	property *list = property_alloc();
-	property *tail = list;
+	property *list;
+	property *tail;
 
-	for (property *p = src->next; p != NULL; p = p->next) {
-		property_type_enum type = property_get_value_type(p->id);
-		switch (type) {
-		case U8:
-			item =
-			    property_set_value_u8(p->id, p->data.p_value.u8);
-			break;
-		case U16:
-			item =
-			    property_set_value_u16(p->id, p->data.p_value.u16);
-			break;
-		case U32:
-			item =
-			    property_set_value_u32(p->id, p->data.p_value.u32);
-			break;
-		case VARINT:
-			item = property_set_value_varint(
-			    p->id, p->data.p_value.varint);
-			break;
-		case BINARY:
-			item = property_set_value_binary(p->id,
-			    p->data.p_value.binary.buf,
-			    p->data.p_value.binary.length, true);
-			break;
-		case STR:
-			item = property_set_value_str(p->id,
-			    (const char *) p->data.p_value.str.buf,
-			    p->data.p_value.str.length, true);
-			break;
-		case STR_PAIR:
-			item = property_set_value_strpair(p->id,
-			    (const char *) p->data.p_value.strpair.key.buf,
-			    p->data.p_value.strpair.key.length,
-			    (const char *) p->data.p_value.strpair.value.buf,
-			    p->data.p_value.strpair.value.length, true);
-			break;
-		default:
-			break;
+	if ((dup == NULL) || (src == NULL)) {
+		return (-1);
+	}
+	if ((list = property_alloc()) == NULL) {
+		*dup = NULL;
+		return (NNG_ENOMEM);
+	}
+	tail = list;
+
+	for (const property *p = src->next; p != NULL; p = p->next) {
+		property *item = property_alloc();
+		if (item == NULL) {
+			property_free(list);
+			*dup = NULL;
+			return (NNG_ENOMEM);
 		}
-		if (item) {
-			tail->next = item;
-			tail = item;
+		if (property_item_dup(item, p) != 0) {
+			property_free(item);
+			property_free(list);
+			*dup = NULL;
+			return (NNG_ENOMEM);
 		}
-		item = NULL;
+		tail->next = item;
+		tail       = item;
 	}
 	*dup = list;
-	return 0;
+	return (0);
 }
 
 void

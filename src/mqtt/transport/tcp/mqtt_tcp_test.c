@@ -494,6 +494,62 @@ test_qos2_handshake_completes_on_pubcomp(void)
 }
 
 static void
+test_close_fails_all_unacked_sends(void)
+{
+	connack_server server = { .connack = { 0x20, 0x02, 0, 0 } };
+	nng_aio       *aio[3];
+	nng_aio       *wire;
+	uint8_t        publish[15];
+
+	connack_server_open(&server);
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	nng_aio_wait(server.accept_aio);
+	NUTS_PASS(nng_aio_result(server.accept_aio));
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(wire, 3000);
+	read_connect(&server, wire);
+
+	for (uint8_t i = 0; i < 3; i++) {
+		NUTS_PASS(nng_aio_alloc(&aio[i], NULL, NULL));
+		nng_aio_set_timeout(aio[i], 3000);
+		nng_aio_set_msg(aio[i], publish_msg(1, (uint8_t) ('A' + i)));
+		nng_send_aio(server.socket, aio[i]);
+		read_exact(server.stream, wire, publish, sizeof(publish));
+		NUTS_TRUE(publish[14] == (uint8_t) ('A' + i));
+	}
+
+	NUTS_CLOSE(server.socket);
+	for (uint8_t i = 0; i < 3; i++) {
+		nng_aio_wait(aio[i]);
+		NUTS_FAIL(nng_aio_result(aio[i]), NNG_ECLOSED);
+		nng_msg *msg = nng_aio_get_msg(aio[i]);
+		NUTS_ASSERT(msg != NULL);
+		uint32_t payload_len = 0;
+		uint8_t *payload =
+		    nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+		NUTS_ASSERT(payload != NULL);
+		NUTS_TRUE(
+		    payload_len == 1 && payload[0] == (uint8_t) ('A' + i));
+		nng_aio_set_msg(aio[i], NULL);
+		nng_msg_free(msg);
+		nng_aio_free(aio[i]);
+	}
+
+	(void) nng_dialer_close(server.dialer);
+	nng_aio_wait(server.send_aio);
+	NUTS_PASS(nng_aio_result(server.send_aio));
+	nng_stream_listener_close(server.listener);
+	if (server.stream != NULL) {
+		nng_stream_close(server.stream);
+		nng_stream_free(server.stream);
+	}
+	nng_stream_listener_free(server.listener);
+	nng_aio_free(server.send_aio);
+	nng_aio_free(server.accept_aio);
+	nng_aio_free(wire);
+}
+
+static void
 test_offline_send_shared_context_rejects_second(void)
 {
 	nng_socket sock;
@@ -772,6 +828,53 @@ test_bridge_queue_delays_offline_send_timeout(void)
 	connack_server_close(&server);
 }
 
+static void
+test_bridge_queue_can_be_canceled_while_disconnected(void)
+{
+	nng_socket sock;
+	nng_aio   *aio;
+	nng_msg   *msg;
+	int        bridge_queue;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, 80);
+	nng_aio_set_input(aio, 0, &bridge_queue);
+	nng_aio_set_msg(aio, publish_msg(1, 'C'));
+	nng_send_aio(sock, aio);
+	NUTS_SLEEP(150);
+	NUTS_TRUE(nng_aio_busy(aio));
+
+	nng_aio_cancel(aio);
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+	msg = nng_aio_get_msg(aio);
+	NUTS_ASSERT(msg != NULL);
+	nng_aio_set_msg(aio, NULL);
+	nng_msg_free(msg);
+	nng_aio_free(aio);
+
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, 50);
+	nng_aio_set_input(aio, 0, &bridge_queue);
+	nng_aio_set_msg(aio, publish_msg(1, 'D'));
+	nng_send_aio(sock, aio);
+	NUTS_SLEEP(100);
+	NUTS_TRUE(nng_aio_busy(aio));
+
+	nng_aio_stop(aio);
+	NUTS_TRUE(!nng_aio_busy(aio));
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+	msg = nng_aio_get_msg(aio);
+	NUTS_ASSERT(msg != NULL);
+	nng_aio_set_msg(aio, NULL);
+	nng_msg_free(msg);
+	nng_aio_free(aio);
+
+	NUTS_CLOSE(sock);
+}
+
 #ifdef NNG_HAVE_MQTT_BROKER
 static void
 test_bridge_config_delays_offline_send_timeout(void)
@@ -831,6 +934,14 @@ test_bridge_lmq_cache_preserves_message_refs(void)
 	nng_msg_free(msg);
 	NUTS_TRUE(nng_lmq_len(lmq) == 1);
 	NUTS_PASS(nng_lmq_get(lmq, &msg));
+	uint32_t    topic_len   = 0;
+	uint32_t    payload_len = 0;
+	const char *topic = nng_mqtt_msg_get_publish_topic(msg, &topic_len);
+	uint8_t *payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_ASSERT(topic != NULL && payload != NULL);
+	NUTS_TRUE(topic_len == strlen("out/test") &&
+	    memcmp(topic, "out/test", topic_len) == 0);
+	NUTS_TRUE(payload_len == 1 && payload[0] == 'B');
 	nng_msg_free(msg);
 
 	NUTS_CLOSE(sock);
@@ -877,6 +988,65 @@ wait_hook_entered(test_hook_gate *gate)
 		NUTS_SLEEP(1);
 	}
 	NUTS_TRUE(nng_atomic_get(gate->entered) == 1);
+}
+
+typedef struct {
+	nng_socket      sock;
+	nng_atomic_int *done;
+} close_socket_ctx;
+
+static void
+close_socket_thread(void *arg)
+{
+	close_socket_ctx *ctx = arg;
+
+	nng_close(ctx->sock);
+	nng_atomic_set(ctx->done, 1);
+}
+
+typedef struct {
+	nng_aio        *aio;
+	nng_atomic_int *done;
+} cancel_aio_ctx;
+
+static void
+cancel_aio_thread(void *arg)
+{
+	cancel_aio_ctx *ctx = arg;
+
+	nng_aio_cancel(ctx->aio);
+	nng_aio_wait(ctx->aio);
+	nng_atomic_set(ctx->done, 1);
+}
+
+typedef struct {
+	test_hook_gate *gate;
+	nng_atomic_int *calls;
+} client_callback_state;
+
+static void
+free_wait_callback(nng_mqtt_client *client, nng_msg *msg, void *arg)
+{
+	client_callback_state *state = arg;
+
+	NNI_ARG_UNUSED(client);
+	NNI_ARG_UNUSED(msg);
+	nng_atomic_set(state->calls, nng_atomic_get(state->calls) + 1);
+	test_blocking_hook(state->gate);
+}
+
+typedef struct {
+	nng_mqtt_client *client;
+	nng_atomic_int  *done;
+} free_client_ctx;
+
+static void
+free_client_thread(void *arg)
+{
+	free_client_ctx *ctx = arg;
+
+	nng_mqtt_client_free(ctx->client, true);
+	nng_atomic_set(ctx->done, 1);
 }
 
 static void
@@ -1060,6 +1230,138 @@ test_expired_cancel_blocks_aio_reuse(void)
 	connack_server_close(&server);
 }
 
+static void
+test_mqtt_client_free_waits_for_send_callback(void)
+{
+	nng_socket         sock;
+	nng_mqtt_client   *client;
+	nng_mqtt_topic_qos subscription = {
+		.qos   = 1,
+		.topic = { .buf = (uint8_t *) "out/test",
+		    .length     = strlen("out/test") },
+	};
+	test_hook_gate        gate;
+	client_callback_state cb_state;
+	free_client_ctx       free_ctx;
+	nng_thread           *thread;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	memset(&gate, 0, sizeof(gate));
+	NUTS_PASS(nng_atomic_alloc(&gate.entered));
+	NUTS_PASS(nng_atomic_alloc(&gate.release));
+	NUTS_PASS(nng_atomic_alloc(&gate.done));
+	NUTS_PASS(nng_atomic_alloc(&cb_state.calls));
+	NUTS_PASS(nng_atomic_alloc(&free_ctx.done));
+	nng_atomic_set(gate.entered, 0);
+	nng_atomic_set(gate.release, 0);
+	nng_atomic_set(gate.done, 0);
+	nng_atomic_set(cb_state.calls, 0);
+	nng_atomic_set(free_ctx.done, 0);
+
+	client = nng_mqtt_client_alloc(sock, free_wait_callback, true);
+	NUTS_ASSERT(client != NULL);
+	cb_state.gate = &gate;
+	client->obj   = &cb_state;
+	nng_aio_set_timeout(client->send_aio, 50);
+	NUTS_TRUE(
+	    nng_mqtt_subscribe_async(client, &subscription, 1, NULL) == 0);
+
+	/* Timeout must notify the caller once instead of retrying forever. */
+	wait_hook_entered(&gate);
+	NUTS_TRUE(nng_atomic_get(cb_state.calls) == 1);
+
+	free_ctx.client = client;
+	NUTS_PASS(nng_thread_create(&thread, free_client_thread, &free_ctx));
+	NUTS_SLEEP(80);
+	/* Free must wait for the active callback before reclaiming client. */
+	NUTS_TRUE(nng_atomic_get(free_ctx.done) == 0);
+
+	nng_atomic_set(gate.release, 1);
+	nng_thread_destroy(thread);
+	NUTS_TRUE(nng_atomic_get(free_ctx.done) == 1);
+	NUTS_SLEEP(50);
+	NUTS_TRUE(nng_atomic_get(cb_state.calls) == 1);
+
+	NUTS_CLOSE(sock);
+	nng_atomic_free(gate.entered);
+	nng_atomic_free(gate.release);
+	nng_atomic_free(gate.done);
+	nng_atomic_free(cb_state.calls);
+	nng_atomic_free(free_ctx.done);
+}
+
+static void
+test_cancel_callback_keeps_socket_alive(void)
+{
+	nng_socket       sock;
+	nng_aio         *aio;
+	nng_msg         *msg;
+	test_hook_gate   gate;
+	cancel_aio_ctx   cancel_ctx;
+	close_socket_ctx close_ctx;
+	nng_thread      *cancel_thread;
+	nng_thread      *close_thread;
+	uint32_t         payload_len = 0;
+	int              rv;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	memset(&gate, 0, sizeof(gate));
+	NUTS_PASS(nng_atomic_alloc(&gate.entered));
+	NUTS_PASS(nng_atomic_alloc(&gate.release));
+	NUTS_PASS(nng_atomic_alloc(&gate.done));
+	NUTS_PASS(nng_atomic_alloc(&cancel_ctx.done));
+	NUTS_PASS(nng_atomic_alloc(&close_ctx.done));
+	nng_atomic_set(gate.entered, 0);
+	nng_atomic_set(gate.release, 0);
+	nng_atomic_set(gate.done, 0);
+	nng_atomic_set(cancel_ctx.done, 0);
+	nng_atomic_set(close_ctx.done, 0);
+
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, 5000);
+	nng_aio_set_msg(aio, publish_msg(1, 'S'));
+	nng_send_aio(sock, aio);
+	NUTS_TRUE(nng_aio_busy(aio));
+
+	nni_mqtt_client_test_set_cancel_hook(test_blocking_hook, &gate);
+	cancel_ctx.aio = aio;
+	NUTS_PASS(
+	    nng_thread_create(&cancel_thread, cancel_aio_thread, &cancel_ctx));
+	wait_hook_entered(&gate);
+
+	close_ctx.sock = sock;
+	NUTS_PASS(
+	    nng_thread_create(&close_thread, close_socket_thread, &close_ctx));
+	NUTS_SLEEP(80);
+	/* The cancellation operation holds a socket reference. */
+	NUTS_TRUE(nng_atomic_get(close_ctx.done) == 0);
+
+	nng_atomic_set(gate.release, 1);
+	nng_thread_destroy(cancel_thread);
+	nng_thread_destroy(close_thread);
+	nni_mqtt_client_test_set_cancel_hook(NULL, NULL);
+
+	NUTS_TRUE(nng_atomic_get(cancel_ctx.done) == 1);
+	NUTS_TRUE(nng_atomic_get(close_ctx.done) == 1);
+	NUTS_TRUE(!nng_aio_busy(aio));
+	rv = nng_aio_result(aio);
+	NUTS_TRUE(rv == NNG_ECANCELED || rv == NNG_ECLOSED);
+	msg = nng_aio_get_msg(aio);
+	NUTS_ASSERT(msg != NULL);
+	uint8_t *payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_ASSERT(payload != NULL);
+	NUTS_TRUE(payload_len == 1 && payload[0] == 'S');
+	nng_aio_set_msg(aio, NULL);
+	nng_msg_free(msg);
+	nng_aio_free(aio);
+
+	nng_atomic_free(gate.entered);
+	nng_atomic_free(gate.release);
+	nng_atomic_free(gate.done);
+	nng_atomic_free(cancel_ctx.done);
+	nng_atomic_free(close_ctx.done);
+}
+
 NUTS_TESTS = {
 	{ "rejected CONNACK fails negotiation",
 	    test_rejected_connack_fails_negotiation },
@@ -1076,6 +1378,8 @@ NUTS_TESTS = {
 	    test_qos_offline_send_times_out },
 	{ "QoS 2 handshake completes on PUBCOMP",
 	    test_qos2_handshake_completes_on_pubcomp },
+	{ "closing socket fails all unacked sends",
+	    test_close_fails_all_unacked_sends },
 	{ "offline send rejects a second send on one context",
 	    test_offline_send_shared_context_rejects_second },
 	{ "offline sends on separate contexts time out",
@@ -1096,6 +1400,8 @@ NUTS_TESTS = {
 	    test_mqtt_disconnect_failure_does_not_double_free },
 	{ "bridge queue delays offline send timeout",
 	    test_bridge_queue_delays_offline_send_timeout },
+	{ "bridge queue can be canceled while disconnected",
+	    test_bridge_queue_can_be_canceled_while_disconnected },
 #ifdef NNG_HAVE_MQTT_BROKER
 	{ "bridge config delays offline send timeout",
 	    test_bridge_config_delays_offline_send_timeout },
@@ -1106,5 +1412,9 @@ NUTS_TESTS = {
 	    test_qos0_timeout_wakes_all_waiters },
 	{ "expired cancel blocks AIO reuse",
 	    test_expired_cancel_blocks_aio_reuse },
+	{ "client free waits for send callback",
+	    test_mqtt_client_free_waits_for_send_callback },
+	{ "cancel callback keeps socket alive",
+	    test_cancel_callback_keeps_socket_alive },
 	{ NULL, NULL },
 };

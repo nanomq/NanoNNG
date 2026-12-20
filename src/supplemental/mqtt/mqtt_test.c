@@ -70,6 +70,19 @@ test_dup(void)
 	NUTS_TRUE(memcmp(nng_msg_body(msg), nng_msg_body(msg2),
 	              nng_msg_len(msg)) == 0);
 
+	uint32_t            topic_count1 = 0;
+	uint32_t            topic_count2 = 0;
+	nng_mqtt_topic_qos *topics1 =
+	    nng_mqtt_msg_get_subscribe_topics(msg, &topic_count1);
+	nng_mqtt_topic_qos *topics2 =
+	    nng_mqtt_msg_get_subscribe_topics(msg2, &topic_count2);
+	NUTS_TRUE(topic_count1 == 2 && topic_count2 == 2);
+	NUTS_ASSERT(topics1 != NULL && topics2 != NULL);
+	NUTS_TRUE(topics1->topic.buf != topics2->topic.buf);
+	memset(topics1[0].topic.buf, 'X', topics1[0].topic.length);
+	NUTS_TRUE(memcmp(topics2[0].topic.buf, "/nanomq/mqtt/msg/0",
+	              strlen("/nanomq/mqtt/msg/0")) == 0);
+
 	nng_msg_free(msg2);
 	nng_msg_free(msg);
 }
@@ -169,6 +182,79 @@ test_dup_publish(void)
 
 	nng_msg_free(msg);
 	nng_msg_free(msg2);
+}
+
+void
+test_dup_publish_independent(void)
+{
+	nng_msg    *msg;
+	nng_msg    *msg2;
+	property   *props;
+	property   *user_prop;
+	uint32_t    topic_len1;
+	uint32_t    topic_len2;
+	uint32_t    payload_len1;
+	uint32_t    payload_len2;
+	const char *topic1;
+	const char *topic2;
+	uint8_t    *payload1;
+	uint8_t    *payload2;
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PUBLISH);
+	nng_mqtt_msg_set_publish_qos(msg, 1);
+	NUTS_PASS(nng_mqtt_msg_set_publish_topic(msg, "t/orig"));
+	NUTS_PASS(nng_mqtt_msg_set_publish_payload(
+	    msg, (uint8_t *) "payload", (uint32_t) strlen("payload")));
+	props     = mqtt_property_alloc();
+	user_prop = mqtt_property_set_value_strpair(
+	    USER_PROPERTY, "k", 1, "v", 1, true);
+	mqtt_property_append(props, user_prop);
+	nng_mqtt_msg_set_publish_property(msg, props);
+	NUTS_PASS(nng_mqttv5_msg_encode(msg));
+
+	NUTS_PASS(nng_msg_dup(&msg2, msg));
+
+	topic1   = nng_mqtt_msg_get_publish_topic(msg, &topic_len1);
+	topic2   = nng_mqtt_msg_get_publish_topic(msg2, &topic_len2);
+	payload1 = nng_mqtt_msg_get_publish_payload(msg, &payload_len1);
+	payload2 = nng_mqtt_msg_get_publish_payload(msg2, &payload_len2);
+	property *props2 = nng_mqtt_msg_get_publish_property(msg2);
+
+	NUTS_ASSERT(topic1 != NULL && topic2 != NULL);
+	NUTS_ASSERT(payload1 != NULL && payload2 != NULL);
+	NUTS_TRUE(topic_len1 == 6 && topic_len2 == 6);
+	NUTS_TRUE(payload_len1 == 7 && payload_len2 == 7);
+	NUTS_TRUE(topic1 != topic2);
+	NUTS_TRUE(payload1 != payload2);
+	NUTS_ASSERT(props2 != NULL && props != props2);
+
+	property *user_prop2 = NULL;
+	for (property *p = props2->next; p != NULL; p = p->next) {
+		if (p->id == USER_PROPERTY) {
+			user_prop2 = p;
+			break;
+		}
+	}
+	NUTS_ASSERT(user_prop2 != NULL);
+	NUTS_TRUE(user_prop != user_prop2);
+	NUTS_TRUE(user_prop2->data.p_value.strpair.key.length == 1);
+	NUTS_TRUE(user_prop2->data.p_value.strpair.value.length == 1);
+	NUTS_TRUE(user_prop2->data.p_value.strpair.key.buf[0] == 'k');
+	NUTS_TRUE(user_prop2->data.p_value.strpair.value.buf[0] == 'v');
+
+	/* Mutating the source must not affect the duplicated protocol data. */
+	((uint8_t *) topic1)[0]                      = 'X';
+	payload1[0]                                  = 'X';
+	user_prop->data.p_value.strpair.key.buf[0]   = 'X';
+	user_prop->data.p_value.strpair.value.buf[0] = 'X';
+	NUTS_TRUE(topic2[0] == 't');
+	NUTS_TRUE(payload2[0] == 'p');
+	NUTS_TRUE(user_prop2->data.p_value.strpair.key.buf[0] == 'k');
+	NUTS_TRUE(user_prop2->data.p_value.strpair.value.buf[0] == 'v');
+
+	nng_msg_free(msg2);
+	nng_msg_free(msg);
 }
 
 void
@@ -1596,6 +1682,8 @@ TEST_LIST = {
 	{ "dup unsub message", test_dup_unsub },
 	{ "dup suback message", test_dup_suback },
 	{ "dup publish message", test_dup_publish },
+	{ "dup publish protocol data is independent",
+	    test_dup_publish_independent },
 	{ "encode connect", test_encode_connect },
 	{ "encode connect v5", test_encode_connect_v5 },
 	{ "encode conack", test_encode_connack },

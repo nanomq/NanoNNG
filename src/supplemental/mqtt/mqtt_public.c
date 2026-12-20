@@ -845,23 +845,20 @@ nng_mqtt_client_send_cb(void* arg)
 	nng_msg *        msg    = nng_aio_get_msg(aio);
 	nng_aio_set_msg(aio, NULL);
 	if (rv != 0) {
-		if (msg != NULL && rv != NNG_ECLOSED &&
-		    nni_mqtt_msg_get_packet_type(msg) == NNG_MQTT_SUBSCRIBE) {
-			nng_aio_set_msg(client->send_aio, msg);
-			log_info("resend subscribe msg again!");
-			nng_send_aio(client->sock, client->send_aio);
-			return;
-		}
 		if (msg != NULL) {
 			nng_msg_free(msg);
 		}
 		log_warn("bridge send failed rv%d %s", rv, nng_strerror(rv));
-		client->cb(client, NULL, client->obj);
+		if (client->cb != NULL) {
+			client->cb(client, NULL, client->obj);
+		}
 		return;
 	}
 	if (msg == NULL) {
 		log_warn("bridge send failed rv%d %s", rv, nng_strerror(rv));
-		client->cb(client, NULL, client->obj);
+		if (client->cb != NULL) {
+			client->cb(client, NULL, client->obj);
+		}
 		return;
 	}
 
@@ -869,7 +866,9 @@ nng_mqtt_client_send_cb(void* arg)
 		nng_aio_set_msg(client->send_aio, tmsg);
 		nng_send_aio(client->sock, client->send_aio);
 	}
-	client->cb(client, msg, client->obj);
+	if (client->cb != NULL) {
+		client->cb(client, msg, client->obj);
+	}
 	return;
 }
 
@@ -883,7 +882,12 @@ nng_mqtt_client_send_cb(void* arg)
 nng_mqtt_client *
 nng_mqtt_client_alloc(nng_socket sock, nng_mqtt_send_cb cb, bool is_async)
 {
-	nng_mqtt_client *client = NNI_ALLOC_STRUCT(client);
+	nng_mqtt_client *client;
+	int              rv;
+
+	if ((client = NNI_ALLOC_STRUCT(client)) == NULL) {
+		return (NULL);
+	}
 	client->sock            = sock;
 	client->async           = is_async;
 	client->cb              = NULL;
@@ -895,10 +899,15 @@ nng_mqtt_client_alloc(nng_socket sock, nng_mqtt_send_cb cb, bool is_async)
 	}
 	if (is_async) {
 		// replace nng_mqtt_client_send_cb for lmq
-		nng_aio_alloc(&client->send_aio, nng_mqtt_client_send_cb, client);
-		if ((client->msgq = nng_alloc(sizeof(nni_lmq))) == NULL) {
+		if ((rv = nng_aio_alloc(&client->send_aio,
+		         nng_mqtt_client_send_cb, client)) != 0) {
 			NNI_FREE_STRUCT(client);
-			return NULL;
+			return (NULL);
+		}
+		if ((client->msgq = nng_alloc(sizeof(nni_lmq))) == NULL) {
+			nng_aio_free(client->send_aio);
+			NNI_FREE_STRUCT(client);
+			return (NULL);
 		}
 		nni_lmq_init((nni_lmq *)client->msgq, NNG_MAX_SEND_LMQ);
 	}
@@ -917,7 +926,11 @@ void nng_mqtt_client_free(nng_mqtt_client *client, bool is_async)
 		return;
 	}
 	if (is_async) {
-		nni_aio_close(client->send_aio);
+		/*
+		 * Wait for the active send callback before reclaiming any
+		 * message left on the AIO; otherwise both paths can free it.
+		 */
+		nng_aio_stop(client->send_aio);
 		nng_msg *msg = nng_aio_get_msg(client->send_aio);
 		if (msg != NULL) {
 			nng_aio_set_msg(client->send_aio, NULL);

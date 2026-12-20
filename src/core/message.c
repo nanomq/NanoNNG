@@ -462,7 +462,7 @@ nni_msg_dup(nni_msg **dup, const nni_msg *src)
 		    &m->m_proto_data, src->m_proto_data);
 		if (rv != 0) {
 			nni_msg_free(m);
-			return (NNG_ENOMEM);
+			return (rv);
 		}
 		m->m_proto_ops = src->m_proto_ops;
 	}
