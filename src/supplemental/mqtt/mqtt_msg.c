@@ -477,9 +477,22 @@ nni_mqtt_msg_set_subscribe_topics(
     nni_msg *msg, nni_mqtt_topic_qos *topics, uint32_t topic_count)
 {
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	nni_mqtt_topic_qos  *old_topics =
-	    proto_data->payload.subscribe.topic_arr;
+	nni_mqtt_topic_qos  *new_topics =
+	    nni_mqtt_topic_qos_array_create(topic_count);
 
+	if (new_topics == NULL && topic_count > 0) {
+		log_warn("failed to allocate subscribe topics");
+		return;
+	}
+	for (size_t i = 0; i < topic_count; i++) {
+		nni_mqtt_topic_qos_array_set(new_topics, i,
+		    (const char *) topics[i].topic.buf, topics[i].topic.length,
+		    topics[i].qos, topics[i].nolocal, topics[i].rap,
+		    topics[i].retain_handling);
+	}
+
+	nni_mqtt_topic_qos *old_topics =
+	    proto_data->payload.subscribe.topic_arr;
 	if (old_topics != NULL) {
 		if (proto_data->is_copied) {
 			nni_mqtt_topic_qos_array_free(old_topics,
@@ -488,21 +501,10 @@ nni_mqtt_msg_set_subscribe_topics(
 			NNI_FREE_STRUCTS(old_topics,
 			    proto_data->payload.subscribe.topic_count);
 		}
-		proto_data->payload.subscribe.topic_arr   = NULL;
-		proto_data->payload.subscribe.topic_count = 0;
 	}
-
-	proto_data->payload.subscribe.topic_arr =
-	    nni_mqtt_topic_qos_array_create(topic_count);
+	proto_data->payload.subscribe.topic_arr   = new_topics;
 	proto_data->payload.subscribe.topic_count = topic_count;
-
-	for (size_t i = 0; i < topic_count; i++) {
-		nni_mqtt_topic_qos_array_set(
-		    proto_data->payload.subscribe.topic_arr, i,
-		    (const char *) topics[i].topic.buf, topics[i].topic.length, topics[i].qos,
-			topics[i].nolocal, topics[i].rap, topics[i].retain_handling);
-	}
-	proto_data->is_copied = true;
+	proto_data->is_copied                     = true;
 }
 
 nni_mqtt_topic_qos *
@@ -593,8 +595,18 @@ nni_mqtt_msg_set_unsubscribe_topics(
     nni_msg *msg, nni_mqtt_topic *topics, uint32_t topic_count)
 {
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	nni_mqtt_topic *old_topics = proto_data->payload.unsubscribe.topic_arr;
+	nni_mqtt_topic *new_topics = nni_mqtt_topic_array_create(topic_count);
 
+	if (new_topics == NULL && topic_count > 0) {
+		log_warn("failed to allocate unsubscribe topics");
+		return;
+	}
+	for (size_t i = 0; i < topic_count; i++) {
+		nni_mqtt_topic_array_set(new_topics, i,
+		    (const char *) topics[i].buf, topics[i].length);
+	}
+
+	nni_mqtt_topic *old_topics = proto_data->payload.unsubscribe.topic_arr;
 	if (old_topics != NULL) {
 		if (proto_data->is_copied) {
 			nni_mqtt_topic_array_free(old_topics,
@@ -603,20 +615,10 @@ nni_mqtt_msg_set_unsubscribe_topics(
 			NNI_FREE_STRUCTS(old_topics,
 			    proto_data->payload.unsubscribe.topic_count);
 		}
-		proto_data->payload.unsubscribe.topic_arr   = NULL;
-		proto_data->payload.unsubscribe.topic_count = 0;
 	}
-
-	proto_data->payload.unsubscribe.topic_arr =
-	    nni_mqtt_topic_array_create(topic_count);
+	proto_data->payload.unsubscribe.topic_arr   = new_topics;
 	proto_data->payload.unsubscribe.topic_count = topic_count;
-
-	for (size_t i = 0; i < topic_count; i++) {
-		nni_mqtt_topic_array_set(
-		    proto_data->payload.unsubscribe.topic_arr, i,
-		    (const char *) topics[i].buf, topics[i].length);
-	}
-	proto_data->is_copied = true;
+	proto_data->is_copied                       = true;
 }
 
 nni_mqtt_topic *

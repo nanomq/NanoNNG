@@ -1235,6 +1235,55 @@ test_modify_decoded_connect(void)
 }
 
 void
+test_reuse_topic_arrays(void)
+{
+	nng_msg           *msg;
+	nng_mqtt_topic_qos qos_topics[] = {
+		{ .qos     = 0,
+		    .topic = { .buf = (uint8_t *) "/nanomq/mqtt/0",
+		        .length     = strlen("/nanomq/mqtt/0") } },
+		{ .qos     = 1,
+		    .topic = { .buf = (uint8_t *) "/nanomq/mqtt/1",
+		        .length     = strlen("/nanomq/mqtt/1") } },
+	};
+	nng_mqtt_topic topics[] = {
+		{ .buf      = (uint8_t *) "/nanomq/mqtt/0",
+		    .length = strlen("/nanomq/mqtt/0") },
+		{ .buf      = (uint8_t *) "/nanomq/mqtt/1",
+		    .length = strlen("/nanomq/mqtt/1") },
+	};
+	nng_mqtt_topic_qos *current_qos;
+	nng_mqtt_topic     *current_topics;
+	uint32_t            count;
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
+	nng_mqtt_msg_set_subscribe_topics(msg, qos_topics, 2);
+	current_qos = nng_mqtt_msg_get_subscribe_topics(msg, &count);
+	NUTS_TRUE(count == 2 && current_qos != NULL);
+	current_qos[0].qos = 2;
+	nng_mqtt_msg_set_subscribe_topics(msg, current_qos, count);
+	current_qos = nng_mqtt_msg_get_subscribe_topics(msg, &count);
+	NUTS_TRUE(count == 2 && current_qos != NULL);
+	NUTS_TRUE(current_qos[0].qos == 2);
+	NUTS_TRUE(memcmp(current_qos[0].topic.buf, "/nanomq/mqtt/0",
+	              current_qos[0].topic.length) == 0);
+	nng_msg_free(msg);
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_UNSUBSCRIBE);
+	nng_mqtt_msg_set_unsubscribe_topics(msg, topics, 2);
+	current_topics = nng_mqtt_msg_get_unsubscribe_topics(msg, &count);
+	NUTS_TRUE(count == 2 && current_topics != NULL);
+	nng_mqtt_msg_set_unsubscribe_topics(msg, current_topics, count);
+	current_topics = nng_mqtt_msg_get_unsubscribe_topics(msg, &count);
+	NUTS_TRUE(count == 2 && current_topics != NULL);
+	NUTS_TRUE(memcmp(current_topics[0].buf, "/nanomq/mqtt/0",
+	              current_topics[0].length) == 0);
+	nng_msg_free(msg);
+}
+
+void
 test_decode_puback(void)
 {
 	nng_msg *msg;
@@ -1796,6 +1845,7 @@ TEST_LIST = {
 	{ "decode publish", test_decode_publish },
 	{ "modify decoded publish", test_modify_decoded_publish },
 	{ "modify decoded connect", test_modify_decoded_connect },
+	{ "reuse topic arrays", test_reuse_topic_arrays },
 	{ "decode puback", test_decode_puback },
 	{ "decode puback v5", test_decode_puback_v5 },
 	{ "decode unsubscribe", test_decode_unsubscribe },
