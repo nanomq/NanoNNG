@@ -10,6 +10,19 @@ static nni_proto_msg_ops proto_msg_ops = {
 	.msg_dup = nni_mqtt_msg_dup
 };
 
+static int
+mqtt_buf_clone(mqtt_buf *dest, const mqtt_buf *src)
+{
+	memset(dest, 0, sizeof(*dest));
+	if (src->length == 0) {
+		return (0);
+	}
+	if (src->buf == NULL) {
+		return (NNG_EINVAL);
+	}
+	return (mqtt_buf_create(dest, src->buf, src->length));
+}
+
 // set default conn param in case User ignores it.
 void
 nni_proto_data_init(nni_mqtt_proto_data *proto_data)
@@ -215,16 +228,30 @@ nni_mqtt_msg_get_publish_dup(nni_msg *msg)
 int
 nni_mqtt_msg_set_publish_topic(nni_msg *msg, const char *topic)
 {
-	int rv;
+	int                  rv;
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	if (proto_data->is_copied == true)
-		mqtt_buf_free(&proto_data->var_header.publish.topic_name);
-	rv = mqtt_buf_create(&proto_data->var_header.publish.topic_name,
-	    (uint8_t *) topic, (uint32_t) strlen(topic));
-	if (rv == 0) {
-		proto_data->is_copied = true;
+	mqtt_buf             topic_buf  = { 0 };
+	mqtt_buf             payload    = { 0 };
+
+	rv = mqtt_buf_create(
+	    &topic_buf, (uint8_t *) topic, (uint32_t) strlen(topic));
+	if (rv != 0) {
+		return (rv);
 	}
-	return rv;
+	if (!proto_data->is_copied) {
+		if ((rv = mqtt_buf_clone(&payload,
+		         &proto_data->payload.publish.payload)) != 0) {
+			mqtt_buf_free(&topic_buf);
+			return (rv);
+		}
+		proto_data->payload.publish.payload       = payload;
+		proto_data->var_header.publish.topic_name = topic_buf;
+		proto_data->is_copied                     = true;
+		return (0);
+	}
+	mqtt_buf_free(&proto_data->var_header.publish.topic_name);
+	proto_data->var_header.publish.topic_name = topic_buf;
+	return (0);
 }
 
 // only for internal use
@@ -271,16 +298,30 @@ int
 nni_mqtt_msg_set_publish_payload(nni_msg *msg, uint8_t *payload, uint32_t len)
 {
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
+	mqtt_buf             payload_buf = { 0 };
+	mqtt_buf             topic       = { 0 };
+	int                  rv;
+
 	if (proto_data == NULL)
 		return -1;
-	if (proto_data->is_copied == true)
-		mqtt_buf_free(&proto_data->payload.publish.payload);
-	int rv = mqtt_buf_create(
-	    &proto_data->payload.publish.payload, payload, (uint32_t) len);
-	if (rv == 0) {
-		proto_data->is_copied = true;
+	if ((rv = mqtt_buf_create(&payload_buf, payload, (uint32_t) len)) !=
+	    0) {
+		return (rv);
 	}
-	return rv;
+	if (!proto_data->is_copied) {
+		if ((rv = mqtt_buf_clone(&topic,
+		         &proto_data->var_header.publish.topic_name)) != 0) {
+			mqtt_buf_free(&payload_buf);
+			return (rv);
+		}
+		proto_data->var_header.publish.topic_name = topic;
+		proto_data->payload.publish.payload       = payload_buf;
+		proto_data->is_copied                     = true;
+		return (0);
+	}
+	mqtt_buf_free(&proto_data->payload.publish.payload);
+	proto_data->payload.publish.payload = payload_buf;
+	return (0);
 }
 
 uint8_t *
@@ -767,26 +808,86 @@ nni_mqtt_msg_get_connect_keep_alive(nni_msg *msg)
 	return proto_data->var_header.connect.keep_alive;
 }
 
+static void
+mqtt_connect_owned_free(mqtt_buf *protocol_name, mqtt_connect_payload *payload)
+{
+	mqtt_buf_free(protocol_name);
+	mqtt_buf_free(&payload->client_id);
+	mqtt_buf_free(&payload->will_topic);
+	mqtt_buf_free(&payload->will_msg);
+	mqtt_buf_free(&payload->user_name);
+	mqtt_buf_free(&payload->password);
+}
+
+static int
+mqtt_connect_materialize(nni_mqtt_proto_data *proto_data)
+{
+	mqtt_buf             protocol_name = { 0 };
+	mqtt_connect_payload payload       = { 0 };
+	int                  rv;
+
+	if (proto_data->is_copied) {
+		return (0);
+	}
+	if (((rv = mqtt_buf_clone(&protocol_name,
+	          &proto_data->var_header.connect.protocol_name)) != 0) ||
+	    ((rv = mqtt_buf_clone(&payload.client_id,
+	          &proto_data->payload.connect.client_id)) != 0) ||
+	    ((rv = mqtt_buf_clone(&payload.will_topic,
+	          &proto_data->payload.connect.will_topic)) != 0) ||
+	    ((rv = mqtt_buf_clone(&payload.will_msg,
+	          &proto_data->payload.connect.will_msg)) != 0) ||
+	    ((rv = mqtt_buf_clone(&payload.user_name,
+	          &proto_data->payload.connect.user_name)) != 0) ||
+	    ((rv = mqtt_buf_clone(&payload.password,
+	          &proto_data->payload.connect.password)) != 0)) {
+		mqtt_connect_owned_free(&protocol_name, &payload);
+		return (rv);
+	}
+	proto_data->var_header.connect.protocol_name = protocol_name;
+	proto_data->payload.connect.client_id        = payload.client_id;
+	proto_data->payload.connect.will_topic       = payload.will_topic;
+	proto_data->payload.connect.will_msg         = payload.will_msg;
+	proto_data->payload.connect.user_name        = payload.user_name;
+	proto_data->payload.connect.password         = payload.password;
+	proto_data->is_copied                        = true;
+	return (0);
+}
+
+static void
+mqtt_connect_replace_buf(
+    nni_msg *msg, mqtt_buf *field, const uint8_t *buf, uint32_t len)
+{
+	nni_mqtt_proto_data *proto_data  = nni_msg_get_proto_data(msg);
+	mqtt_buf             replacement = { 0 };
+	int                  rv;
+
+	if ((rv = mqtt_buf_create(&replacement, buf, len)) != 0) {
+		return;
+	}
+	if ((rv = mqtt_connect_materialize(proto_data)) != 0) {
+		mqtt_buf_free(&replacement);
+		log_warn("failed to copy CONNECT protocol data: %d", rv);
+		return;
+	}
+	mqtt_buf_free(field);
+	*field = replacement;
+}
+
 void
 nni_mqtt_msg_set_connect_client_id(nni_msg *msg, const char *client_id)
 {
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	if (mqtt_buf_create(&proto_data->payload.connect.client_id,
-	        (const uint8_t *) client_id,
-	        (uint32_t) strlen(client_id)) == 0) {
-		proto_data->is_copied = true;
-	}
+	mqtt_connect_replace_buf(msg, &proto_data->payload.connect.client_id,
+	    (const uint8_t *) client_id, (uint32_t) strlen(client_id));
 }
 
 void
 nni_mqtt_msg_set_connect_will_topic(nni_msg *msg, const char *will_topic)
 {
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	if (mqtt_buf_create(&proto_data->payload.connect.will_topic,
-	        (const uint8_t *) will_topic,
-	        (uint32_t) strlen(will_topic)) == 0) {
-		proto_data->is_copied = true;
-	}
+	mqtt_connect_replace_buf(msg, &proto_data->payload.connect.will_topic,
+	    (const uint8_t *) will_topic, (uint32_t) strlen(will_topic));
 }
 
 void
@@ -794,32 +895,24 @@ nni_mqtt_msg_set_connect_will_msg(
     nni_msg *msg, uint8_t *will_msg, uint32_t len)
 {
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	if (mqtt_buf_create(&proto_data->payload.connect.will_msg,
-	        (const uint8_t *) will_msg, len) == 0) {
-		proto_data->is_copied = true;
-	}
+	mqtt_connect_replace_buf(msg, &proto_data->payload.connect.will_msg,
+	    (const uint8_t *) will_msg, len);
 }
 
 void
 nni_mqtt_msg_set_connect_user_name(nni_msg *msg, const char *user_name)
 {
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	if (mqtt_buf_create(&proto_data->payload.connect.user_name,
-	        (const uint8_t *) user_name,
-	        (uint32_t) strlen(user_name)) == 0) {
-		proto_data->is_copied = true;
-	}
+	mqtt_connect_replace_buf(msg, &proto_data->payload.connect.user_name,
+	    (const uint8_t *) user_name, (uint32_t) strlen(user_name));
 }
 
 void
 nni_mqtt_msg_set_connect_password(nni_msg *msg, const char *password)
 {
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	if (mqtt_buf_create(&proto_data->payload.connect.password,
-	        (const uint8_t *) password,
-	        (uint32_t) strlen(password)) == 0) {
-		proto_data->is_copied = true;
-	}
+	mqtt_connect_replace_buf(msg, &proto_data->payload.connect.password,
+	    (const uint8_t *) password, (uint32_t) strlen(password));
 }
 
 const char *

@@ -280,7 +280,7 @@ typedef struct mqtt_msg_t {
 	                         jump the point where the actual data starts */
 	bool is_decoded : 1; /* message is obtained from decoded or encoded */
 	// is_copied is for bridging(if true needs free)
-	bool is_copied : 1;  /* indicates string or array members are copied */
+	bool is_copied : 1;   /* all string/array members are owned */
 	bool initialized : 1; /* message is decoded or encoded*/
 	bool sub_retain : 1; /* retain message coming from sub action or from bridging channel */
 } mqtt_msg;

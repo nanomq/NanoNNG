@@ -1154,6 +1154,87 @@ test_decode_publish(void)
 }
 
 void
+test_modify_decoded_publish(void)
+{
+	nng_msg    *msg;
+	uint8_t    *payload;
+	const char *topic;
+	uint32_t    topic_len;
+	uint32_t    payload_len;
+	uint8_t     publish[] = {
+		0x30, 0x0d, 0x00, 0x04, 't', 'e', 's', 't', 'p', 'a', 'y',
+		'l', 'o', 'a', 'd'
+	};
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_msg_header_append(msg, publish, 2);
+	nng_msg_append(msg, publish + 2, sizeof(publish) - 2);
+	NUTS_PASS(nng_mqtt_msg_decode(msg));
+
+	topic   = nng_mqtt_msg_get_publish_topic(msg, &topic_len);
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_TRUE(topic_len == 4 && memcmp(topic, "test", 4) == 0);
+	NUTS_TRUE(payload_len == 7 && memcmp(payload, "payload", 7) == 0);
+
+	/* Setting topic must copy the still-borrowed payload before freeing
+	 * decoded message storage. */
+	NUTS_PASS(nng_mqtt_msg_set_publish_topic(msg, "new/topic"));
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_TRUE(payload_len == 7 && memcmp(payload, "payload", 7) == 0);
+
+	NUTS_PASS(
+	    nng_mqtt_msg_set_publish_payload(msg, (uint8_t *) "next", 4));
+	topic   = nng_mqtt_msg_get_publish_topic(msg, &topic_len);
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_TRUE(topic_len == 9 && memcmp(topic, "new/topic", 9) == 0);
+	NUTS_TRUE(payload_len == 4 && memcmp(payload, "next", 4) == 0);
+	nng_msg_free(msg);
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_msg_header_append(msg, publish, 2);
+	nng_msg_append(msg, publish + 2, sizeof(publish) - 2);
+	NUTS_PASS(nng_mqtt_msg_decode(msg));
+	NUTS_PASS(nng_mqtt_msg_set_publish_payload(msg, (uint8_t *) "new", 3));
+	topic = nng_mqtt_msg_get_publish_topic(msg, &topic_len);
+	NUTS_TRUE(topic_len == 4 && memcmp(topic, "test", 4) == 0);
+	nng_msg_free(msg);
+}
+
+void
+test_modify_decoded_connect(void)
+{
+	nng_msg *msg;
+	uint8_t  connect[] = {
+		0x10, 0x15, 0x00, 0x04, 'M', 'Q', 'T', 'T', 0x04, 0xc2,
+		0x00, 0x3c, 0x00, 0x03, 'c', 'i', 'd', 0x00, 0x01, 'u',
+		0x00, 0x01, 'p'
+	};
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_msg_header_append(msg, connect, 2);
+	nng_msg_append(msg, connect + 2, sizeof(connect) - 2);
+	NUTS_PASS(nng_mqtt_msg_decode(msg));
+
+	NUTS_TRUE(
+	    memcmp(nng_mqtt_msg_get_connect_client_id(msg), "cid", 3) == 0);
+	NUTS_TRUE(
+	    memcmp(nng_mqtt_msg_get_connect_user_name(msg), "u", 1) == 0);
+	NUTS_TRUE(memcmp(nng_mqtt_msg_get_connect_password(msg), "p", 1) == 0);
+
+	nng_mqtt_msg_set_connect_client_id(msg, "new-client");
+	NUTS_TRUE(memcmp(nng_mqtt_msg_get_connect_client_id(msg), "new-client",
+	              10) == 0);
+	NUTS_TRUE(
+	    memcmp(nng_mqtt_msg_get_connect_user_name(msg), "u", 1) == 0);
+	NUTS_TRUE(memcmp(nng_mqtt_msg_get_connect_password(msg), "p", 1) == 0);
+
+	nng_mqtt_msg_set_connect_user_name(msg, "user2");
+	NUTS_TRUE(
+	    memcmp(nng_mqtt_msg_get_connect_user_name(msg), "user2", 5) == 0);
+	nng_msg_free(msg);
+}
+
+void
 test_decode_puback(void)
 {
 	nng_msg *msg;
@@ -1713,6 +1794,8 @@ TEST_LIST = {
 	{ "decode subscribe v5", test_decode_subscribe_v5 },
 	{ "decode suback", test_decode_suback },
 	{ "decode publish", test_decode_publish },
+	{ "modify decoded publish", test_modify_decoded_publish },
+	{ "modify decoded connect", test_modify_decoded_connect },
 	{ "decode puback", test_decode_puback },
 	{ "decode puback v5", test_decode_puback_v5 },
 	{ "decode unsubscribe", test_decode_unsubscribe },

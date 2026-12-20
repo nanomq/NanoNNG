@@ -614,6 +614,31 @@ test_offline_send_separate_contexts_timeout(void)
 }
 
 static void
+test_close_socket_with_offline_ctx_send(void)
+{
+	nng_socket sock;
+	nng_ctx    ctx;
+	nng_aio   *aio;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_PASS(nng_ctx_open(&ctx, sock));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, NNG_DURATION_INFINITE);
+	nng_aio_set_msg(aio, publish_msg(1, 'C'));
+
+	nng_ctx_send(ctx, aio);
+	NUTS_TRUE(nng_aio_busy(aio));
+
+	NUTS_PASS(nng_close(sock));
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECLOSED);
+	NUTS_ASSERT(nng_aio_get_msg(aio) != NULL);
+	nng_msg_free(nng_aio_get_msg(aio));
+	nng_aio_set_msg(aio, NULL);
+	nng_aio_free(aio);
+}
+
+static void
 test_offline_send_timeout_not_sent_after_connect(void)
 {
 	connack_server server = { .connack = { 0x20, 0x02, 0, 0 } };
@@ -1505,6 +1530,8 @@ NUTS_TESTS = {
 	    test_offline_send_shared_context_rejects_second },
 	{ "offline sends on separate contexts time out",
 	    test_offline_send_separate_contexts_timeout },
+	{ "close socket with offline ctx send",
+	    test_close_socket_with_offline_ctx_send },
 	{ "timed-out offline send is not replayed after connect",
 	    test_offline_send_timeout_not_sent_after_connect },
 	{ "closing ctx after cached send is safe",
