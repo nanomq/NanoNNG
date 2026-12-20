@@ -844,21 +844,25 @@ nng_mqtt_client_send_cb(void* arg)
 
 	nng_msg *        msg    = nng_aio_get_msg(aio);
 	nng_aio_set_msg(aio, NULL);
-	if (msg == NULL || rv == NNG_ECLOSED) {
-		log_warn("bridge send failed rv%d %s", rv, nng_strerror(rv));
-		client->cb(client, NULL, client->obj);
-		return;
-	}
-	// NNG_ECLOSED represents actively close of sock/pipe
-	// which shall not trigger a resend.
-	// actually only NNG_ECANCELED/NNG_EAGAIN should?
-	if (rv != 0 && rv != NNG_ECLOSED) {
-		if (msg != NULL && nni_mqtt_msg_get_packet_type(msg) == NNG_MQTT_SUBSCRIBE) {
+	if (rv != 0) {
+		if (msg != NULL && rv != NNG_ECLOSED &&
+		    nni_mqtt_msg_get_packet_type(msg) == NNG_MQTT_SUBSCRIBE) {
 			nng_aio_set_msg(client->send_aio, msg);
 			log_info("resend subscribe msg again!");
 			nng_send_aio(client->sock, client->send_aio);
 			return;
 		}
+		if (msg != NULL) {
+			nng_msg_free(msg);
+		}
+		log_warn("bridge send failed rv%d %s", rv, nng_strerror(rv));
+		client->cb(client, NULL, client->obj);
+		return;
+	}
+	if (msg == NULL) {
+		log_warn("bridge send failed rv%d %s", rv, nng_strerror(rv));
+		client->cb(client, NULL, client->obj);
+		return;
 	}
 
 	if (nni_lmq_get(lmq, &tmsg) == 0) {
@@ -909,15 +913,21 @@ nng_mqtt_client_alloc(nng_socket sock, nng_mqtt_send_cb cb, bool is_async)
  */
 void nng_mqtt_client_free(nng_mqtt_client *client, bool is_async)
 {
-	nni_aio_close(client->send_aio);
-	if (client) {
-		if (is_async) {
-			nng_aio_free(client->send_aio);
-			nni_lmq_fini((nni_lmq *) client->msgq);
-			nng_free(client->msgq, sizeof(nni_lmq));
-		}
-		NNI_FREE_STRUCT(client);
+	if (client == NULL) {
+		return;
 	}
+	if (is_async) {
+		nni_aio_close(client->send_aio);
+		nng_msg *msg = nng_aio_get_msg(client->send_aio);
+		if (msg != NULL) {
+			nng_aio_set_msg(client->send_aio, NULL);
+			nng_msg_free(msg);
+		}
+		nng_aio_free(client->send_aio);
+		nni_lmq_fini((nni_lmq *) client->msgq);
+		nng_free(client->msgq, sizeof(nni_lmq));
+	}
+	NNI_FREE_STRUCT(client);
 	return;
 }
 
@@ -975,12 +985,10 @@ nng_mqtt_unsubscribe(nng_socket sock, nng_mqtt_topic *sbs, size_t count, propert
 	nng_aio_wait(aio);
 
 	rv = nng_aio_result(aio);
-	if (rv != 0) {
-	} else {
-		nng_msg *msg = nng_aio_get_msg(aio);
-		if (msg) {
-			nng_msg_free(msg);
-		}
+	nng_msg *msg = nng_aio_get_msg(aio);
+	if (msg != NULL) {
+		nng_aio_set_msg(aio, NULL);
+		nng_msg_free(msg);
 	}
 
 	nng_aio_free(aio);
@@ -1006,7 +1014,10 @@ nng_mqtt_subscribe(nng_socket sock, nng_mqtt_topic_qos *sbs, uint32_t count, pro
 		nng_mqtt_msg_set_subscribe_property(submsg, pl);
 	}
 
-	nng_aio_alloc(&aio, NULL, NULL);
+	if ((rv = nng_aio_alloc(&aio, NULL, NULL)) != 0) {
+		nng_msg_free(submsg);
+		return rv;
+	}
 	nng_aio_set_timeout(aio, 5000);
 
 	nng_aio_set_msg(aio, submsg);
@@ -1014,18 +1025,22 @@ nng_mqtt_subscribe(nng_socket sock, nng_mqtt_topic_qos *sbs, uint32_t count, pro
 	nng_aio_wait(aio);
 
 	rv  = nng_aio_result(aio);
-	if (rv != 0)
-		return (NNG_ECLOSED);	// connection shall be closed this time
 	msg = nng_aio_get_msg(aio);
-	if (msg) {
+	if (rv == 0 && msg != NULL) {
 		uint8_t *code = nng_mqtt_msg_get_suback_return_codes(msg, &count);
 		log_info("bridge: subscribe aio result %d", rv);
 		for (uint32_t i=0; i<count; ++i) {
 			log_info("bridge: suback code %d ", *(code + i));
 		}
+	}
+	if (msg != NULL) {
+		nng_aio_set_msg(aio, NULL);
 		nng_msg_free(msg);
 	}
 	nng_aio_free(aio);
+	if (rv != 0) {
+		return (NNG_ECLOSED); // connection shall be closed this time
+	}
 
 	return rv;
 }

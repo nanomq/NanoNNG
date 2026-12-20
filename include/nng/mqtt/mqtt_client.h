@@ -569,8 +569,9 @@ NNG_DECL int nng_mqtt_client_send_qos0(nng_socket, nng_msg *);
 
 // Wait up to timeout milliseconds for the TCP MQTT client's transport to be
 // ready for a QoS 0 PUBLISH. A zero timeout checks readiness without waiting.
-// NNG_DURATION_INFINITE waits until the socket is ready or closed. Ownership
-// and buffer freeing follow nng_mqtt_client_send_qos0().
+// NNG_DURATION_INFINITE waits until the socket is ready or closed. Other
+// negative values, including NNG_DURATION_DEFAULT, are rejected with
+// NNG_EINVAL. Ownership and buffer freeing follow nng_mqtt_client_send_qos0().
 NNG_DECL int nng_mqtt_client_send_qos0_timeout(
     nng_socket, nng_msg *, nng_duration);
 

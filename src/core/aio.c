@@ -259,6 +259,18 @@ nni_aio_get_expire(nni_aio *aio)
 }
 
 void
+nni_aio_wait_cancel(nni_aio *aio)
+{
+	nni_aio_expire_q *eq = aio->a_expire_q;
+
+	nni_mtx_lock(&eq->eq_mtx);
+	while (aio->a_expiring) {
+		nni_cv_wait(&eq->eq_cv);
+	}
+	nni_mtx_unlock(&eq->eq_mtx);
+}
+
+void
 nni_aio_set_msg(nni_aio *aio, nni_msg *msg)
 {
 	aio->a_msg = msg;
@@ -663,8 +675,8 @@ nni_aio_expire_loop(void *arg)
 				nni_mtx_lock(mtx);
 			}
 			aio->a_expiring = false;
+			nni_cv_wake(cv);
 		}
-		nni_cv_wake(cv);
 
 		if (now < q->eq_next) {
 			nni_cv_until(cv, q->eq_next);
