@@ -1175,8 +1175,15 @@ nni_mqtt_qos_db_set_client_offline_msg_batch(
 	for (size_t i = 0; i < lmq_len; i++) {
 		nni_msg *msg;
 		if (nni_lmq_get(lmq, &msg) == 0) {
-			size_t   len  = 0;
-			uint8_t *blob = nni_mqtt_msg_serialize(msg, &len, proto_ver);
+			/* Raw transport acknowledgements have no MQTT
+			 * protocol data and must not enter the cache. */
+			if (nni_msg_get_proto_data(msg) == NULL) {
+				nni_msg_free(msg);
+				continue;
+			}
+			size_t   len = 0;
+			uint8_t *blob =
+			    nni_mqtt_msg_serialize(msg, &len, proto_ver);
 			if (!blob) {
 				printf("nni_mqtt_msg_serialize failed\n");
 				nni_msg_free(msg);

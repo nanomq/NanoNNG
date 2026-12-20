@@ -559,6 +559,11 @@ NNG_DECL void      mqtt_property_append(property *prop_list, property *last);
 NNG_DECL int nng_mqtt_client_open(nng_socket *);
 NNG_DECL int nng_mqttv5_client_open(nng_socket *);
 
+// MQTT client sends complete successfully when the message is accepted by the
+// connection or by an enabled offline cache. On failure, the message remains
+// attached to the AIO so the caller can retry it or take ownership for
+// cleanup.
+
 // Wait for the TCP MQTT client's transport to be ready for a QoS 0 PUBLISH.
 // Use a message from nng_mqtt_msg_alloc(). Success transfers ownership to
 // the transport. On error the caller owns the message. When discarding a

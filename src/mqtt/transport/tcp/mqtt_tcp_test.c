@@ -16,6 +16,9 @@
 #include <nng/supplemental/util/platform.h>
 
 #include "core/nng_impl.h"
+#if defined(NNG_SUPP_SQLITE)
+#include "supplemental/mqtt/mqtt_qos_db.h"
+#endif
 
 #include <nuts.h>
 
@@ -24,6 +27,8 @@
 extern bool nni_mqtt_client_test_cancel_unack(nng_socket);
 extern bool nni_mqtt_client_test_subscribe_when_pipe_busy(nng_socket);
 extern bool nni_mqtt_client_test_queue_empty(nng_mqtt_client *);
+extern bool nni_mqtt_client_test_untrack_transport_ack(nng_socket);
+extern bool nni_mqtt_client_test_evicts_tracked_send(nng_socket);
 extern void nni_mqtt_client_test_set_cancel_hook(nni_cb, void *);
 extern void nni_mqtt_client_test_set_pipe_ready_hook(nni_cb, void *);
 
@@ -759,6 +764,26 @@ test_busy_pipe_queues_subscribe(void)
 }
 
 static void
+test_transport_ack_without_proto_data(void)
+{
+	nng_socket sock;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_TRUE(nni_mqtt_client_test_untrack_transport_ack(sock));
+	NUTS_CLOSE(sock);
+}
+
+static void
+test_full_pipe_queue_evicts_tracked_send(void)
+{
+	nng_socket sock;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_TRUE(nni_mqtt_client_test_evicts_tracked_send(sock));
+	NUTS_CLOSE(sock);
+}
+
+static void
 test_lmq_remove_preserves_order(void)
 {
 	nni_lmq  q;
@@ -941,13 +966,21 @@ test_bridge_config_delays_offline_send_timeout(void)
 }
 
 static void
-test_bridge_lmq_cache_preserves_message_refs(void)
+test_bridge_lmq_cache_ownership(void)
 {
-	nng_socket sock;
-	nng_lmq   *lmq;
-	nng_aio   *first;
-	nng_aio   *second;
-	nng_msg   *msg;
+	nng_socket  sock;
+	nng_socket  reject_sock;
+	nng_lmq    *lmq;
+	nng_lmq    *reject_lmq;
+	nng_lmq    *retry_lmq;
+	nng_aio    *first;
+	nng_aio    *second;
+	nng_aio    *retry;
+	nng_msg    *msg;
+	uint32_t    topic_len   = 0;
+	uint32_t    payload_len = 0;
+	const char *topic;
+	uint8_t    *payload;
 
 	NUTS_PASS(nng_mqtt_client_open(&sock));
 	NUTS_PASS(nng_lmq_alloc(&lmq, 4));
@@ -959,22 +992,20 @@ test_bridge_lmq_cache_preserves_message_refs(void)
 	nng_send_aio(sock, first);
 	NUTS_TRUE(nng_aio_busy(first));
 
+	/* The second send uses the offline bridge queue while the context's
+	 * first send is pending. Acceptance completes successfully and
+	 * transfers ownership to the queue. */
 	nng_aio_set_timeout(second, 1000);
 	nng_aio_set_input(second, 0, lmq);
 	nng_aio_set_msg(second, publish_msg(1, 'B'));
 	nng_send_aio(sock, second);
 	nng_aio_wait(second);
-	NUTS_FAIL(nng_aio_result(second), NNG_ECLOSED);
-	msg = nng_aio_get_msg(second);
-	NUTS_ASSERT(msg != NULL);
-	nng_aio_set_msg(second, NULL);
-	nng_msg_free(msg);
+	NUTS_PASS(nng_aio_result(second));
+	NUTS_TRUE(nng_aio_get_msg(second) == NULL);
 	NUTS_TRUE(nng_lmq_len(lmq) == 1);
 	NUTS_PASS(nng_lmq_get(lmq, &msg));
-	uint32_t    topic_len   = 0;
-	uint32_t    payload_len = 0;
-	const char *topic = nng_mqtt_msg_get_publish_topic(msg, &topic_len);
-	uint8_t *payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	topic   = nng_mqtt_msg_get_publish_topic(msg, &topic_len);
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
 	NUTS_ASSERT(topic != NULL && payload != NULL);
 	NUTS_TRUE(topic_len == strlen("out/test") &&
 	    memcmp(topic, "out/test", topic_len) == 0);
@@ -991,6 +1022,251 @@ test_bridge_lmq_cache_preserves_message_refs(void)
 	nng_aio_free(first);
 	nng_aio_free(second);
 	nng_lmq_free(lmq);
+
+	/* A rejected cache entry retains the message on the AIO so the caller
+	 * can retry it. */
+	NUTS_PASS(nng_mqtt_client_open(&reject_sock));
+	NUTS_PASS(nng_lmq_alloc(&reject_lmq, 0));
+	NUTS_PASS(nng_lmq_alloc(&retry_lmq, 1));
+	NUTS_PASS(nng_aio_alloc(&first, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&second, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&retry, NULL, NULL));
+	nng_aio_set_input(first, 0, reject_lmq);
+	nng_aio_set_msg(first, publish_msg(1, 'A'));
+	nng_send_aio(reject_sock, first);
+	NUTS_TRUE(nng_aio_busy(first));
+
+	nng_aio_set_input(second, 0, reject_lmq);
+	nng_aio_set_msg(second, publish_msg(1, 'B'));
+	nng_send_aio(reject_sock, second);
+	nng_aio_wait(second);
+	NUTS_FAIL(nng_aio_result(second), NNG_EAGAIN);
+	msg = nng_aio_get_msg(second);
+	NUTS_ASSERT(msg != NULL);
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_ASSERT(payload != NULL);
+	NUTS_TRUE(payload_len == 1 && payload[0] == 'B');
+	nng_aio_set_msg(second, NULL);
+	NUTS_TRUE(nng_lmq_len(reject_lmq) == 0);
+
+	/* The caller may retry the retained message once cache space is
+	 * available. */
+	nng_aio_set_input(retry, 0, retry_lmq);
+	nng_aio_set_msg(retry, msg);
+	msg = NULL;
+	nng_send_aio(reject_sock, retry);
+	nng_aio_wait(retry);
+	NUTS_PASS(nng_aio_result(retry));
+	NUTS_TRUE(nng_aio_get_msg(retry) == NULL);
+	NUTS_TRUE(nng_lmq_len(retry_lmq) == 1);
+	NUTS_PASS(nng_lmq_get(retry_lmq, &msg));
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_ASSERT(payload != NULL);
+	NUTS_TRUE(payload_len == 1 && payload[0] == 'B');
+	nng_msg_free(msg);
+
+	NUTS_CLOSE(reject_sock);
+	nng_aio_wait(first);
+	NUTS_FAIL(nng_aio_result(first), NNG_ECLOSED);
+	msg = nng_aio_get_msg(first);
+	NUTS_ASSERT(msg != NULL);
+	nng_aio_set_msg(first, NULL);
+	nng_msg_free(msg);
+	nng_aio_free(first);
+	nng_aio_free(second);
+	nng_aio_free(retry);
+	nng_lmq_free(reject_lmq);
+	nng_lmq_free(retry_lmq);
+}
+#endif
+
+#if defined(NNG_SUPP_SQLITE)
+static void
+sqlite_cache_test_db_remove(const char *db_name)
+{
+	char path[128];
+	char side[144];
+
+	snprintf(path, sizeof(path), "/tmp/%s", db_name);
+	snprintf(side, sizeof(side), "%s-wal", path);
+	(void) remove(side);
+	snprintf(side, sizeof(side), "%s-shm", path);
+	(void) remove(side);
+	(void) remove(path);
+}
+
+static void
+sqlite_cache_test_init(nng_mqtt_sqlite_option **opt, conf_sqlite *sqlite,
+    conf_bridge_node *bridge, char *db_name, size_t db_name_len,
+    uint32_t threshold)
+{
+	sqlite->enable              = true;
+	sqlite->disk_cache_size     = 8;
+	sqlite->mounted_file_path   = "/tmp";
+	sqlite->flush_mem_threshold = threshold;
+	snprintf(db_name, db_name_len, "nng_mqtt_cache_%08x.db",
+	    (unsigned) nni_random());
+	NUTS_PASS(nng_mqtt_alloc_sqlite_opt(opt));
+	nng_mqtt_set_sqlite_conf(
+	    *opt, bridge, "sqlite-test", MQTT_PROTOCOL_VERSION_v311, sqlite);
+	nng_mqtt_sqlite_db_init(*opt, db_name);
+}
+
+static void
+test_sqlite_cache_ownership(void)
+{
+	conf_sqlite             sqlite = { 0 };
+	conf_bridge_node        bridge = { 0 };
+	nng_mqtt_sqlite_option *opt    = NULL;
+	nng_socket              sock;
+	nng_socket              retry_sock;
+	nng_aio                *aio;
+	nng_aio                *retry;
+	nng_msg                *msg;
+	uint8_t                *payload;
+	uint32_t                payload_len;
+	char                    db_name[64];
+
+	sqlite_cache_test_init(
+	    &opt, &sqlite, &bridge, db_name, sizeof(db_name), 4);
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_PASS(nng_socket_set_ptr(sock, NNG_OPT_MQTT_SQLITE, opt));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_msg(aio, publish_msg(1, 'S'));
+	nng_send_aio(sock, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
+	NUTS_TRUE(nni_lmq_len(&opt->offline_cache) == 1);
+	NUTS_ASSERT(nni_lmq_get(&opt->offline_cache, &msg) == 0);
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_ASSERT(payload != NULL);
+	NUTS_TRUE(payload_len == 1 && payload[0] == 'S');
+	nng_msg_free(msg);
+
+	/* nng_sendmsg() must also observe cache acceptance as success so it
+	 * does not free a message owned by the offline cache. */
+	NUTS_PASS(nng_sendmsg(sock, publish_msg(1, 'M'), 0));
+	NUTS_TRUE(nni_lmq_len(&opt->offline_cache) == 1);
+	NUTS_ASSERT(nni_lmq_get(&opt->offline_cache, &msg) == 0);
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_ASSERT(payload != NULL);
+	NUTS_TRUE(payload_len == 1 && payload[0] == 'M');
+	nng_msg_free(msg);
+
+	/* Flushing the pipe send queue must discard raw transport ACKs rather
+	 * than dereferencing their absent MQTT protocol data. */
+	nni_lmq  raw_q;
+	nni_msg *raw;
+	nni_lmq_init(&raw_q, 1);
+	NUTS_PASS(nni_msg_alloc(&raw, 0));
+	NUTS_PASS(nni_lmq_put(&raw_q, raw));
+	NUTS_PASS(nni_mqtt_qos_db_set_client_offline_msg_batch(
+	    opt->db, &raw_q, "sqlite-test", MQTT_PROTOCOL_VERSION_v311));
+	NUTS_TRUE(nni_lmq_empty(&raw_q));
+	NUTS_TRUE(nni_mqtt_qos_db_get_client_offline_msg_count(
+	              opt->db, "sqlite-test") == 0);
+	nni_lmq_fini(&raw_q);
+
+	nng_aio_free(aio);
+	NUTS_CLOSE(sock);
+	sqlite_cache_test_db_remove(db_name);
+
+	opt = NULL;
+	sqlite_cache_test_init(
+	    &opt, &sqlite, &bridge, db_name, sizeof(db_name), 0);
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_PASS(nng_socket_set_ptr(sock, NNG_OPT_MQTT_SQLITE, opt));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_msg(aio, publish_msg(1, 'R'));
+	nng_send_aio(sock, aio);
+	nng_aio_wait(aio);
+	NUTS_FAIL(nng_aio_result(aio), NNG_EAGAIN);
+	msg = nng_aio_get_msg(aio);
+	NUTS_ASSERT(msg != NULL);
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_ASSERT(payload != NULL);
+	NUTS_TRUE(payload_len == 1 && payload[0] == 'R');
+	NUTS_TRUE(nni_lmq_len(&opt->offline_cache) == 0);
+	nng_aio_set_msg(aio, NULL);
+	nng_aio_free(aio);
+	NUTS_CLOSE(sock);
+	sqlite_cache_test_db_remove(db_name);
+
+	/* Retrying the retained message once cache space is available
+	 * transfers it to the cache exactly once. */
+	opt = NULL;
+	sqlite_cache_test_init(
+	    &opt, &sqlite, &bridge, db_name, sizeof(db_name), 4);
+	NUTS_PASS(nng_mqtt_client_open(&retry_sock));
+	NUTS_PASS(nng_socket_set_ptr(retry_sock, NNG_OPT_MQTT_SQLITE, opt));
+	NUTS_PASS(nng_aio_alloc(&retry, NULL, NULL));
+	nng_aio_set_msg(retry, msg);
+	msg = NULL;
+	nng_send_aio(retry_sock, retry);
+	nng_aio_wait(retry);
+	NUTS_PASS(nng_aio_result(retry));
+	NUTS_TRUE(nng_aio_get_msg(retry) == NULL);
+	NUTS_TRUE(nni_lmq_len(&opt->offline_cache) == 1);
+	NUTS_ASSERT(nni_lmq_get(&opt->offline_cache, &msg) == 0);
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_ASSERT(payload != NULL);
+	NUTS_TRUE(payload_len == 1 && payload[0] == 'R');
+	nng_msg_free(msg);
+	nng_aio_free(retry);
+	NUTS_CLOSE(retry_sock);
+	sqlite_cache_test_db_remove(db_name);
+}
+
+static void
+test_sqlite_timeout_cache_ownership(void)
+{
+	connack_server          server = { .connack = { 0x20, 0x02, 0, 0 } };
+	conf_sqlite             sqlite = { 0 };
+	conf_bridge_node        bridge = { 0 };
+	nng_mqtt_sqlite_option *opt    = NULL;
+	nng_aio                *aio;
+	nng_aio                *wire;
+	nng_msg                *msg;
+	uint8_t                 publish[15];
+	uint8_t                *payload;
+	uint32_t                payload_len;
+	char                    db_name[64];
+
+	connack_server_open(&server);
+	sqlite_cache_test_init(
+	    &opt, &sqlite, &bridge, db_name, sizeof(db_name), 4);
+	NUTS_PASS(nng_socket_set_ptr(server.socket, NNG_OPT_MQTT_SQLITE, opt));
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(wire, 3000);
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	nng_aio_wait(server.accept_aio);
+	NUTS_PASS(nng_aio_result(server.accept_aio));
+	read_connect(&server, wire);
+
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, 500);
+	nng_aio_set_msg(aio, publish_msg(1, 'T'));
+	nng_send_aio(server.socket, aio);
+	read_exact(server.stream, wire, publish, sizeof(publish));
+	NUTS_TRUE(publish[14] == 'T');
+
+	/* An ACK timeout accepted by the offline cache transfers ownership and
+	 * completes successfully instead of leaving a duplicate for retry. */
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
+	NUTS_TRUE(nni_lmq_len(&opt->offline_cache) == 1);
+	NUTS_ASSERT(nni_lmq_get(&opt->offline_cache, &msg) == 0);
+	payload = nng_mqtt_msg_get_publish_payload(msg, &payload_len);
+	NUTS_ASSERT(payload != NULL);
+	NUTS_TRUE(payload_len == 1 && payload[0] == 'T');
+	nng_msg_free(msg);
+
+	nng_aio_free(aio);
+	nng_aio_free(wire);
+	connack_server_close(&server);
+	sqlite_cache_test_db_remove(db_name);
 }
 #endif
 
@@ -1541,6 +1817,10 @@ NUTS_TESTS = {
 	{ "timeout removes a queued unacknowledged send",
 	    test_cancel_unack_removes_queued_send },
 	{ "busy pipe queues subscribe", test_busy_pipe_queues_subscribe },
+	{ "transport ack without proto data",
+	    test_transport_ack_without_proto_data },
+	{ "full pipe queue evicts tracked send",
+	    test_full_pipe_queue_evicts_tracked_send },
 	{ "lmq remove preserves remaining order",
 	    test_lmq_remove_preserves_order },
 	{ "nng_sendmsg failure preserves message ownership",
@@ -1554,8 +1834,12 @@ NUTS_TESTS = {
 #ifdef NNG_HAVE_MQTT_BROKER
 	{ "bridge config delays offline send timeout",
 	    test_bridge_config_delays_offline_send_timeout },
-	{ "bridge lmq cache preserves message refs",
-	    test_bridge_lmq_cache_preserves_message_refs },
+	{ "bridge lmq cache ownership", test_bridge_lmq_cache_ownership },
+#endif
+#if defined(NNG_SUPP_SQLITE)
+	{ "sqlite cache ownership", test_sqlite_cache_ownership },
+	{ "sqlite timeout cache ownership",
+	    test_sqlite_timeout_cache_ownership },
 #endif
 	{ "QoS 0 timeout wakes all transport waiters",
 	    test_qos0_timeout_wakes_all_waiters },

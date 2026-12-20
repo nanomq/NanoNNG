@@ -175,7 +175,7 @@ struct mqtt_send_op_s {
 static uint16_t
 mqtt_msg_packet_id(nni_msg *msg)
 {
-	if (msg == NULL) {
+	if (msg == NULL || nni_msg_get_proto_data(msg) == NULL) {
 		return (0);
 	}
 	switch (nni_mqtt_msg_get_packet_type(msg)) {
@@ -310,6 +310,33 @@ mqtt_finish_aio_error(nni_aio *aio, int rv)
 {
 	nni_aio_set_prov_data(aio, NULL);
 	nni_aio_finish_error(aio, rv);
+}
+
+static void
+mqtt_evict_queued_msg(mqtt_sock_t *s, nni_msg *msg)
+{
+	uint16_t        packet_id = mqtt_msg_packet_id(msg);
+	nni_aio        *aio;
+	mqtt_send_op_t *op;
+
+	if (packet_id == 0) {
+		nni_msg_free(msg);
+		return;
+	}
+	aio = nni_id_get(&s->sent_unack, packet_id);
+	op  = mqtt_aio_get_op(aio);
+	if ((op != NULL) && (op->queued_msg == msg)) {
+		log_warn("Evicting queued MQTT operation %u due to full queue",
+		    packet_id);
+		op->queued_msg = NULL;
+		if (nni_id_remove(&s->sent_unack, packet_id) != 0) {
+			log_error(
+			    "removing evicted queued operation %u failed",
+			    packet_id);
+		}
+		mqtt_finish_aio_error(aio, NNG_EAGAIN);
+	}
+	nni_msg_free(msg);
 }
 
 static void
@@ -951,8 +978,7 @@ mqtt_send_msg(nni_aio *aio, mqtt_sock_t *s, bool cancel_registered,
 		if (nni_lmq_full(&p->send_messages)) {
 			log_warn("Cached Message lost! pipe is busy and lmq is full\n");
 			if (nni_lmq_get(&p->send_messages, &tmsg) == 0) {
-				mqtt_untrack_queued_msg(s, tmsg);
-				nni_msg_free(tmsg);
+				mqtt_evict_queued_msg(s, tmsg);
 			}
 #ifdef NNG_ENABLE_STATS
 			nni_stat_inc(&s->msg_send_drop, 1);
@@ -1463,8 +1489,7 @@ mqtt_recv_cb(void *arg)
 				nni_msg *tmsg;
 				if (nni_lmq_get(&p->send_messages, &tmsg) ==
 				    0) {
-					mqtt_untrack_queued_msg(s, tmsg);
-					nni_msg_free(tmsg);
+					mqtt_evict_queued_msg(s, tmsg);
 				}
 			}
 			if (0 != nni_lmq_put(&p->send_messages, msg)) {
@@ -1831,29 +1856,32 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 				    "canceling aio from sent_unack failed!");
 			}
 			mqtt_remove_queued_send(s, op);
+			bool cached = false;
 #if defined(NNG_SUPP_SQLITE)
 			nni_msg                *tmsg = nni_aio_get_msg(taio);
 			nni_mqtt_sqlite_option *sqlite =
-				mqtt_sock_get_sqlite_option(s);
-			if (sqlite_is_enabled(sqlite) && tmsg != NULL) {
-				nni_msg *cached = NULL;
-				if (nni_msg_dup(&cached, tmsg) != 0) {
-#ifdef NNG_ENABLE_STATS
-					nni_stat_inc(&s->msg_send_drop, 1);
-#endif
-				} else if (nni_lmq_put(&sqlite->offline_cache,
-				               cached) != 0) {
-					nni_msg_free(cached);
-#ifdef NNG_ENABLE_STATS
-					nni_stat_inc(&s->msg_send_drop, 1);
-#endif
-				} else if (nni_lmq_full(
-				               &sqlite->offline_cache)) {
+			    mqtt_sock_get_sqlite_option(s);
+			/* If SQLite accepts a timed-out publish for deferred
+			 * delivery, the cache owns it and the send completes
+			 * successfully. Otherwise preserve the original
+			 * failure and leave the message on the AIO for caller
+			 * retry. */
+			if (sqlite_is_enabled(sqlite) && tmsg != NULL &&
+			    rv == NNG_ETIMEDOUT &&
+			    nni_mqtt_msg_get_packet_type(tmsg) ==
+			        NNG_MQTT_PUBLISH &&
+			    nni_mqtt_msg_get_publish_qos(tmsg) > 0 &&
+			    nni_lmq_put(&sqlite->offline_cache, tmsg) == 0) {
+				nni_aio_set_msg(taio, NULL);
+				cached = true;
+				if (nni_lmq_full(&sqlite->offline_cache)) {
 					log_info("flushed offline cache msg");
 					sqlite_flush_offline_cache(sqlite);
 #ifdef NNG_ENABLE_STATS
-				nni_stat_set_value(&s->msg_sqlite_cached,
-					sqlite_get_cache_msg_count(sqlite));
+					nni_stat_set_value(
+					    &s->msg_sqlite_cached,
+					    sqlite_get_cache_msg_count(
+					        sqlite));
 #endif
 				}
 			} else {
@@ -1866,7 +1894,12 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 			nni_stat_inc(&s->msg_send_drop, 1);
 #endif
 #endif
-			mqtt_finish_aio_error(aio, rv);
+			if (cached) {
+				nni_aio_set_prov_data(aio, NULL);
+				nni_aio_finish(aio, 0, 0);
+			} else {
+				mqtt_finish_aio_error(aio, rv);
+			}
 		} else if (taio != NULL) {
 			log_warn("canceling wrong aio!");
 		}
@@ -1956,29 +1989,33 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 		nni_mqtt_sqlite_option *sqlite =
 		    mqtt_sock_get_sqlite_option(s);
 		if (sqlite_is_enabled(sqlite) && (qos > 0 || s->retry_qos_0)) {
-			// the msg order is exactly as same as the ctx in
-			// send_queue
-			nni_msg *cached = NULL;
-			if (nni_msg_dup(&cached, msg) != 0) {
-				nni_mtx_unlock(&s->mtx);
-				mqtt_finish_aio_error(aio, NNG_ENOMEM);
-				goto done;
-			}
-			if (nni_lmq_put(&sqlite->offline_cache, cached) != 0) {
-				nni_msg_free(cached);
+			int cache_rv =
+			    nni_lmq_put(&sqlite->offline_cache, msg);
+			if (cache_rv != 0) {
+				/* Rejection retains ownership on the AIO. */
 #ifdef NNG_ENABLE_STATS
 				nni_stat_inc(&s->msg_send_drop, 1);
 #endif
-			} else if (nni_lmq_full(&sqlite->offline_cache)) {
-				log_info("flushed offline cache msg");
-				sqlite_flush_offline_cache(sqlite);
+			} else {
+				/* Acceptance transfers ownership to the cache. */
+				nni_aio_set_msg(aio, NULL);
+				if (nni_lmq_full(&sqlite->offline_cache)) {
+					log_info("flushed offline cache msg");
+					sqlite_flush_offline_cache(sqlite);
 #ifdef NNG_ENABLE_STATS
-				nni_stat_set_value(&s->msg_sqlite_cached,
-				    sqlite_get_cache_msg_count(sqlite));
+					nni_stat_set_value(
+					    &s->msg_sqlite_cached,
+					    sqlite_get_cache_msg_count(
+					        sqlite));
 #endif
+				}
 			}
 			nni_mtx_unlock(&s->mtx);
-			mqtt_finish_aio_error(aio, NNG_ECLOSED);
+			if (cache_rv == 0) {
+				nni_aio_finish(aio, 0, 0);
+			} else {
+				mqtt_finish_aio_error(aio, cache_rv);
+			}
 			goto done;
 		}
 #endif
@@ -2021,15 +2058,6 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 			}
 			log_debug("put msg from topic %s to lmq %p",
 			    btopic != NULL ? btopic : "", lmq);
-			nni_msg *cached = NULL;
-			if (nni_msg_dup(&cached, msg) != 0) {
-#ifdef NNG_ENABLE_STATS
-				nni_stat_inc(&s->msg_send_drop, 1);
-#endif
-				nni_mtx_unlock(&s->mtx);
-				mqtt_finish_aio_error(aio, NNG_ENOMEM);
-				goto done;
-			}
 			if (nni_lmq_full(lmq)) {
 				log_warn(
 				    "Rolling update overwrites old Message");
@@ -2043,21 +2071,27 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 					nni_msg_free(tmsg);
 				}
 			}
-			if (nng_lmq_put(lmq, cached) != 0) {
+			int cache_rv = nng_lmq_put(lmq, msg);
+			if (cache_rv != 0) {
 				log_warn(
 				    "Msg lost! put msg to ctx_msgs failed!");
 #ifdef NNG_ENABLE_STATS
 				nni_stat_inc(&s->msg_send_drop, 1);
 #endif
-				nni_msg_free(cached);
 			} else {
+				/* Acceptance transfers ownership to the cache. */
 #ifdef NNG_ENABLE_STATS
 				nni_stat_inc(
-				    &s->msg_bytes_cached, nni_msg_len(cached));
+				    &s->msg_bytes_cached, nni_msg_len(msg));
 #endif
+				nni_aio_set_msg(aio, NULL);
 			}
 			nni_mtx_unlock(&s->mtx);
-			mqtt_finish_aio_error(aio, NNG_ECLOSED);
+			if (cache_rv == 0) {
+				nni_aio_finish(aio, 0, 0);
+			} else {
+				mqtt_finish_aio_error(aio, cache_rv);
+			}
 			goto done;
 		no_offline_queue:
 #endif
@@ -2540,6 +2574,192 @@ done:
 	}
 	if (msg != NULL) {
 		nni_msg_free(msg);
+	}
+	if (sock_held) {
+		nni_sock_rele(nsock);
+	}
+	nni_sock_rele(nsock);
+	return (ok);
+}
+
+static bool
+mqtt_test_make_publish(nng_msg **msgp, uint16_t packet_id, uint8_t payload)
+{
+	nng_msg *msg = NULL;
+
+	if (nng_mqtt_msg_alloc(&msg, 0) != 0) {
+		return (false);
+	}
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PUBLISH);
+	nng_mqtt_msg_set_publish_qos(msg, 1);
+	nni_mqtt_msg_set_packet_id(msg, packet_id);
+	if (nng_mqtt_msg_set_publish_topic(msg, "test/topic") != 0 ||
+	    nng_mqtt_msg_set_publish_payload(msg, &payload, 1) != 0 ||
+	    nng_mqtt_msg_encode(msg) != MQTT_SUCCESS) {
+		nng_msg_free(msg);
+		return (false);
+	}
+	*msgp = msg;
+	return (true);
+}
+
+bool
+nni_mqtt_client_test_untrack_transport_ack(nng_socket socket)
+{
+	nni_sock    *nsock  = NULL;
+	mqtt_sock_t *s      = NULL;
+	mqtt_pipe_t  p      = { 0 };
+	nni_msg     *ack    = NULL;
+	nni_msg     *queued = NULL;
+	nni_msg     *evicted;
+	size_t       unack_count;
+	bool         untracked  = false;
+	bool         evicted_ok = false;
+	bool         ok         = false;
+
+	if (nni_sock_find(&nsock, socket.id) != 0) {
+		return (false);
+	}
+	s = nni_sock_proto_data(nsock);
+	nni_lmq_init(&p.send_messages, 1);
+
+	nni_mtx_lock(&s->mtx);
+	s->mqtt_pipe = &p;
+	p.busy       = true;
+	unack_count  = nni_id_count(&s->sent_unack);
+
+	if (nni_msg_alloc(&ack, 0) == 0 &&
+	    nni_lmq_put(&p.send_messages, ack) == 0) {
+		ack = NULL;
+		if (nni_lmq_get(&p.send_messages, &queued) == 0) {
+			/* This is the mqtt_send_cb() dequeue path. */
+			mqtt_untrack_queued_msg(s, queued);
+			untracked = (nni_msg_get_proto_data(queued) == NULL);
+			if (nni_lmq_put(&p.send_messages, queued) == 0) {
+				queued = NULL;
+				if (nni_lmq_get(&p.send_messages, &evicted) ==
+				    0) {
+					/* Full-queue eviction path. */
+					mqtt_evict_queued_msg(s, evicted);
+					evicted_ok = true;
+				}
+			}
+		}
+	}
+	ok = untracked && evicted_ok &&
+	    nni_id_count(&s->sent_unack) == unack_count;
+	s->mqtt_pipe = NULL;
+	nni_mtx_unlock(&s->mtx);
+
+	nni_lmq_fini(&p.send_messages);
+	if (ack != NULL) {
+		nni_msg_free(ack);
+	}
+	if (queued != NULL) {
+		nni_msg_free(queued);
+	}
+	nni_sock_rele(nsock);
+	return (ok);
+}
+
+bool
+nni_mqtt_client_test_evicts_tracked_send(nng_socket socket)
+{
+	nni_sock    *nsock  = NULL;
+	mqtt_sock_t *s      = NULL;
+	mqtt_pipe_t  p      = { 0 };
+	nng_aio     *first  = NULL;
+	nng_aio     *second = NULL;
+	nng_msg     *msg1   = NULL;
+	nng_msg     *msg2   = NULL;
+	nng_msg     *aio_msg;
+	bool         sock_held   = false;
+	bool         pipe_set    = false;
+	bool         first_sent  = false;
+	bool         second_sent = false;
+	bool         ok          = false;
+
+	if (nni_sock_find(&nsock, socket.id) != 0) {
+		return (false);
+	}
+	s = nni_sock_proto_data(nsock);
+	nni_lmq_init(&p.send_messages, 1);
+
+	if (!mqtt_test_make_publish(&msg1, 1, 'a') ||
+	    !mqtt_test_make_publish(&msg2, 2, 'b')) {
+		goto done;
+	}
+	if (nng_aio_alloc(&first, NULL, NULL) != 0 ||
+	    nni_aio_begin(first) != 0 ||
+	    nng_aio_alloc(&second, NULL, NULL) != 0 ||
+	    nni_aio_begin(second) != 0) {
+		goto done;
+	}
+	nni_aio_set_msg(first, msg1);
+	msg1 = NULL;
+	nni_aio_set_msg(second, msg2);
+	msg2 = NULL;
+
+	nni_sock_hold(nsock);
+	sock_held = true;
+	nni_mtx_lock(&s->mtx);
+	s->mqtt_pipe = &p;
+	pipe_set     = true;
+	p.busy       = true;
+	mqtt_send_msg(first, s, false, false, &sock_held);
+	first_sent = true;
+
+	nni_sock_hold(nsock);
+	sock_held = true;
+	nni_mtx_lock(&s->mtx);
+	mqtt_send_msg(second, s, false, false, &sock_held);
+	second_sent = true;
+
+	nng_aio_wait(first);
+	nni_mtx_lock(&s->mtx);
+	ok = nni_aio_result(first) == NNG_EAGAIN &&
+	    nni_aio_get_msg(first) != NULL &&
+	    nni_lmq_len(&p.send_messages) == 1 &&
+	    nni_id_get(&s->sent_unack, 1) == NULL &&
+	    nni_id_get(&s->sent_unack, 2) == second;
+	nni_mtx_unlock(&s->mtx);
+
+done:
+	if (first_sent && nni_aio_busy(first)) {
+		nng_aio_cancel(first);
+		nng_aio_wait(first);
+	}
+	if (second_sent && nni_aio_busy(second)) {
+		nng_aio_cancel(second);
+		nng_aio_wait(second);
+	}
+	if (pipe_set) {
+		nni_mtx_lock(&s->mtx);
+		s->mqtt_pipe = NULL;
+		nni_mtx_unlock(&s->mtx);
+	}
+	nni_lmq_fini(&p.send_messages);
+	if (first != NULL) {
+		aio_msg = nni_aio_get_msg(first);
+		if (aio_msg != NULL) {
+			nni_aio_set_msg(first, NULL);
+			nni_msg_free(aio_msg);
+		}
+		nng_aio_free(first);
+	}
+	if (second != NULL) {
+		aio_msg = nni_aio_get_msg(second);
+		if (aio_msg != NULL) {
+			nni_aio_set_msg(second, NULL);
+			nni_msg_free(aio_msg);
+		}
+		nng_aio_free(second);
+	}
+	if (msg1 != NULL) {
+		nni_msg_free(msg1);
+	}
+	if (msg2 != NULL) {
+		nni_msg_free(msg2);
 	}
 	if (sock_held) {
 		nni_sock_rele(nsock);
