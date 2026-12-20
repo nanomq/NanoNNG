@@ -831,20 +831,69 @@ mqtt_property_append(property *prop_list, property *last)
 	return;
 }
 
+typedef struct {
+	nni_lmq lmq;
+	nni_mtx mtx;
+	bool    in_flight;
+} nng_mqtt_client_queue;
+
+static size_t
+nng_mqtt_client_take_queued(nng_mqtt_client_queue *queue, nng_msg **queued)
+{
+	size_t count = 0;
+
+	while (count < NNG_MAX_SEND_LMQ &&
+	    nni_lmq_get(&queue->lmq, &queued[count]) == 0) {
+		count++;
+	}
+	return (count);
+}
+
+static void
+nng_mqtt_client_fail_queued(
+    nng_mqtt_client *client, nng_msg **queued, size_t count)
+{
+	for (size_t i = 0; i < count; i++) {
+		nng_msg_free(queued[i]);
+		if (client->cb != NULL) {
+			client->cb(client, NULL, client->obj);
+		}
+	}
+}
+
+static void
+nng_mqtt_client_send_next_locked(
+    nng_mqtt_client *client, nng_mqtt_client_queue *queue)
+{
+	nng_msg *msg;
+
+	if (nni_lmq_get(&queue->lmq, &msg) == 0) {
+		nng_aio_set_msg(client->send_aio, msg);
+		nng_send_aio(client->sock, client->send_aio);
+	} else {
+		queue->in_flight = false;
+	}
+}
+
 static void
 nng_mqtt_client_send_cb(void* arg)
 {
 	nng_mqtt_client *client = (nng_mqtt_client *) arg;
 	nng_aio *        aio    = client->send_aio;
-	nng_msg *        tmsg   = NULL;
+	nng_mqtt_client_queue *queue  = (nng_mqtt_client_queue *) client->msgq;
 
-	nni_lmq * lmq = (nni_lmq *)client->msgq;
 	// in case of data conention while fini pipes
 	int rv = nng_aio_result(aio);
 
-	nng_msg *        msg    = nng_aio_get_msg(aio);
+	nng_msg *msg = nng_aio_get_msg(aio);
+	nng_msg *queued[NNG_MAX_SEND_LMQ];
+	size_t   queued_count = 0;
 	nng_aio_set_msg(aio, NULL);
 	if (rv != 0) {
+		nni_mtx_lock(&queue->mtx);
+		/* Snapshot queued requests before callbacks submit more. */
+		queued_count = nng_mqtt_client_take_queued(queue, queued);
+		nni_mtx_unlock(&queue->mtx);
 		if (msg != NULL) {
 			nng_msg_free(msg);
 		}
@@ -852,20 +901,26 @@ nng_mqtt_client_send_cb(void* arg)
 		if (client->cb != NULL) {
 			client->cb(client, NULL, client->obj);
 		}
+		nng_mqtt_client_fail_queued(client, queued, queued_count);
+		nni_mtx_lock(&queue->mtx);
+		nng_mqtt_client_send_next_locked(client, queue);
+		nni_mtx_unlock(&queue->mtx);
 		return;
 	}
 	if (msg == NULL) {
-		log_warn("bridge send failed rv%d %s", rv, nng_strerror(rv));
+		log_warn("bridge send completed without a message");
 		if (client->cb != NULL) {
 			client->cb(client, NULL, client->obj);
 		}
+		nni_mtx_lock(&queue->mtx);
+		nng_mqtt_client_send_next_locked(client, queue);
+		nni_mtx_unlock(&queue->mtx);
 		return;
 	}
 
-	if (nni_lmq_get(lmq, &tmsg) == 0) {
-		nng_aio_set_msg(client->send_aio, tmsg);
-		nng_send_aio(client->sock, client->send_aio);
-	}
+	nni_mtx_lock(&queue->mtx);
+	nng_mqtt_client_send_next_locked(client, queue);
+	nni_mtx_unlock(&queue->mtx);
 	if (client->cb != NULL) {
 		client->cb(client, msg, client->obj);
 	}
@@ -898,25 +953,31 @@ nng_mqtt_client_alloc(nng_socket sock, nng_mqtt_send_cb cb, bool is_async)
 		client->cb = cb;
 	}
 	if (is_async) {
+		nng_mqtt_client_queue *queue;
+
 		// replace nng_mqtt_client_send_cb for lmq
 		if ((rv = nng_aio_alloc(&client->send_aio,
 		         nng_mqtt_client_send_cb, client)) != 0) {
 			NNI_FREE_STRUCT(client);
 			return (NULL);
 		}
-		if ((client->msgq = nng_alloc(sizeof(nni_lmq))) == NULL) {
+		if ((client->msgq = nng_alloc(
+		         sizeof(nng_mqtt_client_queue))) == NULL) {
 			nng_aio_free(client->send_aio);
 			NNI_FREE_STRUCT(client);
 			return (NULL);
 		}
-		nni_lmq_init((nni_lmq *)client->msgq, NNG_MAX_SEND_LMQ);
+		queue = (nng_mqtt_client_queue *) client->msgq;
+		nni_lmq_init(&queue->lmq, NNG_MAX_SEND_LMQ);
+		nni_mtx_init(&queue->mtx);
+		queue->in_flight = false;
 	}
 	return client;
 }
 
 /**
  * @brief an AIO cannot kill itself in its own callback!!
- * 
+ *
  * @param client
  * @param is_async
  */
@@ -926,6 +987,8 @@ void nng_mqtt_client_free(nng_mqtt_client *client, bool is_async)
 		return;
 	}
 	if (is_async) {
+		nng_mqtt_client_queue *queue =
+		    (nng_mqtt_client_queue *) client->msgq;
 		/*
 		 * Wait for the active send callback before reclaiming any
 		 * message left on the AIO; otherwise both paths can free it.
@@ -937,8 +1000,9 @@ void nng_mqtt_client_free(nng_mqtt_client *client, bool is_async)
 			nng_msg_free(msg);
 		}
 		nng_aio_free(client->send_aio);
-		nni_lmq_fini((nni_lmq *) client->msgq);
-		nng_free(client->msgq, sizeof(nni_lmq));
+		nni_lmq_fini(&queue->lmq);
+		nni_mtx_fini(&queue->mtx);
+		nng_free(queue, sizeof(*queue));
 	}
 	NNI_FREE_STRUCT(client);
 	return;
@@ -1058,72 +1122,89 @@ nng_mqtt_subscribe(nng_socket sock, nng_mqtt_topic_qos *sbs, uint32_t count, pro
 	return rv;
 }
 
-static void
-nng_mqtt_destroy_sub_proto(nng_msg *msg)
+static int
+nng_mqtt_client_submit_async(
+    nng_mqtt_client *client, nng_msg *msg, const char *full_msg)
 {
-	nni_mqtt_proto_data *proto_data = nng_msg_get_proto_data(msg);
-	nni_mqtt_topic_qos  *topic_qos =
-	    proto_data->payload.subscribe.topic_arr;
-	size_t n = proto_data->payload.subscribe.topic_count;
-	for (size_t i = 0; i < n; i++) {
-		nni_free(topic_qos[i].topic.buf,
-		    topic_qos[i].topic.length + 1 * sizeof(uint8_t));
-		topic_qos[i].topic.length = 0;
+	nng_mqtt_client_queue *queue;
+
+	if (client == NULL || client->msgq == NULL) {
+		nng_msg_free(msg);
+		return (-1);
 	}
+	queue = (nng_mqtt_client_queue *) client->msgq;
+
+	nni_mtx_lock(&queue->mtx);
+	if (queue->in_flight) {
+		if (nni_lmq_put(&queue->lmq, msg) != 0) {
+			nni_mtx_unlock(&queue->mtx);
+			nng_msg_free(msg);
+			log_warn("%s", full_msg);
+			return (-1);
+		}
+		nni_mtx_unlock(&queue->mtx);
+		return (1);
+	}
+	queue->in_flight = true;
+	nng_aio_set_msg(client->send_aio, msg);
+	nng_send_aio(client->sock, client->send_aio);
+	nni_mtx_unlock(&queue->mtx);
+	return (0);
 }
 
 int
 nng_mqtt_unsubscribe_async(nng_mqtt_client *client, nng_mqtt_topic *sbs, size_t count, property *pl)
 {
-	nng_msg *unsubmsg;
-	nng_mqtt_msg_alloc(&unsubmsg, 0);
+	nng_msg *unsubmsg = NULL;
+
+	if (nng_mqtt_msg_alloc(&unsubmsg, 0) != 0) {
+		return (-1);
+	}
 	nng_mqtt_msg_set_packet_type(unsubmsg, NNG_MQTT_UNSUBSCRIBE);
 	nng_mqtt_msg_set_unsubscribe_topics(unsubmsg, sbs, count);
 
 	if (pl) {
-		nng_mqtt_msg_set_subscribe_property(unsubmsg, pl);
+		nng_mqtt_msg_set_unsubscribe_property(unsubmsg, pl);
 	}
-	if (nng_aio_busy(client->send_aio)) {
-		if (nni_lmq_put((nni_lmq *)client->msgq, unsubmsg) != 0) {
-			nng_mqtt_destroy_sub_proto(unsubmsg);
-			nng_msg_free(unsubmsg);
-			log_warn("unsubscribe failed!");
-			return -1;
-		}
-		return 1;
-	}
-	nng_aio_set_msg(client->send_aio, unsubmsg);
-	nng_send_aio(client->sock, client->send_aio);
-
-	return 0;
+	return (nng_mqtt_client_submit_async(
+	    client, unsubmsg, "unsubscribe failed!"));
 }
 
 int
 nng_mqtt_subscribe_async(nng_mqtt_client *client, nng_mqtt_topic_qos *sbs, size_t count, property *pl)
 {
 	// create a SUBSCRIBE message
-	nng_msg *submsg;
-	nng_mqtt_msg_alloc(&submsg, 0);
+	nng_msg *submsg = NULL;
+
+	if (nng_mqtt_msg_alloc(&submsg, 0) != 0) {
+		return (-1);
+	}
 	nng_mqtt_msg_set_packet_type(submsg, NNG_MQTT_SUBSCRIBE);
 	nng_mqtt_msg_set_subscribe_topics(submsg, sbs, count);
 
 	if (pl) {
 		nng_mqtt_msg_set_subscribe_property(submsg, pl);
 	}
-	if (nng_aio_busy(client->send_aio)) {
-		if (nni_lmq_put((nni_lmq *)client->msgq, submsg) != 0) {
-			nng_mqtt_destroy_sub_proto(submsg);
-			nng_msg_free(submsg);
-			log_warn("subscribe failed due to busy aio & full lmq!");
-			return -1;
-		}
-		return 1;
-	}
-	nng_aio_set_msg(client->send_aio, submsg);
-	nng_send_aio(client->sock, client->send_aio);
-
-	return 0;
+	return (nng_mqtt_client_submit_async(
+	    client, submsg, "subscribe failed due to busy aio & full lmq!"));
 }
+
+#ifdef NNG_TEST_LIB
+bool
+nni_mqtt_client_test_queue_empty(nng_mqtt_client *client)
+{
+	nng_mqtt_client_queue *queue;
+	bool                   empty = true;
+
+	if (client != NULL && client->msgq != NULL) {
+		queue = (nng_mqtt_client_queue *) client->msgq;
+		nni_mtx_lock(&queue->mtx);
+		empty = nni_lmq_empty(&queue->lmq);
+		nni_mtx_unlock(&queue->mtx);
+	}
+	return (empty);
+}
+#endif
 
 conn_param*
 nng_get_conn_param_from_msg(nng_msg *msg)

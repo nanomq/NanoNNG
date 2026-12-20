@@ -669,12 +669,14 @@ mqtt_buf_dup_checked(mqtt_buf *dest, const mqtt_buf *src)
 static int
 mqtt_property_dup_checked(property **dest, const property *src)
 {
+	int rv;
+
 	*dest = NULL;
 	if (src == NULL) {
 		return (0);
 	}
-	if (property_dup(dest, src) != 0) {
-		return (NNG_ENOMEM);
+	if ((rv = property_dup(dest, src)) != 0) {
+		return (rv == -1 ? NNG_EINVAL : rv);
 	}
 	return (0);
 }
@@ -4187,16 +4189,17 @@ property_dup(property **dup, const property *src)
 
 	for (const property *p = src->next; p != NULL; p = p->next) {
 		property *item = property_alloc();
+		int       rv;
 		if (item == NULL) {
 			property_free(list);
 			*dup = NULL;
 			return (NNG_ENOMEM);
 		}
-		if (property_item_dup(item, p) != 0) {
+		if ((rv = property_item_dup(item, p)) != 0) {
 			property_free(item);
 			property_free(list);
 			*dup = NULL;
-			return (NNG_ENOMEM);
+			return (rv);
 		}
 		tail->next = item;
 		tail       = item;

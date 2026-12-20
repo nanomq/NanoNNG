@@ -1266,10 +1266,6 @@ nano_encode_publish_msg(uint8_t proto_ver, uint8_t qos, bool retain, bool dup,
 	if (rv != 0) {
 		log_error(
 		    "nni_mqtt_msg_set_publish_payload failed, rv = %d", rv);
-		// Topic buf was already allocated by mqtt_buf_create but
-		// is_copied is not set until encode, so free it explicitly
-		// to avoid leaking it in nni_msg_free.
-		nng_mqtt_msg_free_publish_buf(msg);
 		nni_msg_free(msg);
 		return NULL;
 	}
@@ -1282,9 +1278,6 @@ nano_encode_publish_msg(uint8_t proto_ver, uint8_t qos, bool retain, bool dup,
 				log_error("property_dup failed, rv = %d, "
 				          "prop_dup = %p",
 				    rv, prop_dup);
-				// See note above: free allocated publish bufs
-				// before is_copied is set by encode.
-				nng_mqtt_msg_free_publish_buf(msg);
 				nni_msg_free(msg);
 				return NULL;
 			}

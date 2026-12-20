@@ -931,7 +931,7 @@ mqtt_send_msg(
 		wire = NULL;
 		goto done;
 	}
-	if (s->retry_qos_0 || qos > 0) {
+	if (s->retry_qos_0 || awaiting_ack || qos > 0) {
 		if (nni_lmq_full(&p->send_messages)) {
 			log_warn("Cached Message lost! pipe is busy and lmq is full\n");
 			if (nni_lmq_get(&p->send_messages, &tmsg) == 0) {
@@ -1850,7 +1850,7 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 			nni_stat_inc(&s->msg_send_drop, 1);
 #endif
 #endif
-			mqtt_finish_aio_error(aio, NNG_ECANCELED);
+			mqtt_finish_aio_error(aio, rv);
 		} else if (taio != NULL) {
 			log_warn("canceling wrong aio!");
 		}
@@ -2416,6 +2416,91 @@ done:
 	}
 	if (queued != NULL) {
 		nni_msg_free(queued);
+	}
+	nni_sock_rele(nsock);
+	return (ok);
+}
+
+bool
+nni_mqtt_client_test_subscribe_when_pipe_busy(nng_socket socket)
+{
+	const uint16_t     pid   = 7;
+	nni_sock          *nsock = NULL;
+	mqtt_sock_t       *s     = NULL;
+	mqtt_pipe_t        p     = { 0 };
+	nng_aio           *aio   = NULL;
+	nng_msg           *msg   = NULL;
+	nng_msg           *aio_msg;
+	nng_mqtt_topic_qos topic = {
+		.qos   = 1,
+		.topic = { .buf = (uint8_t *) "test",
+		    .length     = strlen("test") },
+	};
+	bool queued   = false;
+	bool ok       = false;
+	bool pipe_set = false;
+
+	if (nni_sock_find(&nsock, socket.id) != 0) {
+		return (false);
+	}
+	s = nni_sock_proto_data(nsock);
+	nni_lmq_init(&p.send_messages, 2);
+
+	if (nng_mqtt_msg_alloc(&msg, 0) != 0) {
+		goto done;
+	}
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
+	nni_mqtt_msg_set_packet_id(msg, pid);
+	nni_mqtt_msg_set_subscribe_topics(msg, &topic, 1);
+	if (nng_mqtt_msg_encode(msg) != MQTT_SUCCESS) {
+		goto done;
+	}
+	if (nng_aio_alloc(&aio, NULL, NULL) != 0 || nni_aio_begin(aio) != 0) {
+		goto done;
+	}
+	nni_aio_set_timeout(aio, 5000);
+	nni_aio_set_msg(aio, msg);
+	msg = NULL;
+
+	nni_mtx_lock(&s->mtx);
+	s->mqtt_pipe = &p;
+	pipe_set     = true;
+	p.busy       = true;
+	mqtt_send_msg(aio, s, false, false);
+
+	nni_mtx_lock(&s->mtx);
+	queued = (nni_lmq_len(&p.send_messages) == 1) &&
+	    (nni_id_get(&s->sent_unack, pid) == aio);
+	nni_mtx_unlock(&s->mtx);
+
+	if (nni_aio_busy(aio)) {
+		nng_aio_cancel(aio);
+		nng_aio_wait(aio);
+	}
+
+	nni_mtx_lock(&s->mtx);
+	ok = queued && nni_aio_result(aio) == NNG_ECANCELED &&
+	    nni_aio_get_msg(aio) != NULL && nni_lmq_empty(&p.send_messages) &&
+	    nni_id_get(&s->sent_unack, pid) == NULL;
+	nni_mtx_unlock(&s->mtx);
+
+done:
+	if (pipe_set) {
+		nni_mtx_lock(&s->mtx);
+		s->mqtt_pipe = NULL;
+		nni_mtx_unlock(&s->mtx);
+	}
+	nni_lmq_fini(&p.send_messages);
+	if (aio != NULL) {
+		aio_msg = nni_aio_get_msg(aio);
+		if (aio_msg != NULL) {
+			nni_aio_set_msg(aio, NULL);
+			nni_msg_free(aio_msg);
+		}
+		nng_aio_free(aio);
+	}
+	if (msg != NULL) {
+		nni_msg_free(msg);
 	}
 	nni_sock_rele(nsock);
 	return (ok);

@@ -10,7 +10,10 @@
 
 #include <string.h>
 
+#include <nng/supplemental/util/platform.h>
 #include <nuts.h>
+
+#include "core/nng_impl.h"
 
 static void
 cb_done(void *p)
@@ -29,6 +32,53 @@ cancel(nng_aio *aio, void *arg, int rv)
 {
 	*(int *) arg = rv;
 	nng_aio_finish(aio, rv);
+}
+
+typedef struct {
+	nng_aio        *aio;
+	nng_atomic_int *entered;
+	nng_atomic_int *release;
+} aio_reuse_gate;
+
+static void
+blocking_cancel(nni_aio *aio, void *arg, int rv)
+{
+	aio_reuse_gate *gate = arg;
+
+	nni_aio_finish_error(aio, rv);
+	nng_atomic_set(gate->entered, 1);
+	while (nng_atomic_get(gate->release) == 0) {
+		NUTS_SLEEP(1);
+	}
+}
+
+static void
+cancel_aio_thread(void *arg)
+{
+	nng_aio_cancel(arg);
+}
+
+typedef struct {
+	int cancels;
+	int cleanups;
+} cancel_reuse_counts;
+
+static void
+unexpected_cancel(nni_aio *aio, void *arg, int rv)
+{
+	cancel_reuse_counts *counts = arg;
+
+	NNI_ARG_UNUSED(aio);
+	NNI_ARG_UNUSED(rv);
+	counts->cancels++;
+}
+
+static void
+cleanup_count(void *arg)
+{
+	cancel_reuse_counts *counts = arg;
+
+	counts->cleanups++;
 }
 
 void
@@ -96,6 +146,59 @@ test_provider_cancel(void)
 	nng_aio_wait(aio);
 	NUTS_TRUE(rv == NNG_ECANCELED);
 	nng_aio_free(aio);
+}
+
+void
+test_aio_cancel_reuse_cleanup(void)
+{
+	nng_aio            *aio;
+	nng_thread         *thread;
+	nng_atomic_int     *entered;
+	nng_atomic_int     *release;
+	aio_reuse_gate      gate;
+	cancel_reuse_counts counts = { 0 };
+
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	NUTS_PASS(nng_atomic_alloc(&entered));
+	NUTS_PASS(nng_atomic_alloc(&release));
+	nng_atomic_set(entered, 0);
+	nng_atomic_set(release, 0);
+
+	NUTS_TRUE(nng_aio_begin(aio));
+	gate = (aio_reuse_gate) {
+		.aio     = aio,
+		.entered = entered,
+		.release = release,
+	};
+	nng_aio_defer(aio, blocking_cancel, &gate);
+	NUTS_PASS(nng_thread_create(&thread, cancel_aio_thread, aio));
+
+	uint64_t deadline = nuts_clock() + 3000;
+	while (nng_atomic_get(entered) == 0 && nuts_clock() < deadline) {
+		NUTS_SLEEP(1);
+	}
+	NUTS_TRUE(nng_atomic_get(entered) == 1);
+
+	/* Reuse the AIO while the old cancellation callback is still active.
+	 */
+	NUTS_TRUE(nng_aio_begin(aio));
+	NUTS_PASS(nni_aio_schedule_cleanup(
+	    aio, unexpected_cancel, &counts, cleanup_count));
+	nni_aio_finish(aio, 0, 0);
+
+	nni_aio_close(aio);
+	nng_atomic_set(release, 1);
+	nng_thread_destroy(thread);
+
+	NUTS_TRUE(counts.cleanups == 1);
+	NUTS_TRUE(counts.cancels == 0);
+	NUTS_TRUE(aio->a_cancel_fn == NULL);
+	NUTS_TRUE(aio->a_cancel_cleanup == NULL);
+	NUTS_TRUE(aio->a_cancel_arg == NULL);
+
+	nng_aio_free(aio);
+	nng_atomic_free(entered);
+	nng_atomic_free(release);
 }
 
 void
@@ -581,6 +684,7 @@ NUTS_TESTS = {
 	{ "sleep timeout", test_sleep_timeout },
 	{ "insane nio", test_insane_nio },
 	{ "provider cancel", test_provider_cancel },
+	{ "cancel reuse preserves cleanup", test_aio_cancel_reuse_cleanup },
 	{ "consumer cancel", test_consumer_cancel },
 	{ "traffic", test_traffic },
 	{ "explicit timeout", test_explicit_timeout },

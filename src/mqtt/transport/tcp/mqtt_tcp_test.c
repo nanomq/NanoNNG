@@ -22,6 +22,8 @@
 #define MQTT_V311_NOT_AUTHORIZED 0x05
 
 extern bool nni_mqtt_client_test_cancel_unack(nng_socket);
+extern bool nni_mqtt_client_test_subscribe_when_pipe_busy(nng_socket);
+extern bool nni_mqtt_client_test_queue_empty(nng_mqtt_client *);
 extern void nni_mqtt_client_test_set_cancel_hook(nni_cb, void *);
 extern void nni_mqtt_client_test_set_pipe_ready_hook(nni_cb, void *);
 
@@ -388,7 +390,7 @@ test_qos1_timeout_preserves_queued_send(void)
 		NUTS_SLEEP(1);
 	}
 	NUTS_ASSERT(!nng_aio_busy(unacked));
-	NUTS_TRUE(nng_aio_result(unacked) == NNG_ECANCELED);
+	NUTS_TRUE(nng_aio_result(unacked) == NNG_ETIMEDOUT);
 	NUTS_ASSERT(nng_aio_busy(queued));
 
 	nng_aio_set_timeout(server.accept_aio, 3000);
@@ -680,7 +682,7 @@ test_cached_send_context_close_is_safe(void)
 	 * the timeout callback holding a freed context pointer. */
 	NUTS_PASS(nng_ctx_close(ctx));
 	nng_aio_wait(aio);
-	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
 	NUTS_ASSERT(nng_aio_get_msg(aio) != NULL);
 
 	nng_aio_free(wire);
@@ -718,6 +720,16 @@ test_cancel_unack_removes_queued_send(void)
 
 	NUTS_PASS(nng_mqtt_client_open(&sock));
 	NUTS_TRUE(nni_mqtt_client_test_cancel_unack(sock));
+	NUTS_CLOSE(sock);
+}
+
+static void
+test_busy_pipe_queues_subscribe(void)
+{
+	nng_socket sock;
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_TRUE(nni_mqtt_client_test_subscribe_when_pipe_busy(sock));
 	NUTS_CLOSE(sock);
 }
 
@@ -818,7 +830,7 @@ test_bridge_queue_delays_offline_send_timeout(void)
 
 	/* No PUBACK: the timeout starts only after transmission. */
 	nng_aio_wait(aio);
-	NUTS_FAIL(nng_aio_result(aio), NNG_ECANCELED);
+	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
 	NUTS_ASSERT(nng_aio_get_msg(aio) != NULL);
 	nng_msg_free(nng_aio_get_msg(aio));
 	nng_aio_set_msg(aio, NULL);
@@ -1033,6 +1045,23 @@ free_wait_callback(nng_mqtt_client *client, nng_msg *msg, void *arg)
 	NNI_ARG_UNUSED(msg);
 	nng_atomic_set(state->calls, nng_atomic_get(state->calls) + 1);
 	test_blocking_hook(state->gate);
+}
+
+typedef struct {
+	nng_atomic_int *calls;
+	nng_atomic_int *nulls;
+} client_count_state;
+
+static void
+count_client_callback(nng_mqtt_client *client, nng_msg *msg, void *arg)
+{
+	client_count_state *state = arg;
+
+	NNI_ARG_UNUSED(client);
+	nng_atomic_set(state->calls, nng_atomic_get(state->calls) + 1);
+	if (msg == NULL) {
+		nng_atomic_set(state->nulls, nng_atomic_get(state->nulls) + 1);
+	}
 }
 
 typedef struct {
@@ -1291,6 +1320,98 @@ test_mqtt_client_free_waits_for_send_callback(void)
 }
 
 static void
+test_async_client_failure_drains_queue(void)
+{
+	nng_socket         sock;
+	nng_mqtt_client   *client;
+	client_count_state state;
+	nng_mqtt_topic_qos subscription = {
+		.qos   = 1,
+		.topic = { .buf = (uint8_t *) "out/test",
+		    .length     = strlen("out/test") },
+	};
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_PASS(nng_atomic_alloc(&state.calls));
+	NUTS_PASS(nng_atomic_alloc(&state.nulls));
+	nng_atomic_set(state.calls, 0);
+	nng_atomic_set(state.nulls, 0);
+
+	client = nng_mqtt_client_alloc(sock, count_client_callback, true);
+	NUTS_ASSERT(client != NULL);
+	client->obj = &state;
+	nng_aio_set_timeout(client->send_aio, 50);
+
+	NUTS_TRUE(
+	    nng_mqtt_subscribe_async(client, &subscription, 1, NULL) == 0);
+	NUTS_TRUE(
+	    nng_mqtt_subscribe_async(client, &subscription, 1, NULL) == 1);
+	NUTS_TRUE(
+	    nng_mqtt_subscribe_async(client, &subscription, 1, NULL) == 1);
+
+	uint64_t deadline = nuts_clock() + 3000;
+	while (nng_atomic_get(state.calls) < 3 && nuts_clock() < deadline) {
+		NUTS_SLEEP(1);
+	}
+	NUTS_TRUE(nng_atomic_get(state.calls) == 3);
+	NUTS_TRUE(nng_atomic_get(state.nulls) == 3);
+	NUTS_TRUE(nni_mqtt_client_test_queue_empty(client));
+
+	nng_mqtt_client_free(client, true);
+	NUTS_CLOSE(sock);
+	nng_atomic_free(state.calls);
+	nng_atomic_free(state.nulls);
+}
+
+static void
+test_async_client_full_queue_frees_request(void)
+{
+	nng_socket         sock;
+	nng_mqtt_client   *client;
+	client_count_state state;
+	nng_mqtt_topic_qos subscription = {
+		.qos   = 1,
+		.topic = { .buf = (uint8_t *) "out/test",
+		    .length     = strlen("out/test") },
+	};
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_PASS(nng_atomic_alloc(&state.calls));
+	NUTS_PASS(nng_atomic_alloc(&state.nulls));
+	nng_atomic_set(state.calls, 0);
+	nng_atomic_set(state.nulls, 0);
+
+	client = nng_mqtt_client_alloc(sock, count_client_callback, true);
+	NUTS_ASSERT(client != NULL);
+	client->obj = &state;
+
+	NUTS_TRUE(
+	    nng_mqtt_subscribe_async(client, &subscription, 1, NULL) == 0);
+	for (size_t i = 0; i < NNG_MAX_SEND_LMQ; i++) {
+		NUTS_TRUE(nng_mqtt_subscribe_async(
+		              client, &subscription, 1, NULL) == 1);
+	}
+	/* The rejected message is freed before it is ever encoded. */
+	NUTS_TRUE(
+	    nng_mqtt_subscribe_async(client, &subscription, 1, NULL) == -1);
+	nng_aio_cancel(client->send_aio);
+
+	uint64_t deadline = nuts_clock() + 5000;
+	while (nng_atomic_get(state.calls) < NNG_MAX_SEND_LMQ + 1 &&
+	    nuts_clock() < deadline) {
+		NUTS_SLEEP(1);
+	}
+	NUTS_TRUE(nng_atomic_get(state.calls) == NNG_MAX_SEND_LMQ + 1);
+	NUTS_TRUE(nng_atomic_get(state.nulls) == NNG_MAX_SEND_LMQ + 1);
+	NUTS_TRUE(nni_mqtt_client_test_queue_empty(client));
+
+	nng_mqtt_client_free(client, true);
+	NUTS_CLOSE(sock);
+	nng_atomic_free(state.calls);
+	nng_atomic_free(state.nulls);
+}
+
+static void
 test_cancel_callback_keeps_socket_alive(void)
 {
 	nng_socket       sock;
@@ -1392,6 +1513,7 @@ NUTS_TESTS = {
 	    test_qos0_send_timeout_while_disconnected },
 	{ "timeout removes a queued unacknowledged send",
 	    test_cancel_unack_removes_queued_send },
+	{ "busy pipe queues subscribe", test_busy_pipe_queues_subscribe },
 	{ "lmq remove preserves remaining order",
 	    test_lmq_remove_preserves_order },
 	{ "nng_sendmsg failure preserves message ownership",
@@ -1414,6 +1536,10 @@ NUTS_TESTS = {
 	    test_expired_cancel_blocks_aio_reuse },
 	{ "client free waits for send callback",
 	    test_mqtt_client_free_waits_for_send_callback },
+	{ "async client failure drains queued requests",
+	    test_async_client_failure_drains_queue },
+	{ "async client full queue frees request",
+	    test_async_client_full_queue_frees_request },
 	{ "cancel callback keeps socket alive",
 	    test_cancel_callback_keeps_socket_alive },
 	{ NULL, NULL },

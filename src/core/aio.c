@@ -80,7 +80,7 @@ static nni_reap_list aio_reap_list = {
 static void nni_aio_expire_add(nni_aio *);
 static void nni_aio_expire_rm(nni_aio *);
 
-static void
+static bool
 nni_aio_take_cancel(nni_aio *aio, nni_aio_cancel_fn *fnp,
     nni_aio_cancel_cleanup_fn *cleanupp, void **argp)
 {
@@ -90,6 +90,7 @@ nni_aio_take_cancel(nni_aio *aio, nni_aio_cancel_fn *fnp,
 	aio->a_cancel_fn      = NULL;
 	aio->a_cancel_cleanup = NULL;
 	aio->a_cancel_arg     = NULL;
+	return ((*fnp != NULL) || (*cleanupp != NULL));
 }
 
 static void
@@ -106,7 +107,8 @@ nni_aio_execute_cancel(nni_aio *aio, nni_aio_cancel_fn fn,
 	}
 
 	nni_mtx_lock(&eq->eq_mtx);
-	aio->a_canceling = false;
+	NNI_ASSERT(aio->a_canceling > 0);
+	aio->a_canceling--;
 	nni_cv_wake(&eq->eq_cv);
 	nni_mtx_unlock(&eq->eq_mtx);
 }
@@ -160,9 +162,8 @@ nni_aio_fini(nni_aio *aio)
 		nni_cv_wait(&eq->eq_cv);
 	}
 	nni_aio_expire_rm(aio);
-	nni_aio_take_cancel(aio, &fn, &cleanup, &arg);
-	if ((fn != NULL) || (cleanup != NULL)) {
-		aio->a_canceling = true;
+	if (nni_aio_take_cancel(aio, &fn, &cleanup, &arg)) {
+		aio->a_canceling++;
 	}
 	nni_mtx_unlock(&eq->eq_mtx);
 
@@ -247,10 +248,9 @@ nni_aio_stop(nni_aio *aio)
 
 		nni_mtx_lock(&eq->eq_mtx);
 		nni_aio_expire_rm(aio);
-		nni_aio_take_cancel(aio, &fn, &cleanup, &arg);
 		aio->a_stop = true;
-		if ((fn != NULL) || (cleanup != NULL)) {
-			aio->a_canceling = true;
+		if (nni_aio_take_cancel(aio, &fn, &cleanup, &arg)) {
+			aio->a_canceling++;
 		}
 		nni_mtx_unlock(&eq->eq_mtx);
 
@@ -275,10 +275,9 @@ nni_aio_close(nni_aio *aio)
 
 		nni_mtx_lock(&eq->eq_mtx);
 		nni_aio_expire_rm(aio);
-		nni_aio_take_cancel(aio, &fn, &cleanup, &arg);
 		aio->a_stop = true;
-		if ((fn != NULL) || (cleanup != NULL)) {
-			aio->a_canceling = true;
+		if (nni_aio_take_cancel(aio, &fn, &cleanup, &arg)) {
+			aio->a_canceling++;
 		}
 		nni_mtx_unlock(&eq->eq_mtx);
 
@@ -321,7 +320,7 @@ nni_aio_wait_cancel(nni_aio *aio)
 	nni_aio_expire_q *eq = aio->a_expire_q;
 
 	nni_mtx_lock(&eq->eq_mtx);
-	while (aio->a_expiring || aio->a_canceling) {
+	while (aio->a_expiring || (aio->a_canceling != 0)) {
 		nni_cv_wait(&eq->eq_cv);
 	}
 	nni_mtx_unlock(&eq->eq_mtx);
@@ -462,10 +461,12 @@ nni_aio_begin(nni_aio *aio)
 	for (unsigned i = 0; i < NNI_NUM_ELEMENTS(aio->a_outputs); i++) {
 		aio->a_outputs[i] = NULL;
 	}
-	aio->a_result    = 0;
-	aio->a_count     = 0;
-	aio->a_cancel_fn = NULL;
-	aio->a_abort     = false;
+	aio->a_result         = 0;
+	aio->a_count          = 0;
+	aio->a_cancel_fn      = NULL;
+	aio->a_cancel_cleanup = NULL;
+	aio->a_cancel_arg     = NULL;
+	aio->a_abort          = false;
 	aio->a_serial++;
 	if (aio->a_serial == 0) {
 		aio->a_serial = 1;
@@ -473,11 +474,13 @@ nni_aio_begin(nni_aio *aio)
 
 	// We should not reschedule anything at this point.
 	if (aio->a_stop) {
-		aio->a_result    = NNG_ECANCELED;
-		aio->a_cancel_fn = NULL;
-		aio->a_expire    = NNI_TIME_NEVER;
-		aio->a_sleep     = false;
-		aio->a_expire_ok = false;
+		aio->a_result         = NNG_ECANCELED;
+		aio->a_cancel_fn      = NULL;
+		aio->a_cancel_cleanup = NULL;
+		aio->a_cancel_arg     = NULL;
+		aio->a_expire         = NNI_TIME_NEVER;
+		aio->a_sleep          = false;
+		aio->a_expire_ok      = false;
 		nni_mtx_unlock(&eq->eq_mtx);
 
 		return (NNG_ECANCELED);
@@ -559,16 +562,13 @@ nni_aio_abort(nni_aio *aio, int rv)
 
 	nni_mtx_lock(&eq->eq_mtx);
 	nni_aio_expire_rm(aio);
-	nni_aio_take_cancel(aio, &fn, &cleanup, &arg);
-	if ((fn == NULL) && (cleanup == NULL)) {
+	if (!nni_aio_take_cancel(aio, &fn, &cleanup, &arg)) {
 		// We haven't been scheduled yet,
 		// so make sure that the schedule will abort.
-		if (!aio->a_canceling) {
-			aio->a_abort  = true;
-			aio->a_result = rv;
-		}
+		aio->a_abort  = true;
+		aio->a_result = rv;
 	} else {
-		aio->a_canceling = true;
+		aio->a_canceling++;
 	}
 	nni_mtx_unlock(&eq->eq_mtx);
 
@@ -592,19 +592,13 @@ nni_aio_finish_impl(
 	nni_mtx_lock(&eq->eq_mtx);
 
 	nni_aio_expire_rm(aio);
-	fn      = NULL;
-	cleanup = NULL;
-	arg     = NULL;
-	/*
-	 * The cancellation owner takes the callback and cleanup together. If a
-	 * callback is already running, that owner must release cleanup after
-	 * it returns; touching the argument here would race with the callback.
-	 */
-	if (!aio->a_canceling) {
-		nni_aio_take_cancel(aio, &fn, &cleanup, &arg);
-		if (cleanup != NULL) {
-			aio->a_canceling = true;
-		}
+	nni_aio_take_cancel(aio, &fn, &cleanup, &arg);
+	if (cleanup != NULL) {
+		/*
+		 * The cancellation owner took its own fields before running.
+		 * Any cleanup still present here belongs to this completion.
+		 */
+		aio->a_canceling++;
 	}
 	NNI_ARG_UNUSED(fn);
 	aio->a_result     = rv;
@@ -810,8 +804,8 @@ nni_aio_expire_loop(void *arg)
 			aio->a_cancel_fn      = NULL;
 			aio->a_cancel_cleanup = NULL;
 			aio->a_cancel_arg     = NULL;
-			if (cancel_fn != NULL) {
-				aio->a_canceling = true;
+			if ((cancel_fn != NULL) || (cleanup != NULL)) {
+				aio->a_canceling++;
 			}
 
 			// We let the cancel function handle the completion.
@@ -820,16 +814,9 @@ nni_aio_expire_loop(void *arg)
 			// to its natural conclusion.
 			if (cancel_fn != NULL || cleanup != NULL) {
 				nni_mtx_unlock(mtx);
-				if (cancel_fn != NULL) {
-					cancel_fn(aio, cancel_arg, rv);
-				}
-				if (cleanup != NULL) {
-					cleanup(cancel_arg);
-				}
+				nni_aio_execute_cancel(
+				    aio, cancel_fn, cleanup, cancel_arg, rv);
 				nni_mtx_lock(mtx);
-				if (cancel_fn != NULL) {
-					aio->a_canceling = false;
-				}
 			}
 			aio->a_expiring = false;
 			nni_cv_wake(cv);

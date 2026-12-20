@@ -163,9 +163,9 @@ extern void         nni_aio_set_timeout(nni_aio *, nng_duration);
 extern void         nni_aio_set_expire(nni_aio *, nni_time);
 extern nng_duration nni_aio_get_timeout(nni_aio *);
 extern nni_time     nni_aio_get_expire(nni_aio *);
-// nni_aio_wait_cancel waits until an in-progress expiration or cancellation
-// callback has returned. Callers reusing an AIO must not hold locks required
-// by that callback.
+// nni_aio_wait_cancel waits until in-progress expiration or cancellation
+// callbacks and their cleanup hooks have returned. Callers reusing an AIO
+// must not hold locks required by those callbacks.
 extern void         nni_aio_wait_cancel(nni_aio *);
 extern void         nni_aio_get_iov(nni_aio *, unsigned *, nni_iov **);
 extern void         nni_aio_normalize_timeout(nni_aio *, nng_duration);
@@ -181,8 +181,9 @@ extern void         nni_aio_bump_count(nni_aio *, size_t);
 // nni_aio_finish_error on this aio.)
 extern int nni_aio_schedule(nni_aio *, nni_aio_cancel_fn, void *);
 // nni_aio_schedule_cleanup arms the timeout and registers a cleanup hook that
-// runs exactly once after natural completion or cancellation. Cleanup runs
-// before the AIO completion task is dispatched.
+// runs exactly once after natural completion or cancellation. On natural
+// completion cleanup runs before the task is dispatched. On cancellation the
+// cancel callback may dispatch the task before cleanup runs.
 extern int nni_aio_schedule_cleanup(
     nni_aio *, nni_aio_cancel_fn, void *, nni_aio_cancel_cleanup_fn);
 // nni_aio_schedule_cancel registers cancellation and cleanup without arming
@@ -250,9 +251,9 @@ struct nng_aio {
 	bool         a_sleep;      // Sleeping with no action
 	bool         a_expire_ok;  // Expire from sleep is ok
 	bool         a_expiring;   // Expiration in progress
-	bool         a_canceling;  // Cancel callback in progress
 	bool         a_use_expire; // Use expire instead of timeout
 	bool         a_abort;      // Abort the operation.
+	unsigned     a_canceling;  // Active cancel callbacks and cleanup hooks
 	nni_task     a_task;
 
 	// Read/write operations.
