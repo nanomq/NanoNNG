@@ -472,6 +472,37 @@ test_batch_insert_client_offline_msg(void)
 
 	TEST_CHECK(
 	    nni_mqtt_qos_db_set_client_offline_msg_batch(db, &lmq, "emqx", 4) == 0);
+	TEST_CHECK(nni_lmq_empty(&lmq));
+
+	nni_msg *msg;
+	nni_mqtt_msg_alloc(&msg, 0);
+	nni_mqtt_msg_set_packet_type(msg, NNG_MQTT_CONNECT);
+	nni_mqtt_msg_set_connect_proto_version(msg, 4);
+	nni_mqtt_msg_set_connect_keep_alive(msg, 70);
+	nni_mqtt_msg_encode(msg);
+	TEST_CHECK(nni_lmq_put(&lmq, msg) == 0);
+	int count_before =
+	    nni_mqtt_qos_db_get_client_offline_msg_count(db, "emqx");
+
+	/* A failed transaction must retain its messages for a later retry. */
+	TEST_CHECK(sqlite3_exec(
+	               db, "PRAGMA query_only = ON;", NULL, NULL, NULL) ==
+	    SQLITE_OK);
+	TEST_CHECK(
+	    nni_mqtt_qos_db_set_client_offline_msg_batch(db, &lmq, "emqx", 4) !=
+	    0);
+	TEST_CHECK(nni_lmq_len(&lmq) == 1);
+	TEST_CHECK(nni_mqtt_qos_db_get_client_offline_msg_count(
+	               db, "emqx") == count_before);
+	TEST_CHECK(sqlite3_exec(
+	               db, "PRAGMA query_only = OFF;", NULL, NULL, NULL) ==
+	    SQLITE_OK);
+	TEST_CHECK(
+	    nni_mqtt_qos_db_set_client_offline_msg_batch(db, &lmq, "emqx", 4) ==
+	    0);
+	TEST_CHECK(nni_lmq_empty(&lmq));
+	TEST_CHECK(nni_mqtt_qos_db_get_client_offline_msg_count(
+	               db, "emqx") == count_before + 1);
 	nni_lmq_fini(&lmq);
 	nni_mqtt_qos_db_close(db);
 }

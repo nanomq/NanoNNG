@@ -116,6 +116,16 @@ nni_lmq_get(nni_lmq *lmq, nng_msg **mp)
 	return (0);
 }
 
+int
+nni_lmq_peek(nni_lmq *lmq, size_t index, nng_msg **mp)
+{
+	if (lmq == NULL || mp == NULL || index >= lmq->lmq_len) {
+		return (NNG_EAGAIN);
+	}
+	*mp = lmq->lmq_msgs[(lmq->lmq_get + index) & lmq->lmq_mask];
+	return (0);
+}
+
 size_t
 nni_lmq_remove(nni_lmq *lmq, nng_msg *msg)
 {

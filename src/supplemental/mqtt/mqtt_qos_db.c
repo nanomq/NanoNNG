@@ -52,6 +52,26 @@ static void set_main(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id,
     uint8_t qos, nni_msg *msg);
 
 static int
+sqlite_error_to_nng(int rc)
+{
+	switch (rc) {
+	case SQLITE_OK:
+		return (0);
+	case SQLITE_NOMEM:
+		return (NNG_ENOMEM);
+	case SQLITE_FULL:
+		return (NNG_ENOSPC);
+	case SQLITE_BUSY:
+	case SQLITE_LOCKED:
+		return (NNG_EBUSY);
+	case SQLITE_READONLY:
+		return (NNG_EPERM);
+	default:
+		return (NNG_EINTERNAL);
+	}
+}
+
+static int
 create_client_msg_table(sqlite3 *db)
 {
 	char sql[] = "CREATE TABLE IF NOT EXISTS " table_client_msg ""
@@ -1126,83 +1146,144 @@ int
 nni_mqtt_qos_db_set_client_offline_msg(
     sqlite3 *db, nni_msg *msg, const char *config_name, uint8_t proto_ver)
 {
+	if (db == NULL || msg == NULL || config_name == NULL) {
+		return (NNG_EINVAL);
+	}
 	char sql[] = "INSERT INTO " table_client_offline_msg
 	             " (proto_ver, data, info_id ) "
 	             "VALUES ( ?, ?, (SELECT id FROM " table_client_info
 	             " WHERE config_name = ? LIMIT 1 ))";
+	int      rv   = 0;
 	size_t   len  = 0;
 	uint8_t *blob = nni_mqtt_msg_serialize(msg, &len, proto_ver);
 
 	if (!blob) {
 		printf("nni_mqtt_msg_serialize failed\n");
-		nni_msg_free(msg);
-		return -1;
+		return (NNG_EINTERNAL);
 	}
 
-	sqlite3_stmt *stmt;
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
+	sqlite3_stmt *stmt = NULL;
+	if ((rv = sqlite3_exec(db, "BEGIN IMMEDIATE;", 0, 0, 0)) !=
+	    SQLITE_OK) {
+		nng_free(blob, len);
+		return (sqlite_error_to_nng(rv));
+	}
+	if ((rv = sqlite3_prepare_v2(
+	         db, sql, strlen(sql), &stmt, 0)) != SQLITE_OK) {
+		(void) sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		nng_free(blob, len);
+		return (sqlite_error_to_nng(rv));
+	}
 	sqlite3_reset(stmt);
-	sqlite3_bind_int(stmt, 1, proto_ver);
-	sqlite3_bind_blob64(stmt, 2, blob, len, SQLITE_TRANSIENT);
-	sqlite3_bind_text(
-	    stmt, 3, config_name, strlen(config_name), SQLITE_TRANSIENT);
-	sqlite3_step(stmt);
+	rv = sqlite3_bind_int(stmt, 1, proto_ver);
+	if (rv == SQLITE_OK) {
+		rv = sqlite3_bind_blob64(
+		    stmt, 2, blob, len, SQLITE_TRANSIENT);
+	}
+	if (rv == SQLITE_OK) {
+		rv = sqlite3_bind_text(stmt, 3, config_name,
+		    strlen(config_name), SQLITE_TRANSIENT);
+	}
+	if (rv == SQLITE_OK) {
+		rv = sqlite3_step(stmt);
+	}
 	sqlite3_finalize(stmt);
 	nng_free(blob, len);
-	int rv = sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	if (rv != SQLITE_DONE) {
+		(void) sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		return (sqlite_error_to_nng(rv));
+	}
+	rv = sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	if (rv != SQLITE_OK) {
+		(void) sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		return (sqlite_error_to_nng(rv));
+	}
 	nni_msg_free(msg);
-	return rv;
+	return (0);
 }
 
 int
 nni_mqtt_qos_db_set_client_offline_msg_batch(
     sqlite3 *db, nni_lmq *lmq, const char *config_name, uint8_t proto_ver)
 {
+	int rv = SQLITE_OK;
+
+	if (db == NULL || lmq == NULL || config_name == NULL) {
+		return (NNG_EINVAL);
+	}
+	size_t lmq_len = nni_lmq_len(lmq);
+	if (lmq_len == 0) {
+		return (0);
+	}
 	int info_id = get_client_info_id(db, config_name);
-	if(info_id < 0) {
-		return -1;
+	if (info_id < 0) {
+		return (NNG_EINTERNAL);
 	}
 
 	char sql[] =
 	    "INSERT INTO " table_client_offline_msg " ( data, proto_ver, info_id ) "
 	    "VALUES ( ? , ? , ?)";
 
-	sqlite3_stmt *stmt;
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	size_t lmq_len = nni_lmq_len(lmq);
+	sqlite3_stmt *stmt = NULL;
+	if ((rv = sqlite3_exec(db, "BEGIN IMMEDIATE;", 0, 0, 0)) !=
+	    SQLITE_OK) {
+		return (sqlite_error_to_nng(rv));
+	}
+	if ((rv = sqlite3_prepare_v2(
+	         db, sql, strlen(sql), &stmt, 0)) != SQLITE_OK) {
+		(void) sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		return (sqlite_error_to_nng(rv));
+	}
 	for (size_t i = 0; i < lmq_len; i++) {
-		nni_msg *msg;
-		if (nni_lmq_get(lmq, &msg) == 0) {
-			/* Raw transport acknowledgements have no MQTT
-			 * protocol data and must not enter the cache. */
-			if (nni_msg_get_proto_data(msg) == NULL) {
-				nni_msg_free(msg);
-				continue;
-			}
-			size_t   len = 0;
-			uint8_t *blob =
-			    nni_mqtt_msg_serialize(msg, &len, proto_ver);
-			if (!blob) {
-				printf("nni_mqtt_msg_serialize failed\n");
-				nni_msg_free(msg);
-				continue;
-			}
-			sqlite3_reset(stmt);
-			sqlite3_bind_blob64(
-			    stmt, 1, blob, len, SQLITE_TRANSIENT);
-			sqlite3_bind_int(stmt, 2, proto_ver);
-			sqlite3_bind_int(stmt, 3, info_id);
-			sqlite3_step(stmt);
-			nng_free(blob, len);
-			nni_msg_free(msg);
+		nni_msg *msg = NULL;
+		if (nni_lmq_peek(lmq, i, &msg) != 0) {
+			rv = SQLITE_ERROR;
+			break;
 		}
+		/* Raw transport acknowledgements have no MQTT protocol data
+		 * and must not enter the cache. */
+		if (nni_msg_get_proto_data(msg) == NULL) {
+			continue;
+		}
+		size_t   len = 0;
+		uint8_t *blob =
+		    nni_mqtt_msg_serialize(msg, &len, proto_ver);
+		if (blob == NULL) {
+			printf("nni_mqtt_msg_serialize failed\n");
+			rv = SQLITE_ERROR;
+			break;
+		}
+		sqlite3_reset(stmt);
+		sqlite3_clear_bindings(stmt);
+		rv = sqlite3_bind_blob64(
+		    stmt, 1, blob, len, SQLITE_TRANSIENT);
+		if (rv == SQLITE_OK) {
+			rv = sqlite3_bind_int(stmt, 2, proto_ver);
+		}
+		if (rv == SQLITE_OK) {
+			rv = sqlite3_bind_int(stmt, 3, info_id);
+		}
+		if (rv == SQLITE_OK) {
+			rv = sqlite3_step(stmt);
+		}
+		nng_free(blob, len);
+		if (rv != SQLITE_DONE) {
+			break;
+		}
+		rv = SQLITE_OK;
 	}
 	sqlite3_finalize(stmt);
-	int rv = sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-
-	return rv;
+	if (rv != SQLITE_OK) {
+		(void) sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		return (sqlite_error_to_nng(rv));
+	}
+	if ((rv = sqlite3_exec(db, "COMMIT;", 0, 0, 0)) != SQLITE_OK) {
+		(void) sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		return (sqlite_error_to_nng(rv));
+	}
+	/* The database now owns serialized copies. */
+	nni_lmq_flush(lmq);
+	return (0);
 }
 
 int
@@ -1234,31 +1315,55 @@ nni_mqtt_qos_db_get_client_offline_msg(
     sqlite3 *db, int64_t *row_id, const char *config_name)
 {
 	nni_msg *     msg = NULL;
-	sqlite3_stmt *stmt;
+	sqlite3_stmt *stmt = NULL;
+	int           rv;
 
+	if (row_id != NULL) {
+		*row_id = 0;
+	}
+	if (db == NULL || row_id == NULL || config_name == NULL) {
+		return (NULL);
+	}
 	char sql[] = "SELECT id, proto_ver, data FROM " table_client_offline_msg
 	             " WHERE info_id = (SELECT id FROM " table_client_info
 	             " WHERE config_name = ? LIMIT 1) "
 	             " ORDER BY id ASC LIMIT 1 ";
 
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-	sqlite3_bind_text(
-	    stmt, 1, config_name, strlen(config_name), SQLITE_TRANSIENT);
+	if ((rv = sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0)) !=
+	    SQLITE_OK) {
+		return (NULL);
+	}
+	if ((rv = sqlite3_bind_text(stmt, 1, config_name,
+	         strlen(config_name), SQLITE_TRANSIENT)) != SQLITE_OK) {
+		sqlite3_finalize(stmt);
+		return (NULL);
+	}
 
 	if (SQLITE_ROW == sqlite3_step(stmt)) {
-		*row_id            = sqlite3_column_int64(stmt, 0);
-		uint8_t  proto_ver = sqlite3_column_int(stmt, 1);
-		size_t   nbyte     = (size_t) sqlite3_column_bytes16(stmt, 2);
-		uint8_t *bytes     = sqlite3_malloc(nbyte);
-		memcpy(bytes, sqlite3_column_blob(stmt, 2), nbyte);
-		// deserialize blob data to nni_msg
-		msg = nni_mqtt_msg_deserialize(bytes, nbyte, false, proto_ver);
-		sqlite3_free(bytes);
+		int64_t       id        = sqlite3_column_int64(stmt, 0);
+		uint8_t       proto_ver = sqlite3_column_int(stmt, 1);
+		int           nbyte     = sqlite3_column_bytes(stmt, 2);
+		const void   *blob      = sqlite3_column_blob(stmt, 2);
+		uint8_t      *bytes     = NULL;
+
+		if (nbyte > 0 && blob != NULL) {
+			bytes = sqlite3_malloc((int) nbyte);
+			if (bytes == NULL) {
+				sqlite3_finalize(stmt);
+				return (NULL);
+			}
+			memcpy(bytes, blob, (size_t) nbyte);
+			msg = nni_mqtt_msg_deserialize(
+			    bytes, (size_t) nbyte, false, proto_ver);
+			sqlite3_free(bytes);
+		}
+		/*
+		 * A non-zero row id with a NULL message tells the caller that
+		 * this row is unreadable and can be discarded.
+		 */
+		*row_id = id;
 	}
 	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
 
 	return msg;
 }
@@ -1274,17 +1379,34 @@ nni_mqtt_qos_db_remove_oldest_client_offline_msg(
 int
 nni_mqtt_qos_db_remove_client_offline_msg(sqlite3 *db, int64_t row_id)
 {
-	sqlite3_stmt *stmt;
+	sqlite3_stmt *stmt = NULL;
+	int           rv;
 	char sql[] = "DELETE FROM " table_client_offline_msg " WHERE id = ?";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
 
-	sqlite3_bind_int64(stmt, 1, row_id);
-	sqlite3_step(stmt);
+	if (db == NULL) {
+		return (SQLITE_MISUSE);
+	}
+	if ((rv = sqlite3_exec(db, "BEGIN IMMEDIATE;", 0, 0, 0)) !=
+	    SQLITE_OK) {
+		return (rv);
+	}
+	if ((rv = sqlite3_prepare_v2(
+	         db, sql, strlen(sql), &stmt, 0)) != SQLITE_OK) {
+		(void) sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		return (rv);
+	}
+	if ((rv = sqlite3_bind_int64(stmt, 1, row_id)) == SQLITE_OK) {
+		rv = sqlite3_step(stmt);
+	}
 	sqlite3_finalize(stmt);
-
-	return sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	if (rv != SQLITE_DONE) {
+		(void) sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		return (rv);
+	}
+	if ((rv = sqlite3_exec(db, "COMMIT;", 0, 0, 0)) != SQLITE_OK) {
+		(void) sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+	}
+	return (rv);
 }
 
 int
@@ -1575,7 +1697,20 @@ void
 nni_mqtt_sqlite_db_fini(nni_mqtt_sqlite_option *sqlite_opt)
 {
 	if (sqlite_opt != NULL &&
+	    sqlite_opt->sqlite_conf != NULL &&
 	    sqlite_opt->sqlite_conf->enable) {
+		if (sqlite_opt->db != NULL &&
+		    !nni_lmq_empty(&sqlite_opt->offline_cache)) {
+			int rv = nni_mqtt_qos_db_set_client_offline_msg_batch(
+			    sqlite_opt->db, &sqlite_opt->offline_cache,
+			    sqlite_opt->bridge_name, sqlite_opt->proto_ver);
+			if (rv != 0) {
+				log_error("failed to persist %zu offline MQTT "
+				          "messages before close: %s",
+				    nni_lmq_len(&sqlite_opt->offline_cache),
+				    nng_strerror(rv));
+			}
+		}
 		nni_lmq_fini(&sqlite_opt->offline_cache);
 		nni_strfree(sqlite_opt->db_name);
 		nni_mqtt_qos_db_close(sqlite_opt->db);

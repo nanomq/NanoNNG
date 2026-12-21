@@ -467,6 +467,8 @@ nni_aio_begin(nni_aio *aio)
 	aio->a_cancel_cleanup = NULL;
 	aio->a_cancel_arg     = NULL;
 	aio->a_abort          = false;
+	/* a_expire_ok is only valid for the sleep that set it. */
+	aio->a_expire_ok      = false;
 	aio->a_serial++;
 	if (aio->a_serial == 0) {
 		aio->a_serial = 1;
