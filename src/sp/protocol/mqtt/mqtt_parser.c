@@ -251,94 +251,51 @@ str_append(char **dest, const char *str)
 	return strlen(new_str);
 }
 
-/**
- * @brief safe copy limit size of src data to dest
- * 	  return null and -1 strlen if buffer overflow
- * @param src 
- * @param pos the index cursor of processed packet, will be moved
- * @param str_len target size of data
- * @param limit max size of data copied
- * @return uint8_t* NULL if overflow or not utf-8
- */
-uint8_t *
-copyn_utf8_str(const uint8_t *src, uint32_t *pos, int *str_len, int limit)
+// Both binary and UTF-8 fields start with a two-byte length. Only an
+// explicit zero length denotes an empty field. Errors return length -1.
+static inline uint8_t *
+copy_mqtt_string(const uint8_t *src, uint32_t *pos, int *str_len, int limit,
+    bool validate_utf8)
 {
-	*str_len      = 0;
-	uint8_t *dest = NULL;
-	int      max;
+	uint16_t len;
+	uint8_t *dest;
 
-	// remaining length must > 2 for a valid length
-	if (limit < 2)
-		return NULL;
-	max = limit + *pos;
-
-	NNI_GET16(src + (*pos), *str_len);
-	*pos = (*pos) + 2;
-	if (*str_len > (limit-2)) {
-		//buffer overflow
-		*str_len = -1;
+	*str_len = -1;
+	if (src == NULL || pos == NULL || limit < 2 ||
+	    *pos > UINT32_MAX - (uint32_t) limit) {
 		return NULL;
 	}
-	if (*str_len > 0) {
-		if (utf8_check((const char *) (src + *pos), *str_len) ==
-		    ERR_SUCCESS) {
-			if ((dest = nng_alloc(*str_len + 1)) == NULL) {
-				*str_len = 0;
-				return NULL;
-			}
-			memcpy(dest, src + (*pos), *str_len);
-			dest[*str_len] = '\0';
-			*pos           = (*pos) + (*str_len);
-			if ((int)*pos > max) {
-				nng_free(dest, *str_len + 1);
-				*str_len = -1;
-				return NULL;
-			}
-		} else {
-			log_warn("UTF-8 check failed!");
-			*str_len = -1;
-		}
-	}
-	return dest;
-}
-
-/**
- * copy size of limit binary string to dst without utf8_check
- *
- * @param dest output string
- * @param src input bytes
- * @param pos
- * @return string length 0: empty string, >0 : normal utf-8
- * string
- */
-uint8_t *
-copyn_str(const uint8_t *src, uint32_t *pos, int *str_len, int limit)
-{
-	*str_len      = 0;
-	uint8_t *dest = NULL;
-
-	if (!src || !pos || limit < 2) {
+	NNI_GET16(src + *pos, len);
+	*pos += 2;
+	if (len == 0) {
 		*str_len = 0;
 		return NULL;
 	}
-
-	NNI_GET16(src + (*pos), *str_len);
-
-	*pos = (*pos) + 2;
-	if (*str_len > (limit-2)) {
-		//buffer overflow
-		*str_len = -1;
+	if (len > limit - 2 ||
+	    (validate_utf8 && utf8_check((const char *) src + *pos, len) !=
+	            ERR_SUCCESS)) {
+		return NULL;
 	}
-	if (*str_len > 0) {
-		if ((dest = nng_zalloc(*str_len + 1)) == NULL) {
-			*str_len = 0;
-			return NULL;
-		}
-		memcpy(dest, src + (*pos), *str_len);
-		dest[*str_len] = '\0';
-		*pos           = (*pos) + (*str_len);
+	if ((dest = nng_alloc(len + 1)) == NULL) {
+		return NULL;
 	}
+	memcpy(dest, src + *pos, len);
+	dest[len] = '\0';
+	*pos += len;
+	*str_len = len;
 	return dest;
+}
+
+uint8_t *
+copyn_utf8_str(const uint8_t *src, uint32_t *pos, int *str_len, int limit)
+{
+	return copy_mqtt_string(src, pos, str_len, limit, true);
+}
+
+uint8_t *
+copyn_str(const uint8_t *src, uint32_t *pos, int *str_len, int limit)
+{
+	return copy_mqtt_string(src, pos, str_len, limit, false);
 }
 
 int
@@ -562,36 +519,54 @@ conn_param_set_will_property(conn_param *cparam, property *prop)
 int32_t
 conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 {
-	uint32_t len, tmp, pos = 0;
-	uint8_t  rm_len = 0, len_of_var = 0;
-	int      len_of_str = 0;
-	int32_t  rv         = 0;
+	uint32_t len, tmp, pos;
+	int      len_of_str;
+	int32_t  rv = 0;
 
-	cparam->mount_point = NULL;
-	if (packet[pos] != CMD_CONNECT) {
+	if (max < 2 || packet[0] != CMD_CONNECT) {
 		return PROTOCOL_ERROR;
-	} else {
-		pos++;
 	}
-	// remaining length
-	len = get_var_integer(packet + pos, &rm_len);
-	pos += rm_len;
-	log_trace("remaining length: %d", len);
+	cparam->mount_point = NULL;
+	struct pos_buf header = {
+		.curpos = packet + 1,
+		.endpos = packet + (max < 5 ? max : 5),
+	};
+	if (read_variable_integer(&header, &len) != MQTT_SUCCESS) {
+		return PROTOCOL_ERROR;
+	}
+	pos = (uint32_t) (header.curpos - packet);
+	if (len > max - pos) {
+		return PROTOCOL_ERROR;
+	}
+	// A trailing credential must fit in this CONNECT, even if more
+	// data follows in the caller's buffer.
+	max = pos + len;
 	// protocol name
 	cparam->pro_name.body =
 	    (char *) copyn_utf8_str(packet, &pos, &len_of_str, max - pos);
+	if (cparam->pro_name.body == NULL || max - pos < 4) {
+		return PROTOCOL_ERROR;
+	}
 	cparam->pro_name.len = len_of_str;
-	// At least 4 bytes left in valid CONNECT & proname must be valid
-	rv = (cparam->pro_name.body == NULL || len_of_str < 0 || pos + 4 > max)
-	    ? PROTOCOL_ERROR
-	    : 0;
-	if (rv != 0)
-		return rv;
 	log_trace("pro_name: %s", cparam->pro_name.body);
-	// protocol ver to be compatible with 0x84 (highest bit represents bridge)
-	cparam->pro_ver = packet[pos] & 0x07;
+	// Only the high bit is reserved for bridge connections (e.g. 0x84).
+	uint8_t ver = packet[pos++] & 0x7f;
+	if (len_of_str == 4 &&
+	    memcmp(cparam->pro_name.body, MQTT_PROTOCOL_NAME, 4) == 0) {
+		if (ver != MQTT_PROTOCOL_VERSION_v311 &&
+		    ver != MQTT_PROTOCOL_VERSION_v5) {
+			return UNSUPPORTED_PROTOCOL_VERSION;
+		}
+	} else if (len_of_str == 6 &&
+	    memcmp(cparam->pro_name.body, MQTT_PROTOCOL_NAME_v31, 6) == 0) {
+		if (ver != MQTT_PROTOCOL_VERSION_v31) {
+			return UNSUPPORTED_PROTOCOL_VERSION;
+		}
+	} else {
+		return PROTOCOL_ERROR;
+	}
+	cparam->pro_ver = ver;
 	log_trace("pro_ver: %d", cparam->pro_ver);
-	pos++;
 	// connect flag
 	cparam->con_flag    = packet[pos];
 	cparam->clean_start = (cparam->con_flag & 0x02) >> 1;
@@ -605,10 +580,7 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 	}
 
 	log_trace("conn flag:%x", cparam->con_flag);
-	if ((cparam->will_flag == 1 && cparam->will_qos > 2) ||
-	    (strncmp(cparam->pro_name.body, MQTT_PROTOCOL_NAME, 4) != 0 &&
-	    strncmp(cparam->pro_name.body, MQTT_PROTOCOL_NAME_v31, 6) != 0) ||
-	    cparam->pro_ver > 5 || cparam->pro_ver < 3) {
+	if (cparam->will_flag && cparam->will_qos > 2) {
 		log_info("Malformed CONNECT: Invalid cparam %d %d %s ver %d",
 				 cparam->will_flag, cparam->will_qos, cparam->pro_name.body, cparam->pro_ver);
 		return PROTOCOL_ERROR;
@@ -621,38 +593,10 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 
 	// properties
 	if (cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
-		// check length
-		log_trace("Decoding MQTT V5 Properties");
-		if (pos + 3 > max) {
-			log_warn("Malformed CONNECT: incomplete len");
+		// The property decoder checks the variable length and its span.
+		if (max - pos < 3) { // Property length and Client ID length
 			return PROTOCOL_ERROR;
 		}
-		// cparam->prop_len = (uint32_t) get_var_integer(packet + pos,
-		// 											  &len_of_var);
-
-		uint8_t  temp;
-
-		len_of_var = 0;
-		int i      = 0;
-
-		do {
-			temp             = *(packet + pos + len_of_var);
-			cparam->prop_len = cparam->prop_len +
-			    (uint32_t) (temp & 0x7f) * (power(0x80, i));
-			len_of_var++;
-			if (pos + len_of_var >= max) {
-				log_warn("Malformed CONNECT: var len > packet len");
-				return PROTOCOL_ERROR;
-			}
-		} while ((temp & 0x80) > 0 && i++ < 4);
-
-		if (cparam->prop_len >
-		    (max - pos - 1 - cparam->will_flag * 2)) {
-			log_warn("Malformed CONNECT: incomplete len");
-			return PROTOCOL_ERROR;
-		}
-		log_debug("remain len %d max len %d prop len %d pos %d",
-				   len, max, cparam->prop_len, pos);
 		cparam->properties = decode_buf_properties(
 		    packet, max, &pos, &cparam->prop_len, true);
 		if (cparam->prop_len == (uint32_t)-1) {
@@ -676,10 +620,16 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 	log_trace("id is %s", cparam->clientid.body);
 
 	if (len_of_str == 0) {
+		if (cparam->pro_ver != MQTT_PROTOCOL_VERSION_v5 &&
+		    !cparam->clean_start) {
+			return CLIENT_IDENTIFIER_NOT_VALID;
+		}
 		char clientid_r[20] = {0};
 		snprintf(clientid_r, 20, "nanomq-%08x", nni_random());
 		clientid_r[19]        = '\0';
-		cparam->clientid.body = nng_strdup(clientid_r);
+		if ((cparam->clientid.body = nng_strdup(clientid_r)) == NULL) {
+			return SERVER_UNAVAILABLE;
+		}
 		cparam->clientid.len  = strlen(clientid_r);
 		cparam->assignedid    = true;
 	} else if (len_of_str < 0) {
@@ -760,48 +710,31 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 		return PROTOCOL_ERROR;
 	}
 
-	// username
-	if (rv == 0 && (cparam->con_flag & 0x80) > 0) {
+	// MQTT 3.1 lets Remaining Length override a credential flag at
+	// the end of CONNECT. A partial length prefix is still invalid.
+	bool legacy = cparam->pro_ver == MQTT_PROTOCOL_VERSION_v31;
+	if ((cparam->con_flag & 0x80) && !(legacy && pos == max)) {
 		cparam->username.body =
-		    (char *) copyn_utf8_str(packet, &pos, &len_of_str, max-pos);
-		cparam->username.len = len_of_str;
-		rv                   = len_of_str <= 0 ? PAYLOAD_FORMAT_INVALID : 0;
-		if (len_of_str == 0) {
-			log_warn("0 length of username found! It is a malformed CONNECT!\
-					  But we let it bypass rules due to compatiblity.");
-			rv = 0;
-		} else if (rv != 0) {
-			return rv;
+		    (char *) copyn_utf8_str(packet, &pos, &len_of_str, max - pos);
+		if (len_of_str < 0) {
+			return PAYLOAD_FORMAT_INVALID;
 		}
-		log_trace(
-		    "username: %s %d", cparam->username.body, len_of_str);
-		log_trace("pos after username: [%d]", pos);
+		cparam->username.len = len_of_str;
 	}
-	// password
-	if (rv == 0 && (cparam->con_flag & 0x40) > 0) {
+	if ((cparam->con_flag & 0x40) && !(legacy && pos == max)) {
 		if (cparam->username.body == NULL &&
 		    cparam->pro_ver != MQTT_PROTOCOL_VERSION_v5) {
-			log_warn("Got password but no username!");
 			return PROTOCOL_ERROR;
 		}
 		cparam->password.body =
-		    copyn_utf8_str(packet, &pos, &len_of_str, max-pos);
-		cparam->password.len = len_of_str;
-		rv                   = len_of_str <= 0 ? PAYLOAD_FORMAT_INVALID : 0;
-		if (len_of_str == 0) {
-			log_warn("0 length of passwd found! It is a malformed CONNECT!\
-					  But we let it bypass rules due to compatiblity.");
-			rv = 0;
-		} else if (rv != 0) {
-			log_warn("MQTT Packet password parsing error!");
-			return rv;
+		    copyn_utf8_str(packet, &pos, &len_of_str, max - pos);
+		if (len_of_str < 0) {
+			return PAYLOAD_FORMAT_INVALID;
 		}
-		log_trace(
-		    "password: %s [%d]", cparam->password.body, len_of_str);
-		log_trace("pos after password: [%d]", pos);
+		cparam->password.len = len_of_str;
 	}
 	log_trace("pos: [%d] len: [%d]", pos, len);
-	if (len + rm_len + 1 != pos) {
+	if (pos != max) {
 		log_error("Protocol error in connect handler");
 		rv = PROTOCOL_ERROR;
 	}
@@ -874,6 +807,7 @@ nmq_connack_session(nng_msg *msg, bool session)
 static void
 conn_param_init(conn_param *cparam)
 {
+	cparam->pro_ver         = 0;
 	cparam->con_flag        = 0;
 	cparam->pro_name.len    = 0;
 	cparam->pro_name.body   = NULL;
