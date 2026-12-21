@@ -1543,7 +1543,7 @@ mqtt_quic_ctx_send(void *arg, nni_aio *aio)
 			}
 #else
 			if (!nni_list_active(&s->send_queue, aio)) {
-				// cache aio
+				// TODO Honor timeouts while the send AIO is queued.
 				nni_list_append(&s->send_queue, aio);
 				nni_mtx_unlock(&s->mtx);
 				log_warn("client sending msg while disconnected! cached");
