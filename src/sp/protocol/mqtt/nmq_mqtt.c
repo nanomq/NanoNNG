@@ -47,11 +47,7 @@ struct nano_ctx {
 	// Protected by sock->lk. A reentrant receive is held in raio, off recvq.
 	bool       recv_active;
 	bool       closed;
-	// when resending
-	nano_pipe    *spipe, *qos_pipe; // send pipe
-	nni_aio      *saio;             // send aio
 	nni_aio      *raio;             // recv aio
-	nni_list_node sqnode;
 	nni_list_node rqnode;
 };
 
@@ -301,13 +297,6 @@ nano_ctx_close(void *arg)
 	log_trace("nano_ctx_close");
 	nni_mtx_lock(&s->lk);
 	ctx->closed = true;
-	if ((aio = ctx->saio) != NULL) {
-		// nano_pipe *pipe = ctx->spipe;
-		ctx->saio     = NULL;
-		ctx->spipe    = NULL;
-		ctx->qos_pipe = NULL;
-		nni_aio_finish_error(aio, NNG_ECLOSED);
-	}
 	if ((aio = ctx->raio) != NULL) {
 		nni_list_node_remove(&ctx->rqnode);
 		ctx->raio = NULL;
@@ -332,33 +321,12 @@ nano_ctx_init(void *carg, void *sarg)
 	nano_ctx  *ctx = carg;
 
 	log_trace("&&&&&&&& nano_ctx_init %p &&&&&&&&&", ctx);
-	NNI_LIST_NODE_INIT(&ctx->sqnode);
 	NNI_LIST_NODE_INIT(&ctx->rqnode);
 
 	ctx->sock    = s;
 	ctx->pipe_id = 0;
 	ctx->recv_active = false;
 	ctx->closed = false;
-}
-
-static void
-nano_ctx_cancel_send(nni_aio *aio, void *arg, int rv)
-{
-	nano_ctx  *ctx = arg;
-	nano_sock *s   = ctx->sock;
-
-	log_trace("*********** nano_ctx_cancel_send ***********");
-	nni_mtx_lock(&s->lk);
-	if (ctx->saio != aio) {
-		nni_mtx_unlock(&s->lk);
-		return;
-	}
-	nni_list_node_remove(&ctx->sqnode);
-	ctx->saio = NULL;
-	nni_mtx_unlock(&s->lk);
-
-	nni_msg_header_clear(nni_aio_get_msg(aio)); // reset the headers
-	nni_aio_finish_error(aio, rv);
 }
 
 static void
@@ -376,9 +344,11 @@ nano_ctx_send(void *arg, nni_aio *aio)
 
 	msg = nni_aio_get_msg(aio);
 
-	if (nni_aio_begin(aio) != 0) {
+	// Fanout reuses this AIO for every destination. Only the message
+	// passes to the pipe, and the caller completes the entire batch.
+	if (nni_aio_begin_sync(aio) != 0) {
+		nni_aio_set_msg(aio, NULL);
 		nni_msg_free(msg);
-		log_error("Aio misuesed!");
 		return;
 	}
 
@@ -442,7 +412,8 @@ nano_ctx_send(void *arg, nni_aio *aio)
 		return;
 	}
 
-	if ((rv = nni_aio_schedule(aio, nano_ctx_cancel_send, ctx)) != 0) {
+	// Honor cancellation and a zero timeout without retaining the context.
+	if ((rv = nni_aio_schedule(aio, NULL, NULL)) != 0) {
 		nni_msg_free(msg);
 		nni_mtx_unlock(&p->lk);
 		nni_aio_set_msg(aio, NULL);
