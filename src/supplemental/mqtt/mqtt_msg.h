@@ -99,6 +99,27 @@ typedef struct mqtt_connack_vhdr_t {
 	property *properties;
 } mqtt_connack_vhdr;
 
+// Only two CONNECT failures require a pre-v5 refusal. A zero length
+// tells the transport to close silently.
+static inline size_t
+nni_mqtt_connack_refusal(uint8_t buf[5], uint8_t ver, int reason)
+{
+	if (ver == MQTT_PROTOCOL_VERSION_v5) {
+		buf[3] = MALFORMED_PACKET;
+		buf[4] = 0; // Property Length
+	} else if (reason == UNSUPPORTED_PROTOCOL_VERSION) {
+		buf[3] = 0x01;
+	} else if (reason == CLIENT_IDENTIFIER_NOT_VALID) {
+		buf[3] = 0x02;
+	} else {
+		return 0;
+	}
+	buf[0] = CMD_CONNACK;
+	buf[1] = ver == MQTT_PROTOCOL_VERSION_v5 ? 3 : 2;
+	buf[2] = 0; // Session Present
+	return 2 + buf[1];
+}
+
 typedef struct mqtt_publish_vhdr_t {
 	mqtt_buf  topic_name;
 	uint8_t   proto_ver;

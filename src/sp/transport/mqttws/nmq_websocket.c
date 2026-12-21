@@ -104,6 +104,7 @@ struct ws_pipe {
 	nni_aio    *txaio;
 	nni_aio    *rxaio;
 	nni_aio    *qsaio;
+	uint8_t     txaio_cmd; // WS consumes the message before the callback
 	uint8_t     qsaio_cmd; // type of the ack in flight on qsaio
 	nni_pipe   *npipe;
 	conn_param *ws_param;
@@ -164,9 +165,17 @@ wstran_pipe_send_cb(void *arg)
 		}
 		if (rv != 0) {
 			nni_aio_finish_error(uaio, rv);
+		} else if (p->txaio_cmd == CMD_DISCONNECT) {
+			// Match TCP/TLS. Let the protocol close the pipe after sending.
+			nni_aio_finish_error(uaio, NNG_ECLOSED);
 		} else {
 			nni_aio_finish(uaio, 0, 0);
 		}
+	} else if (p->npipe == NULL) {
+		// A refusal is the only send before the pipe is handed off.
+		nni_mtx_unlock(&p->mtx);
+		nni_reap(&ws_pipe_reap_list, p);
+		return;
 	}
 	nni_mtx_unlock(&p->mtx);
 }
@@ -371,6 +380,10 @@ wstran_pipe_recv_cb(void *arg)
 	size_t  index    = 0;
 	// Negotiation shall be processed alone
 	if ((*ptr & 0xF0) == CMD_CONNECT) {
+		if (p->ws_param != NULL) {
+			p->err_code = PROTOCOL_ERROR;
+			goto reset;
+		}
 		conn_msg = p->tmp_msg;
 		p->tmp_msg = NULL;
 		p->gotrxhead = 0;
@@ -523,11 +536,31 @@ done:
 			}
 		}
 		// CONNECT shall be sent & decode alone, or is a bug from Client
-		if (conn_handler(nni_msg_body(conn_msg), p->ws_param,
-		        nni_msg_len(conn_msg)) != 0) {
+		rv = conn_handler(nni_msg_body(conn_msg), p->ws_param,
+		    nni_msg_len(conn_msg));
+		if (rv != 0) {
 			nni_atomic_set_bool(&p->closed, true);
 			p->err_code = PROTOCOL_ERROR;
-			goto skip;
+			if (p->ep_aio == NULL ||
+			    p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+				goto reset;
+			}
+			size_t size = nni_mqtt_connack_refusal(
+			    p->txlen, p->ws_param->pro_ver, rv);
+			nni_msg_clear(conn_msg);
+			if (size == 0 ||
+			    nni_msg_append(conn_msg, p->txlen, size) != 0) {
+				goto reset;
+			}
+			// Resume accepting immediately. The send callback reaps
+			// this orphan once the reused CONNECT buffer is sent.
+			p->ep_aio = NULL;
+			nni_aio_finish_error(uaio, NNG_ECONNABORTED);
+			nni_aio_set_msg(p->txaio, conn_msg);
+			nni_aio_set_timeout(p->txaio, 15000);
+			nng_stream_send(p->ws, p->txaio);
+			nni_mtx_unlock(&p->mtx);
+			return;
 		}
 		log_trace("MQTT Clientid is %s", p->ws_param->clientid.body);
 		conn_param_apply_mount_point(p->ws_param, p->mount_point);
@@ -1034,7 +1067,8 @@ send:
 	nni_aio_set_msg(p->txaio, msg);
 	nni_aio_set_msg(aio, NULL);
 
-	if (nni_msg_cmd_type(msg) == CMD_CONNACK) {
+	p->txaio_cmd = nni_msg_cmd_type(msg);
+	if (p->txaio_cmd == CMD_CONNACK) {
 		uint8_t *header_ptr = nni_msg_header(msg);
 		if (*(header_ptr + 3) != 0x00) {
 			nni_atomic_set_bool(&p->closed, true);
@@ -1313,7 +1347,8 @@ send:
 	nni_aio_set_msg(p->txaio, msg);
 	nni_aio_set_msg(aio, NULL);
 
-	if (nni_msg_cmd_type(msg) == CMD_CONNACK) {
+	p->txaio_cmd = nni_msg_cmd_type(msg);
+	if (p->txaio_cmd == CMD_CONNACK) {
 		uint8_t *header_ptr = nni_msg_header(msg);
 		if (*(header_ptr + 3) != 0x00) {
 			nni_atomic_set_bool(&p->closed, true);
@@ -1342,10 +1377,11 @@ wstran_pipe_send_start(ws_pipe *p)
 		nni_msg_free(msg);
 		return;
 	}
-	if (p->ws_param->pro_ver == 4) {
+	if (p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v311 ||
+	    p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v31) {
 		wstran_pipe_send_start_v4(p, msg, aio);
 		return;
-	} else if (p->ws_param->pro_ver == 5) {
+	} else if (p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
 		wstran_pipe_send_start_v5(p, msg, aio);
 		return;
 	}
