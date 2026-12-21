@@ -549,9 +549,14 @@ tlstran_pipe_recv_cb(void *arg)
 	log_trace("tlstran_pipe_recv_cb %p\n", p);
 	nni_mtx_lock(&p->mtx);
 	aio = nni_list_first(&p->recvq);
-	if ((rv = nni_aio_result(rxaio)) != 0) {
-		int raw_rv = rv;
-		log_warn("nni aio recv error!! %s\n", nng_strerror(rv));
+	int raw_rv = nni_aio_result(rxaio);
+	if ((rv = raw_rv) != 0) {
+		// TLS can report ECLOSED for peer EOF as well as local teardown.
+		bool local_close = raw_rv == NNG_ECLOSED &&
+		    (nni_atomic_get_bool(&p->closed) || nni_pipe_get_status(p->npipe));
+		if (!local_close) {
+			log_warn("nni aio recv error!! %s", nng_strerror(raw_rv));
+		}
 		nni_pipe_bump_error(p->npipe, rv);
 		if (rv == NNG_ECONNRESET || rv == NNG_ECONNSHUT || rv == NNG_ECLOSED) {
 			// peer shutting down
@@ -561,10 +566,16 @@ tlstran_pipe_recv_cb(void *arg)
 		} else {
 			rv = NMQ_UNSEPECIFY_ERROR;
 		}
-		if (p->tcp_cparam != NULL) {
+		if (!local_close && p->tcp_cparam != NULL) {
 			log_warn("mqtts recv error mapped clientid=*** username=*** ip=%s pipe=%u raw_rv=%d raw_error=%s reason_code=0x%02x",
 			    p->tcp_cparam->ip_addr_v4, nni_pipe_id(p->npipe),
 			    raw_rv, nng_strerror(raw_rv), rv);
+		} else if (!local_close) {
+			log_warn("mqtts recv error mapped pipe=%u raw_rv=%d raw_error=%s reason_code=0x%02x",
+			    nni_pipe_id(p->npipe), raw_rv, nng_strerror(raw_rv),
+			    rv);
+		}
+		if (p->tcp_cparam != NULL) {
 			log_debug("mqtts recv error mapped clientid=%.*s username=%.*s ip=%s pipe=%u raw_rv=%d raw_error=%s reason_code=0x%02x",
 			    p->tcp_cparam->clientid.len,
 			    p->tcp_cparam->clientid.body,
@@ -572,10 +583,6 @@ tlstran_pipe_recv_cb(void *arg)
 			    p->tcp_cparam->username.body,
 			    p->tcp_cparam->ip_addr_v4, nni_pipe_id(p->npipe),
 			    raw_rv, nng_strerror(raw_rv), rv);
-		} else {
-			log_warn("mqtts recv error mapped pipe=%u raw_rv=%d raw_error=%s reason_code=0x%02x",
-			    nni_pipe_id(p->npipe), raw_rv, nng_strerror(raw_rv),
-			    rv);
 		}
 		goto recv_error;
 	}

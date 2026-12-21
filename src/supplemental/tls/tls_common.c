@@ -141,7 +141,7 @@ tls_conn_cb(void *arg)
 		nng_stream_free(&conn->stream);
 		return;
 	}
-	log_warn("tls tcp layer is connected");
+	log_debug("tls tcp layer is connected");
 
 	tcp = nni_aio_get_output(&conn->conn_aio, 0);
 
@@ -175,7 +175,6 @@ tls_dialer_dial(void *arg, nng_aio *aio)
 	tls_dialer *d = arg;
 	int         rv;
 	tls_conn *  conn;
-	log_warn("tls tcp dialer is running");
 
 	if (nni_aio_begin(aio) != 0) {
 		return;
@@ -192,7 +191,7 @@ tls_dialer_dial(void *arg, nng_aio *aio)
 		return;
 	}
 
-	log_warn("tls tcp dialer is started");
+	log_debug("tls tcp dialer is started");
 	nng_stream_dialer_dial(d->d, &conn->conn_aio);
 }
 
@@ -982,7 +981,11 @@ static void
 tls_tcp_error(tls_conn *conn, int rv)
 {
 	// An error here is fatal.  Shut it all down.
-	log_warn("TLS encounter error %d Shut it all down.", rv);
+	if (conn->hs_done && rv == NNG_ECLOSED) {
+		log_debug("TLS connection closed (rv=%d)", rv);
+	} else {
+		log_warn("TLS encounter error %d Shut it all down.", rv);
+	}
 	nni_aio *aio;
 	nng_stream_close(conn->tcp);
 	nni_aio_close(&conn->tcp_send);
@@ -1004,7 +1007,7 @@ tls_do_handshake(tls_conn *conn)
 	rv = conn->ops.handshake((void *) (conn + 1));
 	if (rv == NNG_EAGAIN) {
 		// We need more data.
-		log_warn("read more data from tls layer ...");
+		log_debug("read more data from tls layer ...");
 		return (false);
 	}
 	if (rv == 0) {

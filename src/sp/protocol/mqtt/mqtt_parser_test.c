@@ -1,3 +1,4 @@
+#include "core/nng_impl.h"
 #include "nng/protocol/mqtt/mqtt_parser.h"
 #include <assert.h>
 #include <nuts.h>
@@ -216,7 +217,44 @@ test_shared_filter_skip()
 	NUTS_ASSERT(shared_filter_skip(NULL) == NULL);
 }
 
+#ifdef ENABLE_LOG
+static unsigned status_logs;
+
+static void
+capture_connection_log(log_event *ev)
+{
+	if (strcmp(ev->func, "nano_msg_notify") == 0) {
+		NUTS_TRUE(ev->level == NNG_LOG_DEBUG);
+		status_logs++;
+	}
+}
+
+static void
+test_connection_logs(void)
+{
+	conn_param cp = { .pro_ver = 4, .clientid = { "client", 6 } };
+	int levels[] = { NNG_LOG_WARN, NNG_LOG_DEBUG };
+
+	for (unsigned i = 0; i < NNI_NUM_ELEMENTS(levels); i++) {
+		status_logs = 0;
+		NUTS_PASS(log_add_callback(
+		    capture_connection_log, NULL, levels[i], NULL, NULL));
+		// Status messages are independent of the configured log level.
+		nng_msg *online  = nano_msg_notify(&cp, 0, 0, true);
+		nng_msg *offline = nano_msg_notify(&cp, 0, 0, false);
+		log_clear_callback();
+		NUTS_TRUE(online != NULL && offline != NULL);
+		nng_msg_free(online);
+		nng_msg_free(offline);
+		NUTS_TRUE(status_logs == (levels[i] == NNG_LOG_DEBUG ? 2 : 0));
+	}
+}
+#endif
+
 NUTS_TESTS = {
+#ifdef ENABLE_LOG
+	{ "debug connection logs and status notifications", test_connection_logs },
+#endif
 	{ "mqtt_parser pub_extras", test_pub_extra },
 	{ "mqtt_parser utf8_check", test_utf8_check },
 	{ "mqtt_parser get_utf8_str", test_get_utf8_str },

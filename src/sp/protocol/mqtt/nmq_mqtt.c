@@ -188,7 +188,17 @@ nano_pipe_timer_cb(void *arg)
 	rv = nng_aio_result(&p->aio_timer);
 	if (rv != 0) {
 		if (rv == NNG_ECONNABORTED) {
-			log_warn("closing pipe due to session conflict");
+#ifdef ENABLE_LOG
+			// Only decrement returns the new value atomically in NNG.
+			// Count down from zero to give each callback a unique sample.
+			static nni_atomic_u64 conflicts;
+			uint64_t total = 0 - nni_atomic_dec64_nv(&conflicts);
+			if (total == 1 || total % 100 == 0) {
+				log_warn("closing pipe %u due to session conflict "
+				    "(total=%llu)", npipe->p_id,
+				    (unsigned long long) total);
+			}
+#endif
 			nni_pipe_close(p->pipe);
 		}
 		return;
@@ -796,7 +806,7 @@ auth_verify:
 			if (nni_pipe_peer(old->pipe) != 0) {
 				log_error("Session restore failed!");
 			} else {
-				log_info("resuming session %u with %u",
+				log_debug("resuming session %u with %u",
 				    npipe->p_id, old->pipe->p_id);
 			}
 			p->id = nni_pipe_id(npipe);
@@ -821,7 +831,7 @@ auth_verify:
 			    is_sqlite, old->nano_qos_db);
 #endif
 			nni_id_remove(&s->cached_sessions, p->pipe->p_id);
-			log_info("cleaning session %u from cache", p->pipe->p_id);
+			log_debug("cleaning session %u from cache", p->pipe->p_id);
 		}
 	}
 #ifdef NNG_SUPP_SQLITE
@@ -944,17 +954,10 @@ nano_pipe_close(void *arg)
 	if (clientid) {
 		nni_pipe *new_pipe = NULL;
 		if (nni_pipe_find(&new_pipe, npipe->p_id) == 0) {
-			log_debug("keep session id [%s] ", p->conn_param->clientid.body);
+			// A replacement can inherit this session when its pipe starts.
+			log_debug("session stored %u (%s)",
+			    npipe->p_id, new_pipe == npipe ? "disconnect" : "takeover");
 			nni_pipe_rele(new_pipe);
-			if (new_pipe == npipe) {
-				log_info("A keeping Session is step down");
-			} else {
-				// client with session stored is kicking itself
-				log_info("A keeping Session is kicked out");
-				// also cache kicked session
-				// merging 2 pipes together in pipe start
-			}
-			log_info("session stored %u", npipe->p_id);
 			nni_id_set(&s->cached_sessions, npipe->p_id, p);
 			// set event to false avoid of sending the disconnecting msg
 			p->event     = false;
@@ -994,7 +997,6 @@ nano_pipe_close(void *arg)
 	// TODO send disconnect msg to client if needed.
 	// depends on MQTT V5 reason code
 	// create disconnect event msg
-	log_warn("*** pipe close!");
 	log_debug("%s pipe close!", p->conn_param->clientid.body);
 	if (p->event) {
 		msg = nano_msg_notify(p->conn_param,

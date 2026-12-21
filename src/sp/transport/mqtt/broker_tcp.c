@@ -181,8 +181,7 @@ tcptran_pipe_init(void *arg, nni_pipe *npipe)
 	cid = (char *) conn_param_get_clientid(p->tcp_cparam);
 	clientid_key = nanomq_siphash_32(cid, conn_param_get_clientid_len(p->tcp_cparam), NULL);
 	rv = nni_pipe_set_pid(npipe, clientid_key);
-	log_info("change p_id by hashing *** to %d rv %d", clientid_key, rv);
-	log_debug("change p_id by hashing %s to %d rv %d", cid, clientid_key, rv);
+	log_debug("change p_id by hashing %s to %u rv %d", cid, clientid_key, rv);
 	p->npipe    = npipe;
 	p->conn_buf = NULL;
 	p->busy     = false;
@@ -626,8 +625,11 @@ tcptran_pipe_recv_cb(void *arg)
 
 	aio = nni_list_first(&p->recvq);
 
-	if ((rv = nni_aio_result(rxaio)) != 0 ) {
-		log_warn("nni aio recv error!! %s\n", nng_strerror(rv));
+	int raw_rv = nni_aio_result(rxaio);
+	if ((rv = raw_rv) != 0) {
+		if (raw_rv != NNG_ECLOSED) {
+			log_warn("nni aio recv error!! %s", nng_strerror(raw_rv));
+		}
 		nni_pipe_bump_error(p->npipe, rv);
 		if (rv == NNG_ECONNRESET || rv == NNG_ECONNSHUT ||
 		    rv == NNG_ECLOSED) {
@@ -898,7 +900,11 @@ recv_error:
 	nni_aio_set_msg(aio, NULL);
 	// error code cannot be 0. otherwise connection will sustain
 	nni_aio_finish_error(aio, rv);
-	log_warn("tcptran_pipe_recv_cb: recv_error rv: %d\n", rv);
+	if (raw_rv == NNG_ECLOSED) {
+		log_debug("TCP receive closed (raw_rv=%d, reason=%d)", raw_rv, rv);
+	} else {
+		log_warn("tcptran_pipe_recv_cb: recv_error rv: %d", rv);
+	}
 	return;
 }
 

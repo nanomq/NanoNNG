@@ -466,31 +466,80 @@ nni_pipe_inc_packetid(nni_pipe *p)
 int
 nni_pipe_set_pid(nni_pipe *new_pipe, uint32_t id)
 {
-	int rv;
+	int       rv;
 	nni_pipe *p;
+	bool      kick;
+
 	// remove the id set by NNG
 	nni_mtx_lock(&pipes_lk);
 	nni_id_remove(&pipes, new_pipe->p_id);
 	new_pipe->p_id = id;
-	#ifdef NNG_ENABLE_STATS
+#ifdef NNG_ENABLE_STATS
 	nni_stat_set_id(&new_pipe->st_root, (int) new_pipe->p_id);
 	nni_stat_set_id(&new_pipe->st_id, (int) new_pipe->p_id);
-	#endif
-	// we leave session restore job to protocol layer.
-	if ((p = nni_id_get(&pipes, id)) != NULL) {
-		rv = nni_id_set(&pipes, id, new_pipe);
-		// Kick out duplicated Client ID
-		nni_mtx_unlock(&pipes_lk);
-		if (!nni_atomic_get_bool(&p->cache) || rv != 0) {
-			log_error("Client ID collision or set ID failed!");
-			// Must close old pipe first to make it like a normal disconnect
-			// so that new pipe can inherit.
-			nni_pipe_close(p);
-		}
-		return rv;
+#endif
+	// A closed pipe can remain in the map until asynchronous cleanup.
+	// Leave cached sessions to the protocol layer.
+	p    = nni_id_get(&pipes, id);
+	rv   = nni_id_set(&pipes, id, new_pipe);
+	kick = p != NULL && !nni_pipe_is_closed(p) &&
+	    (!nni_atomic_get_bool(&p->cache) || rv != 0);
+	if (kick) {
+		p->p_ref++; // Keep the old pipe alive across unlock and close.
 	}
 
-	rv = nni_id_set(&pipes, id, new_pipe);
+#ifdef ENABLE_LOG
+	// One window for all clients, protected by pipes_lk. Any new
+	// connection can flush the previous window, even without a collision.
+	enum { LOG_LIMIT = 3, WINDOW_SECONDS = 10 };
+	static nni_time window_start;
+	static unsigned collisions;
+	unsigned        previous  = 0;
+	unsigned        current   = 0;
+	nni_time        elapsed   = 0;
+	bool            collision = kick && rv == 0;
+
+	// Ordinary connections only need the clock if a summary is pending.
+	if (collision || collisions > LOG_LIMIT) {
+		nni_time now = nni_clock();
+		// Some platforms use a wall clock that can move backwards.
+		if (collisions == 0 || now < window_start) {
+			window_start = now;
+		}
+		elapsed = now - window_start;
+		if (elapsed >= WINDOW_SECONDS * NNI_SECOND) {
+			previous     = collisions;
+			collisions   = 0;
+			window_start = now;
+		}
+		if (collision) {
+			current = ++collisions;
+		}
+	}
+#endif
 	nni_mtx_unlock(&pipes_lk);
+
+#ifdef ENABLE_LOG
+	if (previous > LOG_LIMIT) {
+		log_error("Client ID collision summary: %u in %ds "
+		    "(%u suppressed, window ended %us ago)",
+		    previous, WINDOW_SECONDS, previous - LOG_LIMIT,
+		    (unsigned) (elapsed / NNI_SECOND - WINDOW_SECONDS));
+	}
+	if (current != 0 && current <= LOG_LIMIT) {
+		log_error("Client ID collision (pipe %u)%s", (unsigned) id,
+		    current == LOG_LIMIT
+		        ? ". Further collisions will be summarized"
+		        : "");
+	}
+#endif
+	if (rv != 0) {
+		log_error("Failed to set pipe ID %u (error %d)",
+		    (unsigned) id, rv);
+	}
+	if (kick) {
+		nni_pipe_close(p);
+		nni_pipe_rele(p);
+	}
 	return rv;
 }

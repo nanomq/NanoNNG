@@ -1378,11 +1378,11 @@ nano_msg_notify(conn_param *cparam, uint8_t code, uint8_t retain, bool online)
 		snprintf(buff, 256, CONNECT_MSG, username, nni_timestamp(),
 		    proto_name, cparam->keepalive_mqtt, code, cparam->pro_ver,
 		    clientid, cparam->clean_start, ip_addr);
-		log_warn("%s online!", clientid);
+		log_debug("%s online!", clientid);
 	} else {
 		snprintf(buff, 256, DISCONNECT_MSG, username, nni_timestamp(),
 		    code, clientid, ip_addr);
-		log_warn("%s offline!", clientid);
+		log_debug("%s offline!", clientid);
 	}
 
     string.body = buff;
