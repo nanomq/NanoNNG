@@ -400,12 +400,20 @@ wstran_pipe_recv_cb(void *arg)
 	const size_t recv_slots = 1 + nni_lmq_cap(&p->recvlmq) -
 	    nni_lmq_len(&p->recvlmq);
 
-	uint8_t *baseptr = ptr;
+	uint8_t *baseptr         = ptr;
+	bool     pending_filters = false;
 	// At least one msg is ready when we got here.
 	while (index < p->gotrxhead) {
 		size_t avail = p->gotrxhead - index;
 		if (avail < 2) {
 			// Need at least 1 byte fixed header + 1 byte Remaining Length.
+			break;
+		}
+		uint8_t cmd          = baseptr[index] & 0xf0;
+		bool    terminal_ack = cmd == CMD_PUBACK || cmd == CMD_PUBCOMP;
+		if (terminal_ack && pending_filters) {
+			// A rejected filter discards the rest of the frame. Leave
+			// this ACK buffered until we know it can update the QoS DB.
 			break;
 		}
 		pos = 1;
@@ -456,11 +464,10 @@ wstran_pipe_recv_cb(void *arg)
 			goto reset;
 		}
 		memcpy(nni_msg_body(new), baseptr + index + pos, (size_t) len);
-		nni_msg_set_cmd_type(new, baseptr[index] & 0xf0);
+		nni_msg_set_cmd_type(new, cmd);
 		nni_msg_set_conn_param(new, p->ws_param);
 		// Filter terminal ACKs before they consume a reserved delivery slot.
-		uint8_t cmd = nni_msg_cmd_type(new);
-		if (cmd == CMD_PUBACK || cmd == CMD_PUBCOMP) {
+		if (terminal_ack) {
 			uint16_t packet_id;
 			uint8_t reason_code;
 			property *prop = NULL;
@@ -495,6 +502,8 @@ wstran_pipe_recv_cb(void *arg)
 				index += pkt_len;
 				continue;
 			}
+		} else if (cmd == CMD_SUBSCRIBE || cmd == CMD_UNSUBSCRIBE) {
+			pending_filters = true;
 		}
 		cvector_push_back(msg_vec, new);
 		index += pkt_len;
@@ -595,15 +604,6 @@ done:
 	}
 	for (size_t i = 0; i < cvector_size(msg_vec); i++) {
 		nni_msg  *vmsg = msg_vec[i];
-		// Transfer this packet to its provisional receive slot.
-		if (smsg == NULL) {
-			smsg = vmsg;
-		} else if ((rv = nni_lmq_put(&p->recvlmq, vmsg)) != 0) {
-			// The vector still owns vmsg; reset releases it on failure.
-			p->err_code = SERVER_UNAVAILABLE;
-			goto reset;
-		}
-		msg_vec[i] = NULL;
 		uint8_t   qos_pac;
 		property *prop        = NULL;
 		uint8_t   reason_code = 0;
@@ -625,7 +625,7 @@ done:
 					} else {
 						rv = NNG_ECLOSED;
 						p->err_code = QUOTA_EXCEEDED;
-						goto skip;
+						goto reset;
 					}
 				}
 
@@ -637,14 +637,14 @@ done:
 					log_warn("Wrong QoS level!");
 					rv = NNG_ECLOSED;
 					p->err_code = PROTOCOL_ERROR;
-					goto skip;
+					goto reset;
 				}
 				if ((packet_id = nni_msg_get_pub_pid(vmsg)) ==
 				    0) {
 					log_warn("0 Packet ID in QoS Message!");
 					rv = NNG_ECLOSED;
 					p->err_code = PROTOCOL_ERROR;
-					goto skip;
+					goto reset;
 				}
 			}
 		} else if (cmd == CMD_PUBREC) {
@@ -652,7 +652,7 @@ done:
 			        p->ws_param->pro_ver)) != 0) {
 				log_warn("decode PUBREC variable header failed!");
 				p->err_code = PROTOCOL_ERROR;
-				goto skip;
+				goto reset;
 			}
 			ack_cmd = CMD_PUBREL;
 		} else if (cmd == CMD_PUBREL) {
@@ -660,29 +660,44 @@ done:
 			        p->ws_param->pro_ver)) != 0) {
 				log_warn("decode PUBREL variable header failed!");
 				p->err_code = PROTOCOL_ERROR;
-				goto skip;
+				goto reset;
 			}
 			ack_cmd = CMD_PUBCOMP;
-		} else if (cmd == CMD_UNSUBSCRIBE) {
-			// extract sub id
-			// Remove Subid RAP Topic stored
-			if (nmq_unsubinfo_decode(vmsg, p->npipe->subinfol,
-			        p->ws_param->pro_ver) < 0) {
-				log_error("Invalid unsubscribe packet!");
-				rv = PROTOCOL_ERROR;
-				goto skip;
-			}
-		} else if (cmd == CMD_SUBSCRIBE) {
-			// extract sub id
-			// Store Subid RAP Topic for sub
-			if (nmq_subinfo_decode(vmsg, p->npipe->subinfol,
-					p->ws_param->pro_ver) < 0) {
-				log_error("Invalid subscribe packet!");
-				rv = PROTOCOL_ERROR;
-				goto skip;
+		} else if (cmd == CMD_SUBSCRIBE || cmd == CMD_UNSUBSCRIBE) {
+			nni_list *list = p->npipe->subinfol;
+			uint8_t   ver  = p->ws_param->pro_ver;
+			int count = cmd == CMD_SUBSCRIBE
+			    ? nmq_subinfo_decode(vmsg, list, ver)
+			    : nmq_unsubinfo_decode(vmsg, list, ver);
+			if (count < 0) {
+				p->err_code = PROTOCOL_ERROR;
+				if (smsg == NULL) {
+					goto reset;
+				}
+				// Commit only the valid prefix. Report the error on
+				// the first receive after its queue has drained.
+				for (; i < cvector_size(msg_vec); i++) {
+					nni_msg_free(msg_vec[i]);
+				}
+				// A partial packet or a full queue can leave more of this
+				// frame buffered. A cached session must not retain it.
+				nni_msg_free(p->tmp_msg);
+				p->tmp_msg = NULL;
+				p->gotrxhead = 0;
+				break;
 			}
 		}
 
+		// Transfer this packet to its provisional receive slot.
+		if (smsg == NULL) {
+			smsg = vmsg;
+		} else if ((rv = nni_lmq_put(&p->recvlmq, vmsg)) != 0) {
+			// The vector still owns vmsg.
+			property_free(prop);
+			p->err_code = SERVER_UNAVAILABLE;
+			goto reset;
+		}
+		msg_vec[i] = NULL;
 		if (ack_cmd != 0) {
 			nni_msg *qmsg;
 			bool id_only = reason_code == 0 && prop == NULL;
@@ -717,11 +732,6 @@ done:
 	}
 	// Return the first accepted msg this time.
 	nni_aio_set_msg(uaio, smsg);
-skip:
-	if (rv != NNG_MQTT_SUCCESS || p->err_code != MQTT_SUCCESS) {
-		// Clean up under p->mtx before completing the user receive AIO.
-		goto reset;
-	}
 	// Release ownership of the user recv aio before finishing it, so a
 	// concurrent wstran_pipe_recv_cancel sees user_rxaio != aio and does
 	// not finish it a second time (mirrors wstran_pipe_send_cb).
@@ -729,7 +739,7 @@ skip:
 		p->user_rxaio = NULL;
 	}
 	nni_aio_set_output(uaio, 0, p);
-	nni_aio_finish(uaio, p->err_code, 0);
+	nni_aio_finish(uaio, 0, 0);
 	// The first packet is handed off and the rest are committed to
 	// recvlmq. It drains before another batch can enter this callback.
 	for (size_t i = 0; i < ack_count; i++) {
@@ -817,17 +827,18 @@ wstran_pipe_recv(void *arg, nni_aio *aio)
 	if (nni_aio_begin(aio) != 0) {
 		return;
 	}
-	if (p->err_code != NNG_MQTT_SUCCESS) {
-		log_warn("Close WebSocket connection due to err %d", p->err_code);
-		nni_aio_finish_error(aio, p->err_code);
-		return;
-	}
 	nni_mtx_lock(&p->mtx);
 	// Get msg from recv lmq
 	if (nni_lmq_get(&p->recvlmq, &msg) == 0) {
 		nni_aio_set_msg(aio, msg);
 		nni_mtx_unlock(&p->mtx);
 		nni_aio_finish(aio, 0, nni_msg_len(msg));
+		return;
+	}
+	if (p->err_code != NNG_MQTT_SUCCESS) {
+		rv = p->err_code;
+		nni_mtx_unlock(&p->mtx);
+		nni_aio_finish_error(aio, rv);
 		return;
 	}
 	if ((rv = nni_aio_schedule(aio, wstran_pipe_recv_cancel, p)) != 0) {
