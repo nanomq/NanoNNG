@@ -799,19 +799,24 @@ auth_verify:
 	if (old != NULL)
 		swap = nmq_session_compare(old->conn_param, p->conn_param);
 	if (p->conn_param->clean_start == 0 && swap == true) {
-		// there should be no msg in this map
-		if (!is_sqlite && p->pipe->nano_qos_db!= NULL) {
-			nni_qos_db_fini_id_hash(p->pipe->nano_qos_db);
-			p->pipe->nano_qos_db = NULL;
-		}
-		// move session swap work to old pipe' transport for security
+		// Keep both sessions intact until the transport has copied every
+		// subscription. A failed handoff must not report Session Present.
+		void *empty_db = npipe->nano_qos_db;
 		old->pipe->tpipe = npipe;
-		if (nni_pipe_peer(old->pipe) != 0) {
-			log_error("Session restore failed!");
-		} else {
-			log_info("resuming session %u with %u",
-				npipe->p_id, old->pipe->p_id);
+		int err = nni_pipe_peer(old->pipe);
+		old->pipe->tpipe = NULL;
+		if (err != 0) {
+			nni_pipe_restore_pid(npipe, old->pipe);
+			nni_mtx_unlock(&s->lk);
+			conn_param_free(p->conn_param);
+			nni_msg_free(msg);
+			return err;
 		}
+		if (!is_sqlite && empty_db != NULL) {
+			nni_qos_db_fini_id_hash(empty_db);
+		}
+		log_info("resuming session %u with %u",
+		    npipe->p_id, old->pipe->p_id);
 		p->id = nni_pipe_id(npipe);
 		// set event to false so that no notification will be sent
 		p->event = false;

@@ -130,21 +130,8 @@ tcptran_pipe_close(void *arg)
 	}
 	nni_atomic_set_bool(&p->closed, true);
 	nni_mtx_lock(&p->mtx);
-	// Freed here
-	struct subinfo *s = NULL;
 	if (p->npipe->subinfol != NULL) {
-		while (!nni_list_empty(p->npipe->subinfol)) {
-			s = nni_list_last(p->npipe->subinfol);
-			if (s->topic != NULL) {
-				nni_list_remove(p->npipe->subinfol, s);
-				nng_free(s->topic, strlen(s->topic) + 1);
-				nng_free(s, sizeof(*s));
-			} else {
-				log_error("Invalid node/topic detected in subinfol !");
-				nni_list_remove(p->npipe->subinfol, s);
-				nng_free(s, sizeof(*s));
-			}
-		}
+		nni_mqtt_subinfo_clear(p->npipe->subinfol);
 		nni_free(p->npipe->subinfol, sizeof(nni_list));
 		p->npipe->subinfol = NULL;
 	}
@@ -2211,8 +2198,6 @@ tcptran_ep_accept(void *arg, nni_aio *aio)
 static uint16_t
 tcptran_pipe_peer(void *arg)
 {
-	int           rv = 0;
-	subinfo      *info;
 	nni_pipe     *npipe, *cpipe;
 	tcptran_pipe *p = arg;
 
@@ -2220,38 +2205,13 @@ tcptran_pipe_peer(void *arg)
 	npipe = (nni_pipe *) cpipe->tpipe; // target pipe
 
 	nni_mtx_lock(&p->mtx);
-	if (cpipe->subinfol != NULL && npipe->subinfol != NULL) {
-		NNI_LIST_FOREACH(cpipe->subinfol, info) {
-			if (!info) {
-				log_error("got error topic from subinfol!");
-				break;
-			}
-			char           *topic;
-			struct subinfo *sn = NULL;
-			if ((sn = nng_zalloc(sizeof(struct subinfo))) == NULL) {
-				nni_mtx_unlock(&p->mtx);
-				return (1);
-			}
-			log_debug("info topic : %s %d %d", info->topic, info->qos,
-				strlen(info->topic));
-			if ((topic = nng_zalloc(strlen(info->topic) + 1)) == NULL) {
-				nng_free(sn, sizeof(struct subinfo));
-				nni_mtx_unlock(&p->mtx);
-				return (1);
-			}
-			memcpy(topic, info->topic, strlen(info->topic) + 1);
-			log_debug("copy topic %s %d", topic, strlen(topic));
-			sn->topic           = topic;
-			sn->qos             = info->qos;
-			sn->subid           = info->subid;
-			sn->no_local        = info->no_local;
-			sn->rap             = info->rap;
-			sn->retain_handling = info->retain_handling;
-			NNI_LIST_NODE_INIT(&sn->node);
-			nni_list_append(npipe->subinfol, sn);
-		}
-	} else {
-		rv = 2;
+	if (npipe == NULL || cpipe->subinfol == NULL || npipe->subinfol == NULL) {
+		nni_mtx_unlock(&p->mtx);
+		return NNG_ECLOSED;
+	}
+	if (nni_mqtt_subinfo_copy(npipe->subinfol, cpipe->subinfol) != 0) {
+		nni_mtx_unlock(&p->mtx);
+		return NNG_ENOMEM;
 	}
 	// replace nano_qos_db and pid with old one.
 	npipe->packet_id = cpipe->packet_id;
@@ -2262,7 +2222,7 @@ tcptran_pipe_peer(void *arg)
 	nni_atomic_swap_bool(&cpipe->cache, false);
 	cpipe->nano_qos_db = NULL;
 	nni_mtx_unlock(&p->mtx);
-	return rv;
+	return 0;
 }
 
 static nni_sp_pipe_ops tcptran_pipe_ops = {

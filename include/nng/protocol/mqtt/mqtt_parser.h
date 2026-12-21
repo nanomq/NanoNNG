@@ -150,6 +150,7 @@ NNG_DECL void      property_append(property *prop_list, property *last);
 // success or a negative value on failure. MQTT v5 properties are validated
 // within their declared span before processing the topic payload.
 // nmq_subtopic_decode publishes an owned queue through ptq only on success.
+// nmq_subinfo_decode and nmq_unsubinfo_decode leave the list unchanged on error.
 NNG_DECL int  nmq_subtopic_decode(nng_msg *msg, uint8_t ver, topic_queue **ptq);
 NNG_DECL int  nmq_subinfo_decode(nng_msg *msg, void *l, uint8_t ver);
 NNG_DECL int  nmq_unsubinfo_decode(nng_msg *msg, void *l, uint8_t ver);
