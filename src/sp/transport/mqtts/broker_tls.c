@@ -40,6 +40,7 @@ struct tlstran_pipe {
 	size_t          wantrxhead;
 	bool            busy; // indicator for qos ack & aio
 	bool            saved; // QoS source cached for the current send AIO
+	bool            refusing; // negoaio is writing a refusal CONNACK
 	uint8_t         txlen[NANO_MIN_PACKET_LEN];
 	uint8_t         rxlen[NNI_NANO_MAX_HEADER_SIZE];
 	uint8_t         pro_ver;
@@ -47,8 +48,7 @@ struct tlstran_pipe {
 	uint8_t        *qos_buf; // msg trunk for qos & V4/V5 conversion
 	nni_aio        *txaio;
 	nni_aio        *rxaio;
-	nni_aio        *rpaio;   // reply DISCONNECT/PING
-	nni_aio        *negoaio; // deal with connect
+	nni_aio        *negoaio; // CONNECT negotiation
 	nni_msg        *rxmsg, *cnmsg;
 	nni_mtx         mtx;
 	conn_param     *tcp_cparam;
@@ -159,7 +159,6 @@ tlstran_pipe_close(void *arg)
 
 	nng_stream_close(p->conn);
 	nni_aio_close(p->rxaio);
-	nni_aio_close(p->rpaio);
 	nni_aio_close(p->txaio);
 	nni_aio_close(p->negoaio);
 
@@ -171,7 +170,6 @@ tlstran_pipe_stop(void *arg)
 {
 	tlstran_pipe *p = arg;
 
-	nni_aio_stop(p->rpaio);
 	nni_aio_stop(p->rxaio);
 	nni_aio_stop(p->txaio);
 	nni_aio_stop(p->negoaio);
@@ -199,6 +197,8 @@ tlstran_pipe_init(void *arg, nni_pipe *npipe)
 		return (NNG_ENOMEM);
 	}
 	NNI_LIST_INIT(p->npipe->subinfol, struct subinfo, node);
+	// Unmatched connections have only the transport reference.
+	conn_param_clone(p->tcp_cparam);
 	log_trace(" ************ tlstran_pipe_init [%p] ************ ", p);
 	return (0);
 }
@@ -241,7 +241,6 @@ tlstran_pipe_fini(void *arg)
 	nni_mtx_unlock(&p->mtx);
 
 	nng_stream_free(p->conn);
-	nni_aio_free(p->rpaio);
 	nni_aio_free(p->rxaio);
 	nni_aio_free(p->txaio);
 	nni_aio_free(p->negoaio);
@@ -273,7 +272,6 @@ tlstran_pipe_alloc(tlstran_pipe **pipep)
 	}
 	nni_mtx_init(&p->mtx);
 	if (((rv = nni_aio_alloc(&p->txaio, tlstran_pipe_send_cb, p)) != 0) ||
-	    ((rv = nni_aio_alloc(&p->rpaio, NULL, p)) != 0) ||
 	    ((rv = nni_aio_alloc(&p->rxaio, tlstran_pipe_recv_cb, p)) != 0) ||
 	    ((rv = nni_aio_alloc(&p->negoaio, tlstran_pipe_nego_cb, p)) !=
 	        0)) {
@@ -324,18 +322,42 @@ tlstran_pipe_nego_cb(void *arg)
 	tlstran_ep   *ep  = p->ep;
 	nni_aio      *aio = p->negoaio;
 	nni_iov       iov;
+	size_t        reply_len     = 0;
 	uint8_t       len_of_varint = 0;
 	uint32_t      len;
-	reason_code   code;
+	reason_code   code = NNG_MQTT_SUCCESS;
 	int           rv;
+
+	nni_mtx_lock(&ep->mtx);
+	// A refused connection never gets an nni_pipe. Serialize write
+	// submission with listener shutdown, just like the CONNECT reads.
+	if (p->refusing) {
+		size_t sent = nni_aio_count(aio);
+		if (!ep->closed && nni_aio_result(aio) == 0 && sent != 0) {
+			nni_aio_iov_advance(aio, sent);
+			if (nni_aio_iov_count(aio) != 0) {
+				nng_stream_send(p->conn, aio);
+				nni_mtx_unlock(&ep->mtx);
+				return;
+			}
+		}
+		nni_list_remove(&ep->negopipes, p);
+		nni_mtx_unlock(&ep->mtx);
+		tlstran_pipe_reap(p);
+		return;
+	}
 
 	log_trace("start tlstran_pipe_nego_cb max len %ld pipe_addr %p gotrx %d wantrx %d\n",
 	    NANO_CONNECT_PACKET_LEN, p, p->gotrxhead, p->wantrxhead);
-	nni_mtx_lock(&ep->mtx);
 
 	if ((rv = nni_aio_result(aio)) != 0) {
 		log_warn("nego aio error: %s", nng_strerror(rv));
 		code = NORMAL_DISCONNECTION;
+		goto error;
+	}
+
+	if (ep->closed) {
+		rv = NNG_ECLOSED;
 		goto error;
 	}
 
@@ -416,8 +438,6 @@ tlstran_pipe_nego_cb(void *arg)
 		         p->conn_buf, p->tcp_cparam, p->wantrxhead)) == 0) {
 			nng_free(p->conn_buf, p->wantrxhead);
 			p->conn_buf = NULL;
-			// connection packet handled successfully. clone it for protocol or app layer
-			conn_param_clone(p->tcp_cparam);
 			// Connection is accepted.
 			p->pro_ver = p->tcp_cparam->pro_ver;
 			if (p->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
@@ -431,74 +451,47 @@ tlstran_pipe_nego_cb(void *arg)
 			// (CONNACK, and a duplicate-clientid eviction) on this pipe while
 			// this thread still owns p->tcp_cparam. Only ep->mtx is held here,
 			// and neither the send path nor pipe teardown takes it, so matching
-			// first races conn_param_clone and the p->pro_ver store.
+			// first races initialization of the connection parameters.
 			// broker_tcp.c already matches last; keep the two in step.
 			nni_list_remove(&ep->negopipes, p);
 			nni_list_append(&ep->waitpipes, p);
-      conn_param_apply_mount_point(p->tcp_cparam, ep->mount_point);
+			conn_param_apply_mount_point(p->tcp_cparam, ep->mount_point);
 			tlstran_ep_match(ep);
 			nni_mtx_unlock(&ep->mtx);
 			return;
-		} else {
-			log_info("Disconnect Client due to %d", rv);
-			rv = NNG_EPROTO;
-			code = MALFORMED_PACKET;
-			if (p->tcp_cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
-				goto close;
-			} else {
-				goto error;
-			}
 		}
+		reply_len = nni_mqtt_connack_refusal(
+		    p->txlen, p->tcp_cparam->pro_ver, rv);
+		code = (reason_code) rv;
+		rv   = NNG_EPROTO;
 	}
 
-	nni_mtx_unlock(&ep->mtx);
-	log_trace("^^^^^^^^^^ end of tlstran_pipe_nego_cb ^^^^^^^^^^\n");
-	return;
-
-close:
-	// if a malformated CONNECT packet is received
-	// reply CONNACK here for MQTT V5
-	// otherwise deal with it in protocol layer
-	p->txlen[0] = CMD_CONNACK;
-	p->txlen[1] = 0x03;
-	p->txlen[2] = 0x00;
-	p->txlen[3] = code;
-	p->txlen[4] = 0x00;
-	iov.iov_len = 5;
-	iov.iov_buf = &p->txlen;
-	// send connack down...
-	nni_aio_set_iov(p->rpaio, 1, &iov);
-	nng_stream_send(p->conn, p->rpaio);
-	nng_aio_wait(p->rpaio);
 error:
 	// Also release the packet if allocating conn_param failed.
 	if (p->conn_buf != NULL) {
 		nng_free(p->conn_buf, p->wantrxhead);
 		p->conn_buf = NULL;
 	}
-	// If the connection is closed, we need to pass back a different
-	// error code.  This is necessary to avoid a problem where the
-	// closed status is confused with the accept file descriptor
-	// being closed.
-	if (p->tcp_cparam) {
+	if (p->tcp_cparam != NULL) {
 		conn_param_free(p->tcp_cparam);
 		p->tcp_cparam = NULL;
 	}
-	if (rv == NNG_ECLOSED) {
-		rv = NNG_ECONNSHUT;
+	// Only this client failed. Keep the listener accept pending and
+	// let the last negotiation callback reap the pipe.
+	if (reply_len != 0) {
+		p->refusing = true;
+		iov.iov_buf = p->txlen;
+		iov.iov_len = reply_len;
+		nni_aio_set_iov(aio, 1, &iov);
+		nng_stream_send(p->conn, aio);
+	} else {
+		nni_list_remove(&ep->negopipes, p);
 	}
-	nni_list_remove(&ep->negopipes, p);
-	nng_stream_close(p->conn);
-
-	// A negotiation failure belongs to this client pipe. Do not fail
-	// ep->useraio here, otherwise bursts of malformed or aborted TLS/MQTT
-	// handshakes can surface as listener accept failures and disturb accept
-	// progress for unrelated clients.
 	nni_mtx_unlock(&ep->mtx);
-	tlstran_pipe_reap(p);
-	log_error("connect nego error rv:(%d) %s MQTT reason code %d",
-			  rv, nng_strerror(rv), code);
-	return;
+	log_error("connect nego error rv:(%d) MQTT reason code %d", rv, code);
+	if (reply_len == 0) {
+		tlstran_pipe_reap(p);
+	}
 }
 
 static void
@@ -1911,10 +1904,13 @@ tlstran_ep_close(void *arg)
 		nng_stream_listener_close(ep->listener);
 	}
 	NNI_LIST_FOREACH (&ep->negopipes, p) {
-		tlstran_pipe_close(p);
+		// The negotiation callback owns cleanup until handoff.
+		nng_stream_close(p->conn);
 	}
-	NNI_LIST_FOREACH (&ep->waitpipes, p) {
-		tlstran_pipe_close(p);
+	// Waiting connections have completed negotiation but have no nni_pipe.
+	while ((p = nni_list_first(&ep->waitpipes)) != NULL) {
+		nni_list_remove(&ep->waitpipes, p);
+		tlstran_pipe_reap(p);
 	}
 	NNI_LIST_FOREACH (&ep->busypipes, p) {
 		tlstran_pipe_close(p);
