@@ -985,18 +985,19 @@ nano_pipe_close(void *arg)
 		msg = nano_msg_notify(p->conn_param,
 		    (uint8_t) nni_atomic_get(&p->reason_code), 0, false);
 		if (msg == NULL) {
+			p->event = false; // pipe_fini still owns the session.
 			nni_mtx_unlock(&p->lk);
 			nni_mtx_unlock(&s->lk);
 			return 0;
 		}
 		nni_msg_set_conn_param(msg, p->conn_param);
-		// clone for notification pub
-		conn_param_clone(p->conn_param);
 		nni_msg_set_cmd_type(msg, CMD_DISCONNECT_EV);
 		nni_msg_set_pipe(msg, p->id);
 
 		// expose disconnect event
 		if ((ctx = nni_list_first(&s->recvq)) != NULL) {
+			// The application takes both the session and the event.
+			conn_param_clone(p->conn_param);
 			aio       = ctx->raio;
 			ctx->raio = NULL;
 			nni_list_remove(&s->recvq, ctx);
@@ -1005,20 +1006,15 @@ nano_pipe_close(void *arg)
 			nni_aio_set_msg(aio, msg);
 			nni_aio_finish(aio, 0, nni_msg_len(msg));
 			return 0;
-		} else {
-			// no enough ctx, so cache to waitlmq
-			// free conn param when discard waitlmq
-			if (nni_lmq_full(&s->waitlmq)) {
-				if (nni_lmq_resize(&s->waitlmq,
-				        nni_lmq_cap(&s->waitlmq) * 2) != 0) {
-					log_error("wait lmq resize failed.");
-					conn_param_free(p->conn_param);
-					nni_msg_free(msg);
-				} else
-					nni_lmq_put(&s->waitlmq, msg);
-			} else {
-				nni_lmq_put(&s->waitlmq, msg);
-			}
+		}
+		// The queue holds only the session reference until delivery.
+		if ((nni_lmq_full(&s->waitlmq) &&
+		        nni_lmq_resize(&s->waitlmq,
+		            nni_lmq_cap(&s->waitlmq) * 2) != 0) ||
+		    nni_lmq_put(&s->waitlmq, msg) != 0) {
+			log_error("Failed to queue disconnect event");
+			p->event = false;
+			nni_msg_free(msg);
 		}
 	}
 	nni_mtx_unlock(&p->lk);
@@ -1117,7 +1113,8 @@ nano_ctx_recv(void *arg, nni_aio *aio)
 
 again:
 	if (nni_lmq_get(&s->waitlmq, &msg) == 0) {
-		// waitlmq contains broker disconnect events, not client PUBLISH.
+		// Match the two references transferred by direct delivery.
+		conn_param_clone(nni_msg_get_conn_param(msg));
 		ctx->recv_active = false;
 		nni_mtx_unlock(&s->lk);
 		nni_aio_set_msg(aio, msg);
