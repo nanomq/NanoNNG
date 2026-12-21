@@ -832,6 +832,7 @@ NNG_DECL int  get_time_ms(const char *str, uint64_t *second);
 /* Return 0 and set *out when v is an integer in [0x10, 0x7F]; else -1. */
 NNG_DECL int  conf_stream_codec_id_from_number(double v, uint8_t *out);
 NNG_DECL void conf_parse(conf *nanomq_conf);
+NNG_DECL void conf_parse_ver1(conf *nanomq_conf, bool is_reload);
 NNG_DECL void conf_parse_ver2(conf *nanomq_conf, bool is_reload);
 NNG_DECL conf_exchange_node *conf_exchange_find_node_by_name(
     conf_exchange *exchange, const char *name);

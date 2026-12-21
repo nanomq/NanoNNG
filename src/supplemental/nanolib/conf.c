@@ -701,15 +701,23 @@ conf_set_threads(conf *nanomq_conf)
 void
 conf_parse(conf *nanomq_conf)
 {
-	log_add_console(NNG_LOG_INFO, NULL);
+	conf_parse_ver1(nanomq_conf, false);
+}
+
+void
+conf_parse_ver1(conf *nanomq_conf, bool is_reload)
+{
 	const char *conf_path = nanomq_conf->conf_file;
 
+	if (!is_reload) {
+		log_add_console(NNG_LOG_INFO, NULL);
+	}
 	if (conf_path == NULL || !nano_file_exists(conf_path)) {
 		if (!nano_file_exists(CONF_PATH_NAME)) {
 			log_warn("Configure file [%s] or [%s] not found or "
 			          "unreadable",
 			    conf_path, CONF_PATH_NAME);
-			return;
+			goto done;
 		} else {
 			conf_path = CONF_PATH_NAME;
 		}
@@ -738,8 +746,10 @@ conf_parse(conf *nanomq_conf)
 	conf_auth_parse(&config->auths, conf_path);
 	conf_auth_http_parse(&config->auth_http, conf_path);
 
-	log_clear_callback();
-
+done:
+	if (!is_reload) {
+		log_clear_callback();
+	}
 }
 
 #if defined(SUPP_PLUGIN)
@@ -828,6 +838,7 @@ conf_log_init(conf_log *log)
 	log->rotation_sz_str = NULL;
 	log->rotation_sz     = 10 * 1024;
 	log->rotation_count  = 5;
+	log->session_conflict_interval = LOG_SESSION_CONFLICT_INTERVAL_DEFAULT;
 }
 
 static void
@@ -878,6 +889,18 @@ conf_log_parse(conf_log *log, const char *path)
 			} else {
 				log->level = NNG_LOG_ERROR;
 			}
+		} else if ((value = get_conf_value(
+		                line, sz, "log.session_conflict_interval")) != NULL) {
+			char         *end;
+			unsigned long n = strtoul(value, &end, 10);
+			if (value[0] != '-' && *end == '\0' && n >= 1 &&
+			    n <= UINT16_MAX) {
+				log->session_conflict_interval = (uint16_t) n;
+			} else {
+				log_warn("log.session_conflict_interval must "
+				    "be an integer from 1 to 65535");
+			}
+			free(value);
 		} else if ((value = get_conf_value(line, sz, "log.file")) !=
 		    NULL) {
 			FREE_NONULL(log->file);

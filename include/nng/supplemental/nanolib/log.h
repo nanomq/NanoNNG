@@ -26,9 +26,12 @@ extern "C" {
 #define LOG_TO_SYSLOG (1 << 2)
 #define LOG_TO_UDS (1 << 3)
 
+#define LOG_SESSION_CONFLICT_INTERVAL_DEFAULT 100
+
 typedef struct conf_log conf_log;
 struct conf_log {
 	uint8_t  type;
+	uint16_t session_conflict_interval; // Number of conflicts between warnings
 	int      level;
 	char    *dir;
 	char    *file;
@@ -67,6 +70,8 @@ NNG_DECL const char *log_level_string(int level);
 NNG_DECL int         log_level_num(const char *level);
 NNG_DECL void        log_set_level(int level);
 NNG_DECL void        log_update_level(int new_level);
+NNG_DECL void        log_set_session_conflict_interval(uint16_t interval);
+NNG_DECL uint16_t    log_get_session_conflict_interval(void);
 NNG_DECL int         log_add_callback(
             log_func fn, void *udata, int level, void *mtx, conf_log *config);
 NNG_DECL void log_add_console(int level, void *mtx);

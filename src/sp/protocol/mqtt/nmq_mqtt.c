@@ -193,7 +193,8 @@ nano_pipe_timer_cb(void *arg)
 			// Count down from zero to give each callback a unique sample.
 			static nni_atomic_u64 conflicts;
 			uint64_t total = 0 - nni_atomic_dec64_nv(&conflicts);
-			if (total == 1 || total % 100 == 0) {
+			if (total == 1 ||
+			    total % log_get_session_conflict_interval() == 0) {
 				log_warn("closing pipe %u due to session conflict "
 				    "(total=%llu)", npipe->p_id,
 				    (unsigned long long) total);

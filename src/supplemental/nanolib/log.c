@@ -43,9 +43,10 @@ typedef struct {
 } log_callback;
 
 static struct {
-	void *       udata;
-	uint8_t      level;
-	log_callback callbacks[MAX_CALLBACKS];
+	void *         udata;
+	uint8_t        level;
+	nni_atomic_int session_conflict_interval;
+	log_callback   callbacks[MAX_CALLBACKS];
 } L;
 
 static const char *level_strings[] = {
@@ -363,6 +364,20 @@ void
 log_set_level(int level)
 {
 	L.level = level;
+}
+
+void
+log_set_session_conflict_interval(uint16_t interval)
+{
+	nni_atomic_set(&L.session_conflict_interval, interval);
+}
+
+uint16_t
+log_get_session_conflict_interval(void)
+{
+	int interval = nni_atomic_get(&L.session_conflict_interval);
+	return interval == 0 ? LOG_SESSION_CONFLICT_INTERVAL_DEFAULT
+	                     : (uint16_t) interval;
 }
 
 int

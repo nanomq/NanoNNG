@@ -1,4 +1,5 @@
 #include "nng/supplemental/nanolib/conf.h"
+#include "nng/supplemental/nanolib/file.h"
 
 #include "nuts.h"
 
@@ -106,6 +107,46 @@ test_conf_parse_ver2(void)
 
 	conf_fini(conf);
 }
+
+#ifdef ENABLE_LOG
+static void
+test_log_session_conflict_interval(void)
+{
+	static const struct {
+		const char *value;
+		uint16_t    expected;
+	} cases[] = {
+		{ "1", 1 }, { "1000", 1000 }, { "65535", 65535 },
+		{ "0", 100 }, { "-1", 100 }, { "1.5", 100 },
+		{ "65536", 100 }, { "invalid", 100 },
+	};
+	char path[64], text[128];
+	snprintf(path, sizeof(path), "log-interval-%u.conf",
+	    (unsigned) nng_random());
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		for (int legacy = 0; legacy <= 1; legacy++) {
+			snprintf(text, sizeof(text), legacy
+			        ? "log.session_conflict_interval=%s\n"
+			        : "log {\n session_conflict_interval = %s\n}\n",
+			    cases[i].value);
+			NUTS_PASS(file_write_string(path, text));
+			conf *c = get_test_conf(path);
+			NUTS_ASSERT(c != NULL);
+			NUTS_TRUE(c->log.session_conflict_interval == 100);
+			if (legacy) {
+				conf_parse_ver1(c, true);
+			} else {
+				conf_parse_ver2(c, true);
+			}
+			NUTS_TRUE(c->log.level == NNG_LOG_WARN);
+			NUTS_TRUE(c->log.session_conflict_interval ==
+			    cases[i].expected);
+			conf_fini(c);
+		}
+	}
+	NUTS_PASS(nng_file_delete(path));
+}
+#endif
 
 #if defined(SUPP_PARQUET)
 // Exchange nodes are only parsed into conf when Parquet support is compiled
@@ -341,6 +382,9 @@ test_stream_codec_id_from_number(void)
 }
 
 NUTS_TESTS = {
+#ifdef ENABLE_LOG
+   {"log session conflict interval", test_log_session_conflict_interval},
+#endif
    {"get size", test_get_size},
    {"get time", test_get_time},
    {"conf parse v2", test_conf_parse_ver2},

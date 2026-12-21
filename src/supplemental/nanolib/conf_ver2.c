@@ -746,12 +746,25 @@ conf_log_parse_ver2(conf *config, cJSON *jso)
 			}
 		}
 
-		cJSON *jso_log_level = hocon_get_obj("level", jso_log);
-		int    rv = log_level_num(cJSON_GetStringValue(jso_log_level));
-		if (-1 != rv) {
-			log->level = rv;
-		} else {
-			log->level = NNG_LOG_ERROR;
+		const char *level = cJSON_GetStringValue(
+		    cJSON_GetObjectItem(jso_log, "level"));
+		if (level != NULL) {
+			int rv = log_level_num(level);
+			log->level = rv == -1 ? NNG_LOG_ERROR : rv;
+		}
+
+		cJSON *interval = cJSON_GetObjectItem(
+		    jso_log, "session_conflict_interval");
+		if (interval != NULL) {
+			if (cJSON_IsNumber(interval) && interval->valueint >= 1 &&
+			    interval->valueint <= UINT16_MAX &&
+			    interval->valuedouble == interval->valueint) {
+				log->session_conflict_interval =
+				    (uint16_t) interval->valueint;
+			} else {
+				log_warn("log.session_conflict_interval must "
+				    "be an integer from 1 to 65535");
+			}
 		}
 
 		hocon_read_str(log, uds_addr, jso_log);
