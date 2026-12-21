@@ -11,10 +11,10 @@
 static struct subinfo *
 seed_list(nni_list *list)
 {
-	struct subinfo *seed = nng_zalloc(sizeof(*seed));
+	struct subinfo *seed = nng_zalloc(sizeof(*seed) + sizeof("key"));
 	NUTS_ASSERT(seed != NULL);
-	seed->topic = nng_strdup("key");
-	NUTS_ASSERT(seed->topic != NULL);
+	memcpy(seed->topic, "key", sizeof("key"));
+	seed->topic_len = 3;
 	seed->qos = 1;
 	seed->subid = 11;
 	NNI_LIST_INIT(list, struct subinfo, node);
@@ -36,8 +36,7 @@ static void
 free_seed(nni_list *list, struct subinfo *seed)
 {
 	nni_list_remove(list, seed);
-	nng_strfree(seed->topic);
-	nng_free(seed, sizeof(*seed));
+	nng_free(seed, sizeof(*seed) + sizeof("key"));
 }
 
 static void

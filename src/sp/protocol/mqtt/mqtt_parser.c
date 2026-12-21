@@ -1551,38 +1551,6 @@ nano_msg_ubsub_free(nano_pipe_db *db)
 	return;
 }
 
-static int
-nmq_subinfol_add_or(nni_list *l, struct subinfo *n)
-{
-	struct subinfo *sn = NULL;
-	NNI_LIST_FOREACH(l, sn) {
-		if (0 == strcmp(n->topic, sn->topic)) {
-			nni_list_remove(l, sn);
-			nng_free(sn->topic, strlen(sn->topic));
-			nng_free(sn, sizeof(*sn));
-			break;
-		}
-	}
-	nni_list_append(l, n);
-	return 0;
-}
-
-static void *
-nmq_subinfol_rm_or(nni_list *l, struct subinfo *n)
-{
-	struct subinfo *sn = NULL;
-	NNI_LIST_FOREACH(l, sn) {
-		if (0 == strcmp(n->topic, sn->topic)) {
-			break;
-		}
-	}
-	if (sn) {
-		nni_list_remove(l, sn);
-		return sn;
-	}
-	return NULL;
-}
-
 // Check the span before adding its offset and length or deriving a pointer.
 static bool
 nmq_span_valid(size_t length, size_t offset, size_t count)
@@ -1590,23 +1558,74 @@ nmq_span_valid(size_t length, size_t offset, size_t count)
 	return offset <= length && count <= length - offset;
 }
 
-// Validate the entire property span before inspecting it or publishing the
-// payload offset. Subscription identifiers keep the existing last-value wins
-// behavior, and are not allowed in UNSUBSCRIBE properties.
-static int
-nmq_parse_sub_properties(nng_msg *msg, uint8_t ver, bool allow_subid,
-    size_t *payload_offset, uint32_t *subid)
+// The packet parser already checked the filter span. Printable ASCII
+// without wildcards is valid without a second pass.
+static inline int
+mqtt_check_filter(const uint8_t *s, size_t len)
 {
-	size_t   pos = 2;
+	uint8_t special = 0;
+	for (size_t i = 0; i < len; i++) {
+		special |= (uint8_t) (s[i] - 0x20) > 0x5e;
+		special |= s[i] == '+' || s[i] == '#';
+	}
+	if (!special) {
+		return ERR_SUCCESS;
+	}
+	if (utf8_check((const char *) s, len) != ERR_SUCCESS) {
+		return ERR_MALFORMED_UTF8;
+	}
+	for (size_t i = 0; i < len; i++) {
+		if (s[i] != '+' && s[i] != '#') {
+			continue;
+		}
+		// A wildcard occupies a whole level. Only + may precede /.
+		if ((i > 0 && s[i - 1] != '/') ||
+		    (i + 1 < len && (s[i] == '#' || s[i + 1] != '/'))) {
+			return ERR_INVAL;
+		}
+	}
+	return ERR_SUCCESS;
+}
+
+enum filter_action {
+	FILTER_COLLECT,
+	FILTER_SUBSCRIBE,
+	FILTER_UNSUBSCRIBE,
+};
+
+// Check packet structure and options before changing subscriptions.
+// Keep the first span so a single-filter request reads its length once.
+static int
+nmq_parse_filters(nng_msg *msg, uint8_t ver, enum filter_action action,
+    mqtt_buf *first, uint32_t *subid)
+{
+	bool     subscribe    = action != FILTER_UNSUBSCRIBE;
+	size_t   pos          = 2;
+	size_t   body_len;
 	uint32_t parsed_subid = 0;
 
-	if (msg == NULL || nni_msg_len(msg) < pos) {
+	if (msg == NULL) {
+		return -1;
+	}
+	body_len = nni_msg_len(msg);
+	if (body_len < pos) {
+		return subscribe ? -1 : -3;
+	}
+	uint8_t *body = nni_msg_body(msg);
+	uint16_t pid;
+	NNI_GET16(body, pid);
+	if (pid == 0) {
+		return -2;
+	}
+	// MQTT 3.1 permits DUP on retries. Later versions reserve all four
+	// flags. Body-only callers have no fixed header to validate.
+	uint8_t mask = ver == MQTT_PROTOCOL_VERSION_v31 ? 0x07 : 0x0f;
+	if (nni_msg_header_len(msg) != 0 &&
+	    (*(uint8_t *) nni_msg_header(msg) & mask) != 0x02) {
 		return -1;
 	}
 
 	if (ver == MQTT_PROTOCOL_VERSION_v5) {
-		uint8_t *body = nni_msg_body(msg);
-		size_t   body_len = nni_msg_len(msg);
 		uint32_t prop_len;
 		// A variable byte integer occupies at most four bytes.
 		struct pos_buf buf = {
@@ -1634,7 +1653,7 @@ nmq_parse_sub_properties(nng_msg *msg, uint8_t ver, bool allow_subid,
 				}
 				break;
 			case SUBSCRIPTION_IDENTIFIER:
-				if (!allow_subid) {
+				if (!subscribe) {
 					return -2;
 				}
 				if (read_variable_integer(&buf, &parsed_subid) !=
@@ -1653,68 +1672,100 @@ nmq_parse_sub_properties(nng_msg *msg, uint8_t ver, bool allow_subid,
 		pos = (size_t) (buf.curpos - body);
 	}
 
-	*payload_offset = pos;
+	// Both SUBSCRIBE and UNSUBSCRIBE require at least one filter.
+	if (pos >= body_len) {
+		return -1;
+	}
+	size_t opt_size = subscribe ? 1 : 0;
+	int    count = 0;
+	while (pos < body_len) {
+		uint16_t len;
+		if (body_len - pos < 2 + opt_size) {
+			return -3;
+		}
+		NNI_GET16(body + pos, len);
+		pos += 2;
+		if (len == 0) {
+			return -1;
+		}
+		if (len + opt_size > body_len - pos) {
+			return -3;
+		}
+		// Only the subscription cache can reuse already validated text
+		// on an exact match. It checks new text before inserting it.
+		const uint8_t *topic = body + pos;
+		if (action != FILTER_SUBSCRIBE &&
+		    mqtt_check_filter(topic, len) != ERR_SUCCESS) {
+			return -1;
+		}
+		if (len >= 7 && memcmp(topic, "$share/", 7) == 0) {
+			const uint8_t *group = topic + 7;
+			const uint8_t *slash = memchr(group, '/', len - 7);
+			if (slash == NULL || slash == group || slash + 1 == topic + len ||
+			    memchr(group, '+', slash - group) != NULL ||
+			    (subscribe && (body[pos + len] & 0x04))) {
+				return -1;
+			}
+		}
+		if (subscribe) {
+			uint8_t opt = body[pos + len];
+			if (ver == MQTT_PROTOCOL_VERSION_v5) {
+				if ((opt & 0xc0) || (opt & 3) == 3 ||
+				    (opt & 0x30) == 0x30) {
+					return -1;
+				}
+			} else if (opt > 2) {
+				return -1;
+			}
+		}
+		if (count++ == 0) {
+			first->buf = body + pos;
+			first->length = len;
+		}
+		pos += len + opt_size;
+	}
 	if (subid != NULL) {
 		*subid = parsed_subid;
 	}
-	return 0;
+	return count;
 }
 
-/**
- * @brief decode sub for subid, topics and RAP to subinfol
- * warning only use with sub msg & V5 client
- *
- * @param msg
- * @param ptr to subinfol
- * @return int -1: protocol error; -2: unknown error; num:numbers of topics
- */
+// Call only for subsequent filters counted by nmq_parse_filters.
+static void
+nmq_next_filter(mqtt_buf *filter, bool subscribe)
+{
+	uint8_t *next = filter->buf + filter->length + (subscribe ? 1 : 0);
+	NNI_GET16(next, filter->length);
+	filter->buf = next + 2;
+}
+
+// Publish the owned topic queue only after every allocation succeeds.
 int
 nmq_subtopic_decode(nng_msg *msg, uint8_t ver, topic_queue **ptq)
 {
-	uint8_t        *payload_ptr;
-	uint32_t        num = 0;
-	uint16_t        len_of_topic = 0;
-	size_t          bpos = 0, remain = 0;
-	size_t          payload_offset;
-	topic_queue    *tq = NULL;
-	topic_queue    *curtq = NULL;
-	int             rv;
+	mqtt_buf     filter;
+	topic_queue *tq = NULL;
+	topic_queue *curtq = NULL;
+	int          num;
 
 	if (ptq == NULL) {
 		return -1;
 	}
-	if ((rv = nmq_parse_sub_properties(
-	         msg, ver, true, &payload_offset, NULL)) != 0) {
-		return rv;
+	num = nmq_parse_filters(msg, ver, FILTER_COLLECT, &filter, NULL);
+	if (num < 0) {
+		return num;
 	}
 
-	payload_ptr = (uint8_t *) nni_msg_body(msg) + payload_offset;
-	remain = nni_msg_len(msg) - payload_offset;
-	while (bpos < remain) {
-		// Check the index of topic len
-		if (!nmq_span_valid(remain, bpos, 2)) {
-			rv = -3;
-			goto fail;
-		}
-		NNI_GET16(payload_ptr + bpos, len_of_topic);
-		bpos += 2;
-		// Validate the topic and subscription option before allocating.
-		if (!nmq_span_valid(
-		        remain, bpos, (size_t) len_of_topic + 1)) {
-			rv = -3;
-			goto fail;
-		}
-
-		if (len_of_topic == 0) {
-			bpos += 1;
-			continue;
+	for (int i = 0; i < num; i++) {
+		if (i != 0) {
+			nmq_next_filter(&filter, true);
 		}
 
 		topic_queue *node = topic_queue_init(
-		    (char *) payload_ptr + bpos, len_of_topic);
+		    (char *) filter.buf, filter.length);
 		if (node == NULL) {
-			rv = -2;
-			goto fail;
+			topic_queue_release(tq);
+			return -2;
 		}
 		if (tq == NULL) {
 			tq = node;
@@ -1722,194 +1773,233 @@ nmq_subtopic_decode(nng_msg *msg, uint8_t ver, topic_queue **ptq)
 			curtq->next = node;
 		}
 		curtq = node;
-
-		bpos += len_of_topic + 1;
-		num++;
 	}
 	*ptq = tq;
 
 	return num;
+}
 
-fail:
-	topic_queue_release(tq);
+static subinfo *
+nmq_subinfo_find(nni_list *list, const mqtt_buf *filter)
+{
+	// Filters are nonempty. Check the last byte first to skip comparing
+	// long common prefixes when only the device suffix differs.
+	const size_t last = filter->length - 1;
+	subinfo     *sn;
+	NNI_LIST_FOREACH(list, sn) {
+		if (sn->topic_len == filter->length &&
+		    (uint8_t) sn->topic[last] == filter->buf[last] &&
+		    memcmp(sn->topic, filter->buf, last) == 0) {
+			return sn;
+		}
+	}
+	return NULL;
+}
+
+static void
+nmq_subinfo_free(nni_list *list, subinfo *sn)
+{
+	nni_list_remove(list, sn);
+	nni_free(sn, sizeof(*sn) + sn->topic_len + 1);
+}
+
+static subinfo *
+nmq_subinfo_new(const mqtt_buf *filter)
+{
+	subinfo *sn = nni_alloc(sizeof(*sn) + filter->length + 1);
+	if (sn == NULL) {
+		return NULL;
+	}
+	sn->pending_opt = 0;
+	sn->topic_len = filter->length;
+	memcpy(sn->topic, filter->buf, filter->length);
+	sn->topic[filter->length] = '\0';
+	NNI_LIST_NODE_INIT(&sn->node);
+	return sn;
+}
+
+void
+nni_mqtt_subinfo_clear(nni_list *list)
+{
+	subinfo *sn;
+	while ((sn = nni_list_first(list)) != NULL) {
+		nmq_subinfo_free(list, sn);
+	}
+}
+
+// A resumed session owns its own topics. Discard only the new nodes if
+// copying fails so neither session sees a partial subscription list.
+int
+nni_mqtt_subinfo_copy(nni_list *dest, const nni_list *src)
+{
+	subinfo *last = nni_list_last(dest);
+	subinfo *info;
+
+	NNI_LIST_FOREACH (src, info) {
+		mqtt_buf filter = { .length = info->topic_len,
+			.buf = (uint8_t *) info->topic };
+		subinfo *sn = nmq_subinfo_new(&filter);
+		if (sn == NULL) {
+			while ((sn = nni_list_last(dest)) != last) {
+				nmq_subinfo_free(dest, sn);
+			}
+			return NNG_ENOMEM;
+		}
+		sn->qos             = info->qos;
+		sn->no_local        = info->no_local;
+		sn->rap             = info->rap;
+		sn->retain_handling = info->retain_handling;
+		sn->subid           = info->subid;
+		nni_list_append(dest, sn);
+	}
+	return 0;
+}
+
+static void
+nmq_subinfo_set(subinfo *sn, uint32_t subid, uint8_t opt)
+{
+	sn->subid           = subid;
+	sn->qos             = opt & 0x03;
+	sn->no_local        = (opt & 0x04) >> 2;
+	sn->rap             = (opt & 0x08) >> 3;
+	sn->retain_handling = (opt & 0x30) >> 4;
+}
+
+// Changed nodes form a suffix in wire order. Remember each node's first
+// move only, so repeating a filter needs no additional allocation.
+static int
+nmq_subinfo_batch(nni_list *list, mqtt_buf filter, int num, uint32_t subid)
+{
+	subinfo *changes = NULL;
+	int      rv = num;
+
+	for (int i = 0; i < num; i++) {
+		if (i != 0) {
+			nmq_next_filter(&filter, true);
+		}
+		subinfo *sn = nmq_subinfo_find(list, &filter);
+		if (sn == NULL) {
+			if (mqtt_check_filter(filter.buf, filter.length) !=
+			    ERR_SUCCESS) {
+				rv = -1;
+				break;
+			}
+			if ((sn = nmq_subinfo_new(&filter)) == NULL) {
+				rv = -2;
+				break;
+			}
+			sn->restore_before = sn; // New node, remove on rollback.
+		} else {
+			if (sn->pending_opt == 0) {
+				// Only untouched successors belong to the original prefix.
+				subinfo *next = nni_list_next(list, sn);
+				sn->restore_before = next && next->pending_opt == 0
+				    ? next : NULL;
+			}
+			nni_list_remove(list, sn);
+		}
+		if (sn->pending_opt == 0) {
+			sn->prev_change = changes;
+			changes = sn;
+		}
+		// Bit 7 is reserved on the wire. Mark even a zero option as pending.
+		sn->pending_opt = filter.buf[filter.length] | 0x80;
+		nni_list_append(list, sn);
+	}
+
+	// In reverse order, an original successor is back in place before
+	// we need it. Defer changing the options until every filter succeeds.
+	while (changes != NULL) {
+		subinfo *sn = changes;
+		changes = sn->prev_change;
+		if (rv >= 0) {
+			nmq_subinfo_set(sn, subid, sn->pending_opt);
+		} else if (sn->restore_before == sn) {
+			nmq_subinfo_free(list, sn);
+			continue;
+		} else {
+			nni_list_remove(list, sn);
+			if (sn->restore_before == NULL) {
+				nni_list_append(list, sn);
+			} else {
+				nni_list_insert_before(list, sn, sn->restore_before);
+			}
+		}
+		sn->pending_opt = 0;
+		sn->prev_change = NULL;
+		sn->restore_before = NULL;
+	}
 	return rv;
 }
 
-/**
- * @brief decode sub for subid, topics and RAP to subinfol
- * warning only use with sub msg & V5 client
- *
- * @param msg
- * @param ptr to subinfol
- * @return int -1: protocol error; -2: unknown error; num:numbers of topics
- */
 int
 nmq_subinfo_decode(nng_msg *msg, void *l, uint8_t ver)
 {
-	char           *topic;
-	uint8_t        *payload_ptr, *var_ptr;
-	uint32_t        num = 0, subid = 0;
-	uint16_t        len_of_topic = 0;
-	size_t          bpos = 0, remain = 0;
-	size_t          payload_offset;
-	struct subinfo *sn = NULL;
-	nni_list       *ll = l;
-	int             rv;
+	uint32_t subid;
+	mqtt_buf filter;
+	subinfo *sn;
+	int      num;
 
-	if (!l || !msg || nni_msg_len(msg) < 2)
-		return (-1);
-
-	var_ptr = nni_msg_body(msg);
-
-	uint32_t pid = 0;
-	NNI_GET16(var_ptr, pid);
-	if (pid == 0) {
-		log_warn("0 Packetid in subscribe request");
-		return -2;
+	if (l == NULL) {
+		return -1;
+	}
+	num = nmq_parse_filters(msg, ver, FILTER_SUBSCRIBE, &filter, &subid);
+	if (num < 0) {
+		return num;
 	}
 
-	if ((rv = nmq_parse_sub_properties(
-	         msg, ver, true, &payload_offset, &subid)) != 0) {
-		return rv;
+	if (num > 1 && !nni_list_empty(l)) {
+		return nmq_subinfo_batch(l, filter, num, subid);
 	}
 
-	payload_ptr = var_ptr + payload_offset;
-	remain = nni_msg_len(msg) - payload_offset;
-
-	while (bpos < remain) {
-		// Check the index of topic len
-		if (bpos + 2 > remain)
-			return (-3);
-
-		NNI_GET16(payload_ptr + bpos, len_of_topic);
-		bpos += 2;
-		if ((size_t)len_of_topic + 1 > remain - bpos)
-			return (-3);
-
-		if (len_of_topic == 0) {
-			bpos += 1; // Skip the option byte even if topic is empty
-			continue;
+	// A single filter or a first subscription needs no undo log.
+	for (int i = 0; i < num; i++) {
+		if (i != 0) {
+			nmq_next_filter(&filter, true);
 		}
-
-		if ((sn = nng_alloc(sizeof(struct subinfo))) == NULL)
-			return (-2);
-
-		if ((topic = nng_alloc(len_of_topic + 1)) == NULL) {
-			nng_free(sn, sizeof(struct subinfo));
-			return (-2);
-		}
-
-		memcpy(topic, payload_ptr + bpos, len_of_topic);
-		topic[len_of_topic] = '\0';
-
-		sn->topic = topic;
-		bpos += len_of_topic;
-
-		sn->subid = subid;
-
-		uint8_t opt         = payload_ptr[bpos];
-		sn->qos             = opt & 0x03;        // Bit 0,1
-		sn->no_local        = (opt & 0x04) >> 2; // Bit 2
-		sn->rap             = (opt & 0x08) >> 3; // Bit 3
-		sn->retain_handling = (opt & 0x30) >> 4; // Bit 4,5
-
-		NNI_LIST_NODE_INIT(&sn->node);
-
-		if (0 != nmq_subinfol_add_or(ll, sn)) {
-			// already exists
-			nng_free(sn->topic, len_of_topic + 1);
-			nng_free(sn, sizeof(*sn));
+		sn = (i == 0 && num > 1) ? NULL : nmq_subinfo_find(l, &filter);
+		if (sn != NULL) {
+			nni_list_remove(l, sn);
 		} else {
-			num++;
+			bool valid = mqtt_check_filter(
+			    filter.buf, filter.length) == ERR_SUCCESS;
+			if (!valid || (sn = nmq_subinfo_new(&filter)) == NULL) {
+				// Any earlier filters were added to an empty list.
+				if (i != 0) {
+					nni_mqtt_subinfo_clear(l);
+				}
+				return valid ? -2 : -1;
+			}
 		}
-
-		bpos += 1;
+		nmq_subinfo_set(sn, subid, filter.buf[filter.length]);
+		nni_list_append(l, sn);
 	}
-
 	return num;
 }
 
-/**
- * @brief decode unsub and remove subid, topics and RAP from subinfol
- * 	  warning only use with unsub msg & V5 client
- *
- * @param msg
- * @param ptr to subinfol
- * @return int -1: protocol error; -2: unknown error; num:numbers of topics
- */
 int
 nmq_unsubinfo_decode(nng_msg *msg, void *l, uint8_t ver)
 {
-	char    *topic;
-	uint8_t *payload_ptr, *var_ptr;
-	uint16_t len_of_topic = 0;
-	uint32_t num = 0;
-	size_t   bpos = 0, remain = 0;
-	size_t   payload_offset;
-	struct subinfo *sn = NULL, *sn2, snode;
-	nni_list       *ll = l;
-	int             rv;
+	mqtt_buf filter;
+	int      num;
 
-	if (!l || !msg)
-		return (-1);
-	// Check the index of property length
-	if (nni_msg_len(msg) < 3)
-		return (-3);
-	var_ptr = nni_msg_body(msg);
-	uint32_t pid = 0;
-	NNI_GET16(var_ptr, pid);
-	if (pid == 0) {
-		log_warn(" 0 Packetid in unsubscribe request");
-		return -2;
+	if (l == NULL) {
+		return -1;
 	}
-	if ((rv = nmq_parse_sub_properties(
-	         msg, ver, false, &payload_offset, NULL)) != 0) {
-		return rv;
+	num = nmq_parse_filters(msg, ver, FILTER_UNSUBSCRIBE, &filter, NULL);
+	if (num < 0) {
+		return num;
 	}
 
-	payload_ptr = var_ptr + payload_offset;
-	remain = nni_msg_len(msg) - payload_offset;
-
-	while (bpos < remain) {
-		// Check the index of topic len
-		if (bpos + 2 > remain)
-			return (-3);
-		NNI_GET16(payload_ptr + bpos, len_of_topic);
-		bpos += 2;
-
-		if (len_of_topic == 0)
-			continue;
-		// Check the index of topic body
-		if (bpos + len_of_topic > remain)
-			return (-3);
-
-		log_trace("The current process topic is %.*s",
-		    (int) len_of_topic, (char *) payload_ptr + bpos);
-		if ((topic = nng_alloc(len_of_topic + 1)) == NULL)
-			return (-2);
-
-		strncpy(topic, (char *) payload_ptr + bpos, len_of_topic);
-		topic[len_of_topic] = 0x00;
-
-		bpos += len_of_topic;
-		// Check the index of topic option
-		if (bpos > remain) {
-			nng_free(topic, len_of_topic + 1);
-			return (-3);
+	for (int i = 0; i < num; i++) {
+		if (i != 0) {
+			nmq_next_filter(&filter, false);
 		}
-
-		snode.topic = topic;
-		sn = &snode;
-		if (NULL != (sn2 = nmq_subinfol_rm_or(ll, sn))) {
-			log_trace("Topic %s free from subinfol", sn2->topic);
-			nng_free(sn2->topic, strlen(sn2->topic));
-			nng_free(sn2, sizeof(*sn2));
+		subinfo *sn = nmq_subinfo_find(l, &filter);
+		if (sn != NULL) {
+			nmq_subinfo_free(l, sn);
 		}
-		nng_free(topic, len_of_topic+1);
-
-		num++;
 	}
-
 	return num;
 }
 

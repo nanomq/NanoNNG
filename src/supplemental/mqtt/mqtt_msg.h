@@ -99,6 +99,10 @@ typedef struct mqtt_connack_vhdr_t {
 	property *properties;
 } mqtt_connack_vhdr;
 
+// Internal subscription lists are protected by the transport pipe lock.
+extern void nni_mqtt_subinfo_clear(nni_list *);
+extern int  nni_mqtt_subinfo_copy(nni_list *, const nni_list *);
+
 // Only two CONNECT failures require a pre-v5 refusal. A zero length
 // tells the transport to close silently.
 static inline size_t
