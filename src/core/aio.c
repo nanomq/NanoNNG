@@ -322,8 +322,8 @@ nni_aio_busy(nni_aio *aio)
 	return (nni_task_busy(&aio->a_task));
 }
 
-static inline int
-aio_begin(nni_aio *aio, bool prepare_task)
+int
+nni_aio_begin(nni_aio *aio)
 {
 	// If any of these triggers then the caller has a defect because
 	// it means that the aio is already in use.  This is always
@@ -358,23 +358,9 @@ aio_begin(nni_aio *aio, bool prepare_task)
 
 		return (NNG_ECANCELED);
 	}
-	if (prepare_task) {
-		nni_task_prep(&aio->a_task);
-	}
+	nni_task_prep(&aio->a_task);
 	nni_mtx_unlock(&eq->eq_mtx);
 	return (0);
-}
-
-int
-nni_aio_begin(nni_aio *aio)
-{
-	return aio_begin(aio, true);
-}
-
-int
-nni_aio_begin_sync(nni_aio *aio)
-{
-	return aio_begin(aio, false);
 }
 
 int

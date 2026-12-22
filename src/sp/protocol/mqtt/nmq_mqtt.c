@@ -346,7 +346,7 @@ nano_ctx_send(void *arg, nni_aio *aio)
 
 	// Fanout reuses this AIO for every destination. Only the message
 	// passes to the pipe, and the caller completes the entire batch.
-	if (nni_aio_begin_sync(aio) != 0) {
+	if (nni_aio_begin(aio) != 0) {
 		nni_aio_set_msg(aio, NULL);
 		nni_msg_free(msg);
 		return;
@@ -390,12 +390,11 @@ nano_ctx_send(void *arg, nni_aio *aio)
 		// disrupting the state machine.  We don't care if the peer
 		// lost interest in our reply.
 		nni_mtx_unlock(&s->lk);
-		nni_aio_set_msg(aio, NULL);
 		if (qos_db == NULL) {
 			log_debug("pipe id %u is gone, pub failed", pipe);
 		}
 		nni_msg_free(msg);
-		return;
+		goto done;
 	}
 
 	// 2 locks here cause performance degradation
@@ -408,16 +407,14 @@ nano_ctx_send(void *arg, nni_aio *aio)
 		nni_aio_set_msg(&p->aio_send, msg);
 		nni_pipe_send(p->pipe, &p->aio_send);
 		nni_mtx_unlock(&p->lk);
-		nni_aio_set_msg(aio, NULL);
-		return;
+		goto done;
 	}
 
 	// Honor cancellation and a zero timeout without retaining the context.
 	if ((rv = nni_aio_schedule(aio, NULL, NULL)) != 0) {
 		nni_msg_free(msg);
 		nni_mtx_unlock(&p->lk);
-		nni_aio_set_msg(aio, NULL);
-		return;
+		goto done;
 	}
 	log_debug("pipe %d occupied! resending in cb!", pipe);
 	if (nni_lmq_full(&p->rlmq)) {
@@ -440,16 +437,18 @@ nano_ctx_send(void *arg, nni_aio *aio)
 
 			nni_msg_free(msg);
 			nni_mtx_unlock(&p->lk);
-			nni_aio_set_msg(aio, NULL);
-			return;
+			goto done;
 		}
 	}
 
 	nni_lmq_put(&p->rlmq, msg);
 
 	nni_mtx_unlock(&p->lk);
+done:
 	nni_aio_set_msg(aio, NULL);
-	return;
+	// A synchronous handoff never schedules a completion. Undo only
+	// this send's preparation and let the caller complete the batch.
+	nni_task_abort(&aio->a_task);
 }
 
 static void
