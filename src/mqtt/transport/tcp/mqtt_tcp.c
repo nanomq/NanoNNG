@@ -12,7 +12,7 @@
 #include <string.h>
 
 #include "core/nng_impl.h"
-#include "core/sockimpl.h"
+#include "mqtt/transport/mqtt_stream.h"
 #include "nng/mqtt/mqtt_client.h"
 #include "supplemental/mqtt/mqtt_msg.h"
 #include "nng/protocol/mqtt/mqtt_parser.h"
@@ -137,9 +137,9 @@ mqtt_tcptran_pipe_close(void *arg)
 	if (true == nni_atomic_swap_bool(&p->closed, true)) {
 		return;
 	}
-	// Let a receive callback that did not see closed yet finish
-	// restarting rxaio before rxaio closes; see
-	// mqtt_tcptran_pipe_recv_cb.
+	// Send and receive hold p->mtx from the closed check through I/O
+	// submission. Wait for any submission that already passed the check.
+	// Otherwise nni_aio_begin() can reject it without a completion callback.
 	nni_mtx_lock(&p->mtx);
 	nni_mtx_unlock(&p->mtx);
 
@@ -215,9 +215,7 @@ static void
 mqtt_tcptran_pipe_reap(mqtt_tcptran_pipe *p)
 {
 	if (!nni_atomic_flag_test_and_set(&p->reaped)) {
-		if (p->conn != NULL) {
-			nng_stream_close(p->conn);
-		}
+		mqtt_tcptran_pipe_close(p);
 		nni_reap(&tcptran_pipe_reap_list, p);
 	}
 }
@@ -289,16 +287,15 @@ mqtt_tcptran_pipe_nego_cb(void *arg)
 
 	nni_mtx_lock(&ep->mtx);
 
+	// ep_close already queued this pipe for reaping. pipe_fini waits
+	// for this callback before removing the pipe and freeing rxmsg.
+	if (nni_atomic_get_bool(&p->closed)) {
+		nni_mtx_unlock(&ep->mtx);
+		return;
+	}
 	if ((rv = nni_aio_result(aio)) != 0) {
 		log_info("aio result %s", nng_strerror(rv));
 		rv = SERVER_UNAVAILABLE;
-		goto error;
-	}
-	// The endpoint closed this pipe while the callback was pending.
-	// negoaio is closed as well, so the next step of the handshake
-	// would be dropped without a callback and the pipe never reaped.
-	if (nni_atomic_get_bool(&p->closed)) {
-		rv = NNG_ECLOSED;
 		goto error;
 	}
 	// We start transmitting before we receive.
@@ -625,20 +622,14 @@ error:
 	if (rv == NNG_ECLOSED) {
 		rv = SERVER_SHUTTING_DOWN;
 	}
-	nng_stream_close(p->conn);
-
-	if (p->rxmsg != NULL) {
-		nni_msg_free(p->rxmsg);
-		p->rxmsg = NULL;
-	}
-
+	// Queue cleanup before waking the dialer or releasing the endpoint.
+	nni_list_remove(&ep->negopipes, p);
+	mqtt_tcptran_pipe_reap(p);
 	if ((uaio = ep->useraio) != NULL) {
 		ep->useraio = NULL;
 		nni_aio_finish_error(uaio, rv);
 	}
-	nni_list_remove(&ep->negopipes, p);
 	nni_mtx_unlock(&ep->mtx);
-	mqtt_tcptran_pipe_reap(p);
 }
 
 static void
@@ -657,32 +648,18 @@ mqtt_tcptran_pipe_send_cb(void *arg)
 	if ((rv = nni_aio_result(txaio)) != 0) {
 		nni_pipe_bump_error(p->npipe, rv);
 		log_info("aio result %s", nng_strerror(rv));
-		// Intentionally we do not queue up another transfer.
-		// There's an excellent chance that the pipe is no longer
-		// usable, with a partial transfer.
-		// The protocol should see this error, and close the
-		// pipe itself, we hope.
-		nni_aio_list_remove(aio);
-		nni_mtx_unlock(&p->mtx);
-		nni_aio_finish_error(aio, rv);
-		return;
-	}
-
-	// The pipe closed while this callback was pending. txaio is closed
-	// as well, so sending the rest on it would be dropped without a
-	// callback and leave the user aio at the head of sendq forever.
-	if (nni_atomic_get_bool(&p->closed)) {
-		if (aio != NULL) {
-			nni_aio_list_remove(aio);
-			nni_aio_finish_error(aio, SERVER_SHUTTING_DOWN);
-		}
-		nni_mtx_unlock(&p->mtx);
-		return;
+		goto send_error;
 	}
 
 	n = nni_aio_count(txaio);
 	nni_aio_iov_advance(txaio, n);
 	if (nni_aio_iov_count(txaio) > 0) {
+		// Only a short write needs another submission. A completed
+		// write still succeeds if close raced with this callback.
+		if (nni_atomic_get_bool(&p->closed)) {
+			rv = SERVER_SHUTTING_DOWN;
+			goto send_error;
+		}
 		nng_stream_send(p->conn, txaio);
 		nni_mtx_unlock(&p->mtx);
 		return;
@@ -701,7 +678,15 @@ mqtt_tcptran_pipe_send_cb(void *arg)
 #endif
 	nni_aio_set_msg(aio, NULL);
 	nni_msg_free(msg);
-	nni_aio_finish_sync(aio, rv, n);
+	nni_aio_finish_sync(aio, 0, n);
+	return;
+
+send_error:
+	// A partial or failed transfer leaves the stream unusable.
+	nni_aio_list_remove(aio);
+	mqtt_stream_drain(&p->sendq);
+	nni_mtx_unlock(&p->mtx);
+	nni_aio_finish_error(aio, rv);
 }
 
 static void
@@ -722,23 +707,19 @@ mqtt_tcptran_pipe_rp_send_cb(void *arg)
 	n = nni_aio_count(rpaio);
 	nni_aio_iov_advance(rpaio, n);
 
-	// more bytes to send
-	if (nni_aio_iov_count(rpaio) > 0) {
+	if (nni_aio_iov_count(rpaio) > 0 && !nni_atomic_get_bool(&p->closed)) {
 		nng_stream_send(p->conn, rpaio);
-		nni_mtx_unlock(&p->mtx);
-		return;
 	}
 	nni_mtx_unlock(&p->mtx);
-	return;
 }
 
 static void
 mqtt_tcptran_pipe_recv_cb(void *arg)
 {
 	nni_aio *          aio;
-	nni_iov            iov[2];
-	uint8_t            type, pos, flags;
-	uint32_t           len = 0, rv;
+	nni_iov            iov;
+	uint8_t            type, flags;
+	int                rv;
 	size_t             n;
 	nni_msg *          msg;
 	mqtt_tcptran_pipe *p     = arg;
@@ -754,51 +735,45 @@ mqtt_tcptran_pipe_recv_cb(void *arg)
 		rv = SERVER_UNAVAILABLE;
 		goto recv_error;
 	}
-	// The pipe closed while this callback was pending. rxaio is closed
-	// as well, so a further nng_stream_recv() on it would be dropped
-	// without a callback, and the user aio would stay at the head of
-	// recvq forever. pipe_close sets closed and takes p->mtx before it
-	// closes rxaio, so if closed is still false here, rxaio stays open
-	// until we unlock.
-	if (nni_atomic_get_bool(&p->closed)) {
-		rv = SERVER_SHUTTING_DOWN;
-		goto recv_error;
-	}
 
 	n = nni_aio_count(rxaio);
-	p->gotrxhead += n;
-
+	if (p->rxmsg == NULL) {
+		p->gotrxhead += n;
+	}
 	nni_aio_iov_advance(rxaio, n);
 	if (nni_aio_iov_count(rxaio) > 0) {
-		nng_stream_recv(p->conn, rxaio);
-		nni_mtx_unlock(&p->mtx);
-		return;
+		goto recv_more;
 	}
 
-	rv = mqtt_get_remaining_length(p->rxlen, p->gotrxhead, &len, &pos);
-	p->wantrxhead = len + 1 + pos;
-	if (p->gotrxhead <= 5 && p->rxlen[p->gotrxhead - 1] > 0x7f) {
-		if (p->gotrxhead == NNI_NANO_MAX_HEADER_SIZE) {
+	if (p->rxmsg == NULL) {
+		uint32_t len;
+		size_t   rcvmax = p->rcvmax ? p->rcvmax : NANO_MAX_PACKET_SIZE;
+
+		// Decode the remaining length only after its last byte arrives.
+		if (p->rxlen[p->gotrxhead - 1] & 0x80) {
+			if (p->gotrxhead == NNI_NANO_MAX_HEADER_SIZE) {
+				rv = PACKET_TOO_LARGE;
+				goto recv_error;
+			}
+			iov.iov_buf = &p->rxlen[p->gotrxhead];
+			iov.iov_len = 1;
+			nni_aio_set_iov(rxaio, 1, &iov);
+			goto recv_more;
+		}
+		if (mqtt_get_remaining_length(p->rxlen, p->gotrxhead - 1,
+		        &len, NULL) != MQTT_SUCCESS) {
+			rv = PROTOCOL_ERROR;
+			goto recv_error;
+		}
+		if (len > rcvmax) {
+			log_error("Packet too large in receive: %zu > %zu",
+			    (size_t) len, rcvmax);
 			rv = PACKET_TOO_LARGE;
 			goto recv_error;
 		}
-		// same packet, continue receving next byte of remaining length
-		iov[0].iov_buf = &p->rxlen[p->gotrxhead];
-		iov[0].iov_len = 1;
-		nni_aio_set_iov(rxaio, 1, iov);
-		nng_stream_recv(p->conn, rxaio);
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-
-	// fixed header finished
-	if (NULL == p->rxmsg) {
-		// Make sure the message payload is not too big.  If it is
-		// the caller will shut down the pipe.
-		size_t rcvmax = p->rcvmax > 0 ? p->rcvmax : NANO_MAX_PACKET_SIZE;
-		if (len > rcvmax) {
-			log_error("Packet too large in receive: %zu > %zu", (size_t)len, rcvmax);
-			rv = PACKET_TOO_LARGE; 
+		// A zero-length packet is already complete.
+		if (len != 0 && nni_atomic_get_bool(&p->closed)) {
+			rv = NNG_ECLOSED;
 			goto recv_error;
 		}
 
@@ -806,30 +781,20 @@ mqtt_tcptran_pipe_recv_cb(void *arg)
 			rv = UNSPECIFIED_ERROR;
 			goto recv_error;
 		}
-
-		// Submit the rest of the data for a read -- seperate Fixed
-		// header with variable header and so on
-		//  we want to read the entire message now.
+		nni_msg_header_append(p->rxmsg, p->rxlen, p->gotrxhead);
 		if (len != 0) {
-			iov[0].iov_buf = nni_msg_body(p->rxmsg);
-			iov[0].iov_len = (size_t) len;
-
-			nni_aio_set_iov(rxaio, 1, iov);
-			// second recv action
-			nng_stream_recv(p->conn, rxaio);
-			nni_mtx_unlock(&p->mtx);
-			return;
+			iov.iov_buf = nni_msg_body(p->rxmsg);
+			iov.iov_len = len;
+			nni_aio_set_iov(rxaio, 1, &iov);
+			goto recv_more;
 		}
 	}
 
-	// We read a message completely.  Let the user know the good news.
-	nni_aio_list_remove(aio);
-	nni_msg_header_append(p->rxmsg, p->rxlen, pos + 1);
-	msg      = p->rxmsg;
-	p->rxmsg = NULL;
-	n        = nni_msg_len(msg);
-	type     = p->rxlen[0] & 0xf0;
-	flags    = p->rxlen[0] & 0x0f;
+	// Keep ownership until validation succeeds so recv_error can clean up.
+	msg   = p->rxmsg;
+	n     = nni_msg_len(msg);
+	type  = p->rxlen[0] & 0xf0;
+	flags = p->rxlen[0] & 0x0f;
 
 	// set the payload pointer of msg according to packet_type
 	uint8_t   qos_pac;
@@ -891,6 +856,7 @@ mqtt_tcptran_pipe_recv_cb(void *arg)
 			goto recv_error;
 		}
 		if (p->proto == MQTT_PROTOCOL_VERSION_v5) {
+			property_free(prop);
 			p->sndmax++;
 		}
 		break;
@@ -914,7 +880,7 @@ mqtt_tcptran_pipe_recv_cb(void *arg)
 		// sake of compatibility with nng.
 		nni_msg *qmsg;
 		if ((rv = nni_msg_alloc(&qmsg, 0)) != 0) {
-			ack = false;
+			property_free(prop);
 			rv  = UNSPECIFIED_ERROR;
 			log_error("Memory error");
 			goto recv_error;
@@ -930,7 +896,8 @@ mqtt_tcptran_pipe_recv_cb(void *arg)
 		ack = false;
 	}
 
-	// keep connection & Schedule next receive
+	nni_aio_list_remove(aio);
+	p->rxmsg = NULL;
 	if (!nni_list_empty(&p->recvq)) {
 		mqtt_tcptran_pipe_recv_start(p);
 	}
@@ -946,8 +913,20 @@ mqtt_tcptran_pipe_recv_cb(void *arg)
 	nni_aio_finish_sync(aio, 0, n);
 	return;
 
+recv_more:
+	// Deliver complete packets even if close raced with this callback.
+	// For a partial packet, hold p->mtx through the next submission so
+	// pipe_close cannot stop rxaio between the check and the read.
+	if (!nni_atomic_get_bool(&p->closed)) {
+		nng_stream_recv(p->conn, rxaio);
+		nni_mtx_unlock(&p->mtx);
+		return;
+	}
+	rv = NNG_ECLOSED;
+
 recv_error:
 	nni_aio_list_remove(aio);
+	mqtt_stream_drain(&p->recvq);
 	msg      = p->rxmsg;
 	p->rxmsg = NULL;
 	nni_pipe_bump_error(p->npipe, rv);
@@ -971,7 +950,7 @@ mqtt_tcptran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 	// The callback on the txaio will cause the user aio to
 	// be canceled too.
 	if (nni_list_first(&p->sendq) == aio) {
-		nni_aio_abort(p->txaio, rv);
+		mqtt_stream_abort(p->npipe, &p->closed, p->txaio, rv);
 		nni_mtx_unlock(&p->mtx);
 		return;
 	}
@@ -994,10 +973,7 @@ mqtt_tcptran_pipe_send_start(mqtt_tcptran_pipe *p)
 	nni_iov  iov[3];
 
 	if (nni_atomic_get_bool(&p->closed)) {
-		while ((aio = nni_list_first(&p->sendq)) != NULL) {
-			nni_list_remove(&p->sendq, aio);
-			nni_aio_finish_error(aio, SERVER_SHUTTING_DOWN);
-		}
+		mqtt_stream_drain(&p->sendq);
 		return;
 	}
 
@@ -1090,7 +1066,7 @@ mqtt_tcptran_pipe_recv_cancel(nni_aio *aio, void *arg, int rv)
 	// The callback on the rxaio will cause the user aio to
 	// be canceled too.
 	if (nni_list_first(&p->recvq) == aio) {
-		nni_aio_abort(p->rxaio, rv);
+		mqtt_stream_abort(p->npipe, &p->closed, p->rxaio, rv);
 		nni_mtx_unlock(&p->mtx);
 		return;
 	}
@@ -1106,11 +1082,7 @@ mqtt_tcptran_pipe_recv_start(mqtt_tcptran_pipe *p)
 	nni_iov  iov;
 
 	if (nni_atomic_get_bool(&p->closed)) {
-		nni_aio *aio;
-		while ((aio = nni_list_first(&p->recvq)) != NULL) {
-			nni_list_remove(&p->recvq, aio);
-			nni_aio_finish_error(aio, SERVER_SHUTTING_DOWN);
-		}
+		mqtt_stream_drain(&p->recvq);
 		return;
 	}
 	if (nni_list_empty(&p->recvq)) {
@@ -1362,12 +1334,12 @@ mqtt_tcptran_ep_close(void *arg)
 	if (ep->listener != NULL) {
 		nng_stream_listener_close(ep->listener);
 	}
+	// The socket owns only the busy pipes. Queue the others now, even
+	// if a negotiation callback is still pending when the dialer closes.
 	NNI_LIST_FOREACH (&ep->negopipes, p) {
-		mqtt_tcptran_pipe_close(p);
+		mqtt_tcptran_pipe_reap(p);
 	}
 	NNI_LIST_FOREACH (&ep->waitpipes, p) {
-		mqtt_tcptran_pipe_close(p);
-		// Not yet handed to the socket, so nobody else will reap it.
 		mqtt_tcptran_pipe_reap(p);
 	}
 	NNI_LIST_FOREACH (&ep->busypipes, p) {
@@ -1382,16 +1354,34 @@ mqtt_tcptran_ep_close(void *arg)
 }
 
 #ifdef NNG_TEST_LIB
+// Attach a controlled byte stream to an unstarted dialer for I/O tests.
+void *
+nni_mqtt_tcptran_test_pipe(void *arg, nng_stream *conn, uint8_t proto)
+{
+	mqtt_tcptran_ep   *ep = arg;
+	mqtt_tcptran_pipe *p;
+
+	if (mqtt_tcptran_pipe_alloc(&p) != 0) {
+		return (NULL);
+	}
+	ep->refcnt++;
+	p->ep     = ep;
+	p->conn   = conn;
+	p->proto  = proto;
+	p->sndmax = UINT16_MAX;
+	return (p);
+}
+
 bool
-nni_mqtt_tcptran_test_has_waiting_pipe(void *arg)
+nni_mqtt_tcptran_test_has_pipe(void *arg, bool negotiating)
 {
 	mqtt_tcptran_ep *ep = arg;
-	bool            waiting;
+	bool            present;
 
 	nni_mtx_lock(&ep->mtx);
-	waiting = !nni_list_empty(&ep->waitpipes);
+	present = !nni_list_empty(negotiating ? &ep->negopipes : &ep->waitpipes);
 	nni_mtx_unlock(&ep->mtx);
-	return (waiting);
+	return (present);
 }
 #endif
 
