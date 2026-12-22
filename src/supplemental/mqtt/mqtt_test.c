@@ -1730,6 +1730,27 @@ test_check_will_property_ids(void)
 	NUTS_PASS(mqtt_property_free(plist));
 }
 
+void
+test_check_empty_response_topic(void)
+{
+	property *plist = mqtt_property_alloc();
+	property *rt    = property_alloc();
+	NUTS_TRUE(plist != NULL && rt != NULL);
+
+	rt->id                 = RESPONSE_TOPIC;
+	rt->data.p_type        = STR;
+	rt->data.is_copy       = false;
+	rt->data.p_value.str.buf    = NULL;
+	rt->data.p_value.str.length = 0;
+	mqtt_property_append(plist, rt);
+
+	NUTS_TRUE(check_properties(plist, NULL) == NNG_MQTT_SUCCESS);
+	NUTS_TRUE(check_downstream_pub_properties(plist) == NNG_MQTT_SUCCESS);
+	NUTS_TRUE(sanitize_out_pub_properties(plist) == NNG_MQTT_SUCCESS);
+
+	NUTS_PASS(mqtt_property_free(plist));
+}
+
 TEST_LIST = {
 	// TODO: there is still some encode & decode functions should be
 	// tested.
@@ -1786,5 +1807,6 @@ TEST_LIST = {
 	{ "test topic create & free", test_topic_array_create_free },
 	{ "test property api", test_property_api },
 	{ "check will property ids", test_check_will_property_ids },
+	{ "check empty response topic", test_check_empty_response_topic },
 	{ NULL, NULL },
 };

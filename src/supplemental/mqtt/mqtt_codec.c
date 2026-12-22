@@ -4123,8 +4123,9 @@ sanitize_out_pub_properties(property *prop)
                 break;
 
             case RESPONSE_TOPIC: // 0x08
-                if (memchr((const char *) curr->data.p_value.str.buf, '+', curr->data.p_value.str.length) != NULL ||
-                    memchr((const char *) curr->data.p_value.str.buf, '#', curr->data.p_value.str.length) != NULL) {
+                if (curr->data.p_value.str.buf != NULL && curr->data.p_value.str.length > 0 &&
+                    (memchr((const char *) curr->data.p_value.str.buf, '+', curr->data.p_value.str.length) != NULL ||
+                     memchr((const char *) curr->data.p_value.str.buf, '#', curr->data.p_value.str.length) != NULL)) {
                     log_warn("RESPONSE_TOPIC contains wildcard!");
                     is_valid = false;
                 }
@@ -4233,8 +4234,9 @@ check_downstream_pub_properties(property *prop)
             break;
 
         case RESPONSE_TOPIC: // 0x08
-            if (memchr((const char *) p1->data.p_value.str.buf, '+', p1->data.p_value.str.length) != NULL ||
-                memchr((const char *) p1->data.p_value.str.buf, '#', p1->data.p_value.str.length) != NULL) {
+            if (p1->data.p_value.str.buf != NULL && p1->data.p_value.str.length > 0 &&
+                (memchr((const char *) p1->data.p_value.str.buf, '+', p1->data.p_value.str.length) != NULL ||
+                 memchr((const char *) p1->data.p_value.str.buf, '#', p1->data.p_value.str.length) != NULL)) {
                 log_warn("RESPONSE_TOPIC contains wildcard!");
                 return PROTOCOL_ERROR;
             }
@@ -4364,8 +4366,9 @@ check_properties(property *prop, nni_msg *msg)
 			break;
 
 		case RESPONSE_TOPIC: // 0x08
-			if (memchr((const char *) p1->data.p_value.str.buf, '+', p1->data.p_value.str.length) != NULL ||
-			    memchr((const char *) p1->data.p_value.str.buf, '#', p1->data.p_value.str.length) != NULL) {
+			if (p1->data.p_value.str.buf != NULL && p1->data.p_value.str.length > 0 &&
+			    (memchr((const char *) p1->data.p_value.str.buf, '+', p1->data.p_value.str.length) != NULL ||
+			     memchr((const char *) p1->data.p_value.str.buf, '#', p1->data.p_value.str.length) != NULL)) {
 				log_warn("RESPONSE_TOPIC contains wildcard!");
 				return PROTOCOL_ERROR;
 			}
