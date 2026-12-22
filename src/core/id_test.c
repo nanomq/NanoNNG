@@ -79,6 +79,37 @@ test_collision(void)
 }
 
 void
+test_replace_at_resize_threshold(void)
+{
+	nni_id_map m;
+	int        values[7];
+
+	nni_id_map_init(&m, 0, 0, false);
+	for (uint32_t i = 1; i <= 4; i++) {
+		NUTS_PASS(nni_id_set(&m, i, &values[i - 1]));
+	}
+	// The fifth key collides with 1 in the initial eight-slot table.
+	NUTS_PASS(nni_id_set(&m, 9, &values[4]));
+	uint32_t capacity = m.id_cap;
+	uint32_t load     = m.id_load;
+	NUTS_TRUE(load >= m.id_max_load);
+
+	NUTS_PASS(nni_id_set(&m, 9, &values[5]));
+	NUTS_TRUE(m.id_cap == capacity && m.id_load == load);
+	NUTS_TRUE(nni_id_count(&m) == 5);
+	NUTS_TRUE(nni_id_get(&m, 1) == &values[0]);
+	NUTS_TRUE(nni_id_get(&m, 9) == &values[5]);
+
+	// A new key still triggers growth and preserves the replacement.
+	NUTS_PASS(nni_id_set(&m, 10, &values[6]));
+	NUTS_TRUE(m.id_cap > capacity && nni_id_count(&m) == 6);
+	NUTS_TRUE(nni_id_get(&m, 10) == &values[6]);
+	NUTS_PASS(nni_id_remove(&m, 1));
+	NUTS_TRUE(nni_id_get(&m, 9) == &values[5]);
+	nni_id_map_fini(&m);
+}
+
+void
 test_empty(void)
 {
 	nni_id_map m;
@@ -264,6 +295,7 @@ NUTS_TESTS = {
 	{ "basic", test_basic },
 	{ "random", test_random },
 	{ "collision", test_collision },
+	{ "replace at resize threshold", test_replace_at_resize_threshold },
 	{ "empty", test_empty },
 	{ "not found", test_not_found },
 	{ "resize", test_resize },
