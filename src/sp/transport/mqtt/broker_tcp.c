@@ -2209,6 +2209,7 @@ tcptran_pipe_peer(void *arg)
 		nni_mtx_unlock(&p->mtx);
 		return NNG_ECLOSED;
 	}
+	// backup: unsafe racing if plan to support dynamic listener
 	nni_mqtt_subinfo_move(&npipe->subinfol, &cpipe->subinfol);
 	// replace nano_qos_db and pid with old one.
 	npipe->packet_id = cpipe->packet_id;
