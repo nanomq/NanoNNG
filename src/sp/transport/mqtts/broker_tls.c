@@ -2314,10 +2314,7 @@ tlstran_pipe_peer(void *arg)
 		nni_mtx_unlock(&p->mtx);
 		return NNG_ECLOSED;
 	}
-	if (nni_mqtt_subinfo_copy(npipe->subinfol, cpipe->subinfol) != 0) {
-		nni_mtx_unlock(&p->mtx);
-		return NNG_ENOMEM;
-	}
+	nni_mqtt_subinfo_move(&npipe->subinfol, &cpipe->subinfol);
 
 	// replace nano_qos_db and pid with old one.
 	npipe->packet_id = cpipe->packet_id;

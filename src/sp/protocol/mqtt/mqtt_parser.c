@@ -1827,34 +1827,6 @@ nni_mqtt_subinfo_clear(nni_list *list)
 	}
 }
 
-// A resumed session owns its own topics. Discard only the new nodes if
-// copying fails so neither session sees a partial subscription list.
-int
-nni_mqtt_subinfo_copy(nni_list *dest, const nni_list *src)
-{
-	subinfo *last = nni_list_last(dest);
-	subinfo *info;
-
-	NNI_LIST_FOREACH (src, info) {
-		mqtt_buf filter = { .length = info->topic_len,
-			.buf = (uint8_t *) info->topic };
-		subinfo *sn = nmq_subinfo_new(&filter);
-		if (sn == NULL) {
-			while ((sn = nni_list_last(dest)) != last) {
-				nmq_subinfo_free(dest, sn);
-			}
-			return NNG_ENOMEM;
-		}
-		sn->qos             = info->qos;
-		sn->no_local        = info->no_local;
-		sn->rap             = info->rap;
-		sn->retain_handling = info->retain_handling;
-		sn->subid           = info->subid;
-		nni_list_append(dest, sn);
-	}
-	return 0;
-}
-
 static void
 nmq_subinfo_set(subinfo *sn, uint32_t subid, uint8_t opt)
 {

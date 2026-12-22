@@ -502,15 +502,3 @@ nni_pipe_set_pid(nni_pipe *new_pipe, uint32_t id)
 	nni_mtx_unlock(&pipes_lk);
 	return rv;
 }
-
-// The broker holds the cached session stable during rollback. A concurrent
-// reconnect may already own this ID, in which case its mapping must survive.
-void
-nni_pipe_restore_pid(nni_pipe *failed, nni_pipe *cached)
-{
-	nni_mtx_lock(&pipes_lk);
-	if (nni_id_get(&pipes, cached->p_id) == failed) {
-		(void) nni_id_set(&pipes, cached->p_id, cached);
-	}
-	nni_mtx_unlock(&pipes_lk);
-}
