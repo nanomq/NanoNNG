@@ -138,6 +138,10 @@ extern void nni_aio_abort(nni_aio *, int rv);
 // nng_aio_finish family of functions.)
 extern int nni_aio_begin(nni_aio *);
 
+// For a synchronous handoff that never retains the AIO or schedules a
+// completion. The caller owns the AIO until the handoff returns.
+extern int nni_aio_begin_sync(nni_aio *);
+
 extern void *nni_aio_get_prov_data(nni_aio *);
 extern void  nni_aio_set_prov_data(nni_aio *, void *);
 // nni_aio_advance_iov moves up the iov, reflecting that some I/O as
