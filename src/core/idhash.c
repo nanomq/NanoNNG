@@ -365,16 +365,16 @@ nni_id_set(nni_id_map *m, uint64_t id, void *val)
 	size_t        index;
 	nni_id_entry *ent;
 
-	// Replacing an existing entry does not change the load. Keep this
-	// allocation-free so a failed session handoff can restore its pipe.
+	// Try to resize -- if we don't need to, this will be a no-op.
+	if (id_resize(m) != 0) {
+		return (NNG_ENOMEM);
+	}
+
+	// If it already exists, just overwrite the old value.
 	if ((index = id_find(m, id)) != (size_t) -1) {
 		ent      = &m->id_entries[index];
 		ent->val = val;
 		return (0);
-	}
-
-	if (id_resize(m) != 0) {
-		return (NNG_ENOMEM);
 	}
 
 	index = ID_INDEX(m, id);

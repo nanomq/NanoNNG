@@ -78,17 +78,16 @@ test_valid_subscriptions_and_updates(void)
 		topic_queue_release(queue);
 		nng_msg_free(msg);
 
-		nni_list resumed;
-		NNI_LIST_INIT(&resumed, struct subinfo, node);
-		NUTS_PASS(nni_mqtt_subinfo_copy(&resumed, &list));
-		struct subinfo *copy = nni_list_first(&resumed);
-		NUTS_ASSERT(copy != NULL && copy->topic != info->topic);
-		NUTS_TRUE(copy->topic_len == 4 && copy->subid == info->subid);
-		NUTS_TRUE(copy->qos == 1 && copy->no_local == v5 && copy->rap == v5);
-		NUTS_TRUE(copy->retain_handling == info->retain_handling);
-		NUTS_MATCH(copy->topic, "keep");
-		NUTS_ASSERT(find_topic(&resumed, "new") != NULL);
-		nni_mqtt_subinfo_clear(&resumed);
+		nni_list empty;
+		NNI_LIST_INIT(&empty, struct subinfo, node);
+		nni_list *old = &list, *resumed = &empty;
+		nni_mqtt_subinfo_move(&resumed, &old);
+		NUTS_TRUE(old == &empty && nni_list_empty(old));
+		nni_mqtt_subinfo_clear(old);
+		NUTS_ASSERT(resumed == &list && nni_list_first(resumed) == info);
+		NUTS_TRUE(info->topic_len == 4);
+		NUTS_MATCH(info->topic, "keep");
+		NUTS_ASSERT(find_topic(resumed, "new") != NULL);
 
 		msg = payload_message(ver, NULL, 0, update, sizeof(update));
 		NUTS_TRUE(nmq_subinfo_decode(msg, &list, ver) == 1);

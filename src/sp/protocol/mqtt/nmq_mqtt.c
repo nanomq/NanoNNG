@@ -770,14 +770,13 @@ auth_verify:
 	if (old != NULL)
 		swap = nmq_session_compare(old->conn_param, p->conn_param);
 	if (p->conn_param->clean_start == 0 && swap == true) {
-		// Keep both sessions intact until the transport has copied every
-		// subscription. A failed handoff must not report Session Present.
+		// The transport moves the subscription list and QoS state together
+		// under its lock. The new pipe has not started receiving yet.
 		void *empty_db = npipe->nano_qos_db;
 		old->pipe->tpipe = npipe;
 		int err = nni_pipe_peer(old->pipe);
 		old->pipe->tpipe = NULL;
 		if (err != 0) {
-			nni_pipe_restore_pid(npipe, old->pipe);
 			nni_mtx_unlock(&s->lk);
 			conn_param_free(p->conn_param);
 			nni_msg_free(msg);

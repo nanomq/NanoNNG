@@ -101,7 +101,17 @@ typedef struct mqtt_connack_vhdr_t {
 
 // Internal subscription lists are protected by the transport pipe lock.
 extern void nni_mqtt_subinfo_clear(nni_list *);
-extern int  nni_mqtt_subinfo_copy(nni_list *, const nni_list *);
+
+// The new pipe has an empty list. Transfer the list together with its
+// sentinel so that resuming a session never allocates or copies topics.
+static inline void
+nni_mqtt_subinfo_move(nni_list **dest, nni_list **src)
+{
+	nni_list *empty = *dest;
+	NNI_ASSERT(empty != *src && nni_list_empty(empty));
+	*dest = *src;
+	*src  = empty;
+}
 
 // Only two CONNECT failures require a pre-v5 refusal. A zero length
 // tells the transport to close silently.
