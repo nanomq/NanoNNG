@@ -12,7 +12,7 @@
 #include <string.h>
 
 #include "core/nng_impl.h"
-#include "mqtt/transport/mqtt_stream.h"
+#include "mqtt/transport/mqtt_tcp_stream.h"
 #include "nng/mqtt/mqtt_client.h"
 #include "supplemental/mqtt/mqtt_msg.h"
 
@@ -634,22 +634,18 @@ mqtt_tcptran_pipe_send_cb(void *arg)
 	nni_aio *          txaio = p->txaio;
 
 	nni_mtx_lock(&p->mtx);
-	aio = nni_list_first(&p->sendq);
 
 	if ((rv = nni_aio_result(txaio)) != 0) {
 		nni_pipe_bump_error(p->npipe, rv);
 		log_info("aio result %s", nng_strerror(rv));
-		mqtt_stream_drain(&p->sendq, rv);
+		mqtt_tcp_stream_drain(&p->sendq, rv);
 		nni_mtx_unlock(&p->mtx);
 		return;
 	}
 
-	n = nni_aio_count(txaio);
-	nni_aio_iov_advance(txaio, n);
-	if (nni_aio_iov_count(txaio) > 0) {
-		// Only a short write depends on the pipe still being open.
-		if (nni_atomic_get_bool(&p->closed)) {
-			mqtt_stream_drain(&p->sendq, SERVER_SHUTTING_DOWN);
+	if (mqtt_tcp_stream_partial(txaio, nni_aio_count(txaio))) {
+		if (mqtt_tcp_stream_closed(p->npipe, &p->closed)) {
+			mqtt_tcp_stream_drain(&p->sendq, SERVER_SHUTTING_DOWN);
 		} else {
 			nng_stream_send(p->conn, txaio);
 		}
@@ -657,8 +653,11 @@ mqtt_tcptran_pipe_send_cb(void *arg)
 		return;
 	}
 
+	aio = nni_list_first(&p->sendq);
 	nni_aio_list_remove(aio);
-	mqtt_tcptran_pipe_send_start(p);
+	if (!nni_list_empty(&p->sendq)) {
+		mqtt_tcptran_pipe_send_start(p);
+	}
 
 	msg = nni_aio_get_msg(aio);
 	n   = nni_msg_len(msg);
@@ -689,9 +688,8 @@ mqtt_tcptran_pipe_rp_send_cb(void *arg)
 
 	nni_mtx_lock(&p->mtx);
 	n = nni_aio_count(rpaio);
-	nni_aio_iov_advance(rpaio, n);
-
-	if (nni_aio_iov_count(rpaio) > 0 && !nni_atomic_get_bool(&p->closed)) {
+	if (mqtt_tcp_stream_partial(rpaio, n) &&
+	    !nni_atomic_get_bool(&p->closed)) {
 		nng_stream_send(p->conn, rpaio);
 	}
 	nni_mtx_unlock(&p->mtx);
@@ -711,16 +709,15 @@ mqtt_tcptran_pipe_recv_cb(void *arg)
 
 	nni_mtx_lock(&p->mtx);
 
-	aio = nni_list_first(&p->recvq);
-
 	if ((rv = nni_aio_result(rxaio)) != 0) {
 		log_info("aio result %s", nng_strerror(rv));
 		rv = SERVER_UNAVAILABLE;
 		goto recv_error;
 	}
 
-	rv = mqtt_stream_advance(rxaio, p->rxlen, &p->gotrxhead,
-	    &p->rxmsg, p->rcvmax, &p->closed);
+	rv = mqtt_tcp_stream_advance(rxaio, p->rxlen, &p->gotrxhead,
+	    &p->rxmsg, p->rcvmax,
+	    mqtt_tcp_stream_closed(p->npipe, &p->closed));
 	if (rv == NNG_EAGAIN) {
 		nng_stream_recv(p->conn, rxaio);
 		nni_mtx_unlock(&p->mtx);
@@ -731,6 +728,7 @@ mqtt_tcptran_pipe_recv_cb(void *arg)
 	}
 
 	// Keep the message and request until validation succeeds.
+	aio      = nni_list_first(&p->recvq);
 	msg      = p->rxmsg;
 	n        = nni_msg_len(msg);
 	type     = p->rxlen[0] & 0xf0;
@@ -857,7 +855,7 @@ recv_error:
 	msg      = p->rxmsg;
 	p->rxmsg = NULL;
 	nni_pipe_bump_error(p->npipe, rv);
-	mqtt_stream_drain(&p->recvq, SERVER_UNAVAILABLE);
+	mqtt_tcp_stream_drain(&p->recvq, SERVER_UNAVAILABLE);
 	nni_mtx_unlock(&p->mtx);
 	nni_msg_free(msg);
 }
@@ -868,29 +866,14 @@ mqtt_tcptran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 	mqtt_tcptran_pipe *p = arg;
 
 	nni_mtx_lock(&p->mtx);
-	if (!nni_aio_list_active(aio)) {
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	// If this is being sent, then cancel the pending transfer.
-	// The callback on the txaio will cause the user aio to
-	// be canceled too.
-	if (nni_list_first(&p->sendq) == aio) {
-		mqtt_stream_abort(p->npipe, &p->closed, p->txaio, rv);
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	nni_aio_list_remove(aio);
+	mqtt_tcp_stream_cancel(&p->sendq, aio, p->txaio, rv,
+	    mqtt_tcp_stream_closed(p->npipe, &p->closed));
 	nni_mtx_unlock(&p->mtx);
-
-	nni_aio_finish_error(aio, rv);
 }
 
 static void
 mqtt_tcptran_pipe_send_start(mqtt_tcptran_pipe *p)
 {
-	uint32_t len;
-	uint8_t  len_of_var = 0;
 	uint8_t *header;
 	nni_aio *aio;
 	nni_aio *txaio;
@@ -898,17 +881,13 @@ mqtt_tcptran_pipe_send_start(mqtt_tcptran_pipe *p)
 	int      niov;
 	nni_iov  iov[3];
 
-	if (nni_atomic_get_bool(&p->closed)) {
-		mqtt_stream_drain(&p->sendq, SERVER_SHUTTING_DOWN);
+	if (mqtt_tcp_stream_closed(p->npipe, &p->closed)) {
+		mqtt_tcp_stream_drain(&p->sendq, SERVER_SHUTTING_DOWN);
 		return;
 	}
 
-	if ((aio = nni_list_first(&p->sendq)) == NULL) {
-		return;
-	}
-
-	// This runs to send the message.
-	msg = nni_aio_get_msg(aio);
+	aio    = nni_list_first(&p->sendq);
+	msg    = nni_aio_get_msg(aio);
 	header = nni_msg_header(msg);
 	if (msg != NULL && p->proto == MQTT_PROTOCOL_VERSION_v5) {
 		if ((*header & 0XF0) == CMD_PUBLISH) {
@@ -944,9 +923,10 @@ mqtt_tcptran_pipe_send_start(mqtt_tcptran_pipe *p)
 		iov[niov].iov_len = nni_msg_len(msg);
 		niov++;
 	}
-	// assure send correct packet
-	len = get_var_integer((header + 1), &len_of_var);
-	NNI_ASSERT(len == nni_msg_len(msg));
+#ifndef NDEBUG
+	uint8_t pos = 0;
+	NNI_ASSERT(get_var_integer(header + 1, &pos) == nni_msg_len(msg));
+#endif
 
 	nni_aio_set_iov(txaio, niov, iov);
 	nng_stream_send(p->conn, txaio);
@@ -984,21 +964,9 @@ mqtt_tcptran_pipe_recv_cancel(nni_aio *aio, void *arg, int rv)
 	mqtt_tcptran_pipe *p = arg;
 
 	nni_mtx_lock(&p->mtx);
-	if (!nni_aio_list_active(aio)) {
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	// If receive in progress, then cancel the pending transfer.
-	// The callback on the rxaio will cause the user aio to
-	// be canceled too.
-	if (nni_list_first(&p->recvq) == aio) {
-		mqtt_stream_abort(p->npipe, &p->closed, p->rxaio, rv);
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	nni_aio_list_remove(aio);
+	mqtt_tcp_stream_cancel(&p->recvq, aio, p->rxaio, rv,
+	    mqtt_tcp_stream_closed(p->npipe, &p->closed));
 	nni_mtx_unlock(&p->mtx);
-	nni_aio_finish_error(aio, rv);
 }
 
 static void
@@ -1007,11 +975,8 @@ mqtt_tcptran_pipe_recv_start(mqtt_tcptran_pipe *p)
 	nni_aio *rxaio;
 	nni_iov  iov;
 
-	if (nni_atomic_get_bool(&p->closed)) {
-		mqtt_stream_drain(&p->recvq, SERVER_SHUTTING_DOWN);
-		return;
-	}
-	if (nni_list_empty(&p->recvq)) {
+	if (mqtt_tcp_stream_closed(p->npipe, &p->closed)) {
+		mqtt_tcp_stream_drain(&p->recvq, SERVER_SHUTTING_DOWN);
 		return;
 	}
 

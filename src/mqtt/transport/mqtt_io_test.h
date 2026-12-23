@@ -76,9 +76,15 @@ mqtt_test_defer(mqtt_test_stream *s, const uint8_t *data, size_t n)
 
 typedef void *(*mqtt_test_pipe_fn)(void *, nng_stream *, uint8_t);
 
+typedef enum {
+	MQTT_TRANSPORT_FIRST,
+	MQTT_PROTOCOL_FIRST,
+	MQTT_BETWEEN_CLOSES,
+} mqtt_close_order;
+
 static void
 mqtt_test_close_order(const char *url, mqtt_test_pipe_fn make_pipe,
-    bool transport_first)
+    mqtt_close_order order)
 {
 	static const uint8_t puback[]   = { 0x40, 2, 0, 1 };
 	static const uint8_t pingresp[] = { 0xd0, 0 };
@@ -100,6 +106,7 @@ mqtt_test_close_order(const char *url, mqtt_test_pipe_fn make_pipe,
 		{ "partial PUBACK body", puback, 2, 1, false },
 		{ "complete PUBACK", puback, 2, 2, true },
 		{ "complete PINGRESP", pingresp, 0, 2, true },
+		{ "split PINGRESP", pingresp, 1, 1, true },
 	};
 	nng_socket  sock;
 	nng_dialer  dialer;
@@ -120,6 +127,8 @@ mqtt_test_close_order(const char *url, mqtt_test_pipe_fn make_pipe,
 		bool           send     = data == NULL;
 		bool           complete = cases[i].complete;
 		size_t         count = complete ? cases[i].prefix + cases[i].last - 2 : 0;
+		void (*submit)(void *, nni_aio *) =
+		    send ? ops->p_send : ops->p_recv;
 
 		NUTS_CASE(cases[i].name);
 		nni_aio_completions_init(&s.completions);
@@ -136,12 +145,14 @@ mqtt_test_close_order(const char *url, mqtt_test_pipe_fn make_pipe,
 			nni_aio_set_msg(aio, msg);
 			nni_msg_clone(msg);
 			nni_aio_set_msg(queued, msg);
-			ops->p_send(p, aio);
-			ops->p_send(p, queued);
-		} else {
-			ops->p_recv(p, aio);
-			ops->p_recv(p, queued);
 		}
+		submit(p, aio);
+		submit(p, queued);
+		// Requeue the second request without disturbing the head.
+		nni_aio_abort(queued, NNG_ECANCELED);
+		NUTS_ASSERT(!nni_aio_busy(queued));
+		NUTS_TRUE(nni_aio_result(queued) == NNG_ECANCELED);
+		submit(p, queued);
 		if (cases[i].prefix != 0) {
 			mqtt_test_defer(&s, data, cases[i].prefix);
 			nni_aio_completions_run(&s.completions);
@@ -152,16 +163,19 @@ mqtt_test_close_order(const char *url, mqtt_test_pipe_fn make_pipe,
 		// its AIO. A direct pipe close does this in the opposite order.
 		mqtt_test_defer(&s, send ? NULL : data + cases[i].prefix,
 		    cases[i].last);
-		if (transport_first) {
+		if (order == MQTT_TRANSPORT_FIRST) {
 			ops->p_close(p);
 		}
 		nni_atomic_set_bool(&np.p_closed, true);
 		nni_aio_close(aio);
-		if (!transport_first) {
+		if (order == MQTT_PROTOCOL_FIRST) {
 			ops->p_close(p);
 		}
 		nni_aio_completions_run(&s.completions);
 		NUTS_ASSERT(s.read == NULL && s.write == NULL);
+		if (order == MQTT_BETWEEN_CLOSES) {
+			ops->p_close(p);
+		}
 		NUTS_ASSERT(!nni_aio_busy(aio));
 		NUTS_TRUE((nni_aio_result(aio) == 0) == complete);
 		NUTS_TRUE(nni_aio_count(aio) == count);
@@ -188,10 +202,10 @@ mqtt_test_close_order(const char *url, mqtt_test_pipe_fn make_pipe,
 	nng_stat *stats, *st;
 	NUTS_ASSERT(nng_stats_get(&stats) == 0);
 	NUTS_ASSERT((st = nng_stat_find_socket(stats, sock)) != NULL);
-	// Only the two complete writes, PUBACK and PINGRESP count.
+	// Only the two complete writes, PUBACK and both PINGRESPs count.
 	NUTS_TRUE(nng_stat_value(nng_stat_find(st, "tx_msgs")) == 2);
 	NUTS_TRUE(nng_stat_value(nng_stat_find(st, "tx_bytes")) == 2 * (sizeof(publish) - 2));
-	NUTS_TRUE(nng_stat_value(nng_stat_find(st, "rx_msgs")) == 2);
+	NUTS_TRUE(nng_stat_value(nng_stat_find(st, "rx_msgs")) == 3);
 	NUTS_TRUE(nng_stat_value(nng_stat_find(st, "rx_bytes")) == sizeof(puback) - 2);
 	nng_stats_free(stats);
 #endif
@@ -275,8 +289,9 @@ mqtt_test_close_puback(const char *url, mqtt_test_pipe_fn make_pipe,
 static void
 mqtt_test_close_io(const char *url, mqtt_test_pipe_fn make_pipe)
 {
-	mqtt_test_close_order(url, make_pipe, true);
-	mqtt_test_close_order(url, make_pipe, false);
+	mqtt_test_close_order(url, make_pipe, MQTT_TRANSPORT_FIRST);
+	mqtt_test_close_order(url, make_pipe, MQTT_PROTOCOL_FIRST);
+	mqtt_test_close_order(url, make_pipe, MQTT_BETWEEN_CLOSES);
 	NUTS_CASE("QoS 1 PUBACK after pipe close");
 	mqtt_test_close_puback(url, make_pipe, MQTT_PROTOCOL_VERSION_v311, true);
 	NUTS_CASE("MQTT 5 PUBACK after pipe close");
