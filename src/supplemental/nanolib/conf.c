@@ -1048,6 +1048,11 @@ conf_init(conf *nanomq_conf)
 #endif
 	nanomq_conf->daemon           = false;
 	nanomq_conf->enable           = true;
+	nanomq_conf->ipc_enable       = false;
+	nanomq_conf->ipc_url          = NULL;
+	nanomq_conf->ipc_permissions  = CONF_IPC_DEFAULT_PERMISSIONS;
+	nanomq_conf->ipc_list.count   = 0;
+	nanomq_conf->ipc_list.nodes   = NULL;
 	nanomq_conf->bridge_mode      = false;
 
 #if defined(ENABLE_LOG)
@@ -1484,6 +1489,17 @@ print_conf(conf *nanomq_conf)
 
 	if (nanomq_conf->enable) {
 		log_info("tcp url:                  %s ", nanomq_conf->url);
+	}
+	if (nanomq_conf->ipc_enable && nanomq_conf->ipc_url) {
+		log_info("ipc url:                  %s (perms 0%o)",
+		    nanomq_conf->ipc_url, nanomq_conf->ipc_permissions);
+	}
+	for (size_t i = 0; i < nanomq_conf->ipc_list.count; i++) {
+		conf_ipc *node = nanomq_conf->ipc_list.nodes[i];
+		if (node && node->enable && node->ipc_url) {
+			log_info("ipc url[%zu]:               %s (perms 0%o)",
+			    i, node->ipc_url, node->permissions);
+		}
 	}
 	if (nanomq_conf->websocket.enable && nanomq_conf->websocket.url) {
 		log_info("websocket url:            %s",
@@ -4981,6 +4997,31 @@ conf_tcplist_destroy(conf_tcp_list *tcplist)
 }
 
 static void
+conf_ipc_node_destroy(conf_ipc *node)
+{
+	node->enable = false;
+	if (node->ipc_url) {
+		nng_strfree(node->ipc_url);
+		node->ipc_url = NULL;
+	}
+}
+
+static void
+conf_ipclist_destroy(conf_ipc_list *ipclist)
+{
+	if (ipclist->count > 0) {
+		for (size_t i = 0; i < ipclist->count; i++) {
+			conf_ipc *node = ipclist->nodes[i];
+			conf_ipc_node_destroy(node);
+			free(node);
+		}
+		cvector_free(ipclist->nodes);
+		ipclist->nodes = NULL;
+	}
+	ipclist->count = 0;
+}
+
+static void
 conf_tlslist_destroy(conf_tls_list *tlslist)
 {
 	if(tlslist->count > 0) {
@@ -5001,6 +5042,7 @@ conf_fini(conf *nanomq_conf)
 		return;
 	}
 	nng_strfree(nanomq_conf->url);
+	nng_strfree(nanomq_conf->ipc_url);
 	nng_strfree(nanomq_conf->conf_file);
 	if (nanomq_conf->vin)
 		nng_strfree(nanomq_conf->vin);
@@ -5033,6 +5075,7 @@ conf_fini(conf *nanomq_conf)
 #endif
 
 	conf_tcplist_destroy(&nanomq_conf->tcp_list);
+	conf_ipclist_destroy(&nanomq_conf->ipc_list);
 	conf_tlslist_destroy(&nanomq_conf->tls_list);
 
 	if (nanomq_conf->ext_qos_db) {

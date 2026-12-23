@@ -651,7 +651,7 @@ nano_pipe_start(void *arg)
 	}
 #endif
 	// Get IPv4 ADDR of client
-	nng_sockaddr addr;
+	nng_sockaddr addr = { 0 };
 	uint8_t     *arr;
 	nng_pipe     nng_pipe;
 	nng_pipe.id = npipe->p_id;
@@ -677,6 +677,11 @@ nano_pipe_start(void *arg)
 		snprintf(p->conn_param->server_port,
 		    sizeof(p->conn_param->server_port), "%u",
 		    nano_pipe_get_local_port6(nng_pipe));
+	} else if (addr.s_family == NNG_AF_IPC) {
+		snprintf(p->conn_param->ip_addr_v4,
+		    sizeof(p->conn_param->ip_addr_v4), "%s", "unix");
+		snprintf(p->conn_param->server_port,
+		    sizeof(p->conn_param->server_port), "%s", "0");
 	}
 
 	// Get TLS client certificate common name for HTTP auth %C
@@ -701,8 +706,13 @@ nano_pipe_start(void *arg)
 		p->conn_param->tls_subject = peer_subject;
 	}
 
-	log_debug("client connected! addr [%s port [%d]\n",
-	    p->conn_param->ip_addr_v4, addr.s_in.sa_port);
+	if (addr.s_family == NNG_AF_IPC) {
+		log_debug("client connected! ipc path [%s]\n",
+		    addr.s_ipc.sa_path);
+	} else {
+		log_debug("client connected! addr [%s port [%d]\n",
+		    p->conn_param->ip_addr_v4, addr.s_in.sa_port);
+	}
 
 session_keeping:
 	// Clientid should not be NULL since broker will assign one

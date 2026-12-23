@@ -443,6 +443,31 @@ test_url_decode(void)
 	NUTS_TRUE(len == (size_t) -1);
 }
 
+void
+test_url_mqtt_ipc(void)
+{
+	const char *cases[] = {
+		"nmq-ipc:///tmp/test_broker.sock",
+		"nmq-unix:///tmp/test_broker.sock",
+		"mqtt-ipc:///tmp/test_client.sock",
+		"mqtt-unix:///tmp/test_client.sock",
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		nng_url *url = NULL;
+		char    *out = NULL;
+		NUTS_PASS(nng_url_parse(&url, cases[i]));
+		NUTS_ASSERT(url != NULL);
+		NUTS_NULL(url->u_host);
+		NUTS_NULL(url->u_hostname);
+		NUTS_NULL(url->u_port);
+		NUTS_TRUE(url->u_path != NULL && strlen(url->u_path) > 0);
+		NUTS_PASS(nni_url_asprintf(&out, url));
+		NUTS_MATCH(out, cases[i]);
+		nni_strfree(out);
+		nng_url_free(url);
+	}
+}
+
 NUTS_TESTS = {
 	{ "url host", test_url_host },
 	{ "url host port", test_url_host_port },
@@ -468,5 +493,6 @@ NUTS_TESTS = {
 	{ "url bad utf8", test_url_bad_utf8 },
 	{ "url good utf8", test_url_good_utf8 },
 	{ "url decode", test_url_decode },
+	{ "url mqtt ipc", test_url_mqtt_ipc },
 	{ NULL, NULL },
 };

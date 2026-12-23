@@ -37,7 +37,7 @@ nano_pipe_get_local_port(nng_pipe p)
 	nng_sockaddr  addr;
 
 	rv = nng_pipe_get_addr(p, NNG_OPT_LOCADDR, &addr);
-	if (rv != 0)
+	if (rv != 0 || addr.s_family != NNG_AF_INET)
 		return 0;
 
 	return htons(addr.s_in.sa_port);
@@ -50,7 +50,7 @@ nano_pipe_get_local_port6(nng_pipe p)
 	nng_sockaddr  addr;
 
 	rv = nng_pipe_get_addr(p, NNG_OPT_LOCADDR, &addr);
-	if (rv != 0)
+	if (rv != 0 || addr.s_family != NNG_AF_INET6)
 		return 0;
 
 	return htons(addr.s_in6.sa_port);

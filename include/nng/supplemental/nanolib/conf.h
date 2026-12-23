@@ -36,7 +36,11 @@ extern "C" {
 #define CONF_WS_URL_DEFAULT "nmq-ws://0.0.0.0:8083/mqtt"
 #define CONF_WSS_URL_DEFAULT "nmq-wss://0.0.0.0:8086/mqtt"
 
+#define CONF_IPC_DEFAULT_PERMISSIONS 0666
+
 #define BROKER_NMQ_TCP_URL_PREFIX "nmq-tcp"
+#define BROKER_NMQ_IPC_URL_PREFIX "nmq-ipc"
+#define BROKER_NMQ_UNIX_URL_PREFIX "nmq-unix"
 #define BROKER_NMQ_TCP_TLS_URL_PREFIX "tls+nmq-tcp"
 #define BROKER_NMQ_WS_URL_PREFIX "nmq-ws"
 #define BROKER_NMQ_WSS_URL_PREFIX "nmq-wss"
@@ -129,6 +133,17 @@ typedef struct {
 	uint16_t sendtimeo;
 	uint16_t recvtimeo;
 } conf_tcp;
+
+typedef struct {
+	bool  enable;
+	char *ipc_url;
+	int   permissions;
+} conf_ipc;
+
+typedef struct {
+	size_t     count;
+	conf_ipc **nodes;
+} conf_ipc_list;
 
 typedef struct {
 	size_t     count;
@@ -455,6 +470,7 @@ struct conf_exchange_node {
 	nng_socket        *sock;
 	nng_mtx           *mtx;
 	char              *exchange_url;
+	int                ipc_permissions;
 
 	conf_exchange_encryption encryption;
 };
@@ -695,6 +711,9 @@ struct conf {
 	char      *conf_file;		// config file path
 	char      *url;
 	bool       enable;
+	bool       ipc_enable;
+	char      *ipc_url;
+	int        ipc_permissions;
 	size_t     property_size;
 	size_t     msq_len;
     uint16_t   max_topic_alias;
@@ -714,6 +733,7 @@ struct conf {
 	bool       bridge_mode;				// global switch of bridging for hot update
 
 	conf_tcp_list        tcp_list;
+	conf_ipc_list        ipc_list;
 	conf_tls_list        tls_list;
 	conf_sqlite          sqlite;
 	conf_tls             tls;

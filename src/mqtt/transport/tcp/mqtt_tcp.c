@@ -1505,6 +1505,13 @@ mqtt_tcptran_ep_init(mqtt_tcptran_ep **epp, nng_url *url, nni_sock *sock)
 	return (0);
 }
 
+static inline bool
+mqtt_tcptran_is_ipc_scheme(const char *s)
+{
+	return (s != NULL) &&
+	    ((strcmp(s, "mqtt-ipc") == 0) || (strcmp(s, "mqtt-unix") == 0));
+}
+
 static int
 mqtt_tcptran_dialer_init(void **dp, nng_url *url, nni_dialer *ndialer)
 {
@@ -1514,18 +1521,31 @@ mqtt_tcptran_dialer_init(void **dp, nng_url *url, nni_dialer *ndialer)
 	nni_sock *       sock = nni_dialer_sock(ndialer);
 	nng_url          myurl;
 
-	// Check for invalid URL components. only one dialer is allowed
-	if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
-		return (NNG_EADDRINVAL);
-	}
+	memset(&srcsa, 0, sizeof(srcsa));
 	if ((url->u_fragment != NULL) || (url->u_userinfo != NULL) ||
-	    (url->u_query != NULL) || (strlen(url->u_hostname) == 0) ||
-	    (strlen(url->u_port) == 0)) {
+	    (url->u_query != NULL)) {
 		return (NNG_EADDRINVAL);
 	}
-
-	if ((rv = mqtt_tcptran_url_parse_source(&myurl, &srcsa, url)) != 0) {
-		return (rv);
+	if (mqtt_tcptran_is_ipc_scheme(url->u_scheme)) {
+		if ((url->u_path == NULL) || (strlen(url->u_path) == 0)) {
+			return (NNG_EADDRINVAL);
+		}
+		myurl          = *url;
+		myurl.u_scheme = "ipc";
+	} else {
+		// Check for invalid URL components. only one dialer is allowed
+		if ((strlen(url->u_path) != 0) &&
+		    (strcmp(url->u_path, "/") != 0)) {
+			return (NNG_EADDRINVAL);
+		}
+		if ((strlen(url->u_hostname) == 0) ||
+		    (strlen(url->u_port) == 0)) {
+			return (NNG_EADDRINVAL);
+		}
+		if ((rv = mqtt_tcptran_url_parse_source(&myurl, &srcsa, url)) !=
+		    0) {
+			return (rv);
+		}
 	}
 
 	if ((rv = mqtt_tcptran_ep_init(&ep, url, sock)) != 0) {
@@ -1538,8 +1558,7 @@ mqtt_tcptran_dialer_init(void **dp, nng_url *url, nni_dialer *ndialer)
 	ep->authmsg      = NULL;
 #endif
 
-	if ((rv != 0) ||
-	    ((rv = nni_aio_alloc(&ep->connaio, mqtt_tcptran_dial_cb, ep)) !=
+	if (((rv = nni_aio_alloc(&ep->connaio, mqtt_tcptran_dial_cb, ep)) !=
 	        0) ||
 	    ((rv = nng_stream_dialer_alloc_url(&ep->dialer, &myurl)) != 0)) {
 		mqtt_tcptran_ep_fini(ep);
@@ -1562,13 +1581,23 @@ mqtt_tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 	mqtt_tcptran_ep *ep;
 	int              rv;
 	nni_sock *       sock = nni_listener_sock(nlistener);
+	nng_url          myurl;
+	nng_url *        alloc_url = url;
 
 	// Check for invalid URL components.
-	if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
-		return (NNG_EADDRINVAL);
-	}
 	if ((url->u_fragment != NULL) || (url->u_userinfo != NULL) ||
 	    (url->u_query != NULL)) {
+		return (NNG_EADDRINVAL);
+	}
+	if (mqtt_tcptran_is_ipc_scheme(url->u_scheme)) {
+		if ((url->u_path == NULL) || (strlen(url->u_path) == 0)) {
+			return (NNG_EADDRINVAL);
+		}
+		myurl          = *url;
+		myurl.u_scheme = "ipc";
+		alloc_url      = &myurl;
+	} else if ((strlen(url->u_path) != 0) &&
+	    (strcmp(url->u_path, "/") != 0)) {
 		return (NNG_EADDRINVAL);
 	}
 
@@ -1580,7 +1609,8 @@ mqtt_tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 	        0) ||
 	    ((rv = nni_aio_alloc(&ep->timeaio, mqtt_tcptran_timer_cb, ep)) !=
 	        0) ||
-	    ((rv = nng_stream_listener_alloc_url(&ep->listener, url)) != 0)) {
+	    ((rv = nng_stream_listener_alloc_url(&ep->listener, alloc_url)) !=
+	        0)) {
 		mqtt_tcptran_ep_fini(ep);
 		return (rv);
 	}
@@ -1622,7 +1652,8 @@ mqtt_tcptran_ep_connect(void *arg, nni_aio *aio)
 		    ? (nni_duration) (nni_random() % 1000)
 		    : ep->backoff;
 		log_warn("reconnect to %s in %d ms",
-			ep->url->u_host, ep->backoff);
+			ep->url->u_host ? ep->url->u_host : ep->url->u_path,
+			ep->backoff);
 		nni_msleep(ep->backoff);
 	} else {
 		ep->backoff = nni_random()%2000;
@@ -1658,6 +1689,14 @@ mqtt_tcptran_ep_get_url(void *arg, void *v, size_t *szp, nni_opt_type t)
 	char *           s;
 	int              rv;
 	int              port = 0;
+
+	if (mqtt_tcptran_is_ipc_scheme(ep->url->u_scheme)) {
+		if ((rv = nni_url_asprintf(&s, ep->url)) == 0) {
+			rv = nni_copyout_str(s, v, szp, t);
+			nni_strfree(s);
+		}
+		return (rv);
+	}
 
 	if (ep->listener != NULL) {
 		(void) nng_stream_listener_get_int(
@@ -1995,6 +2034,26 @@ static nni_sp_tran mqtt_tcp6_tran = {
 	.tran_fini     = mqtt_tcptran_fini,
 };
 
+#ifdef NNG_TRANSPORT_IPC
+static nni_sp_tran mqtt_ipc_tran = {
+	.tran_scheme   = "mqtt-ipc",
+	.tran_dialer   = &mqtt_tcptran_dialer_ops,
+	.tran_listener = &mqtt_tcptran_listener_ops,
+	.tran_pipe     = &mqtt_tcptran_pipe_ops,
+	.tran_init     = mqtt_tcptran_init,
+	.tran_fini     = mqtt_tcptran_fini,
+};
+
+static nni_sp_tran mqtt_unix_tran = {
+	.tran_scheme   = "mqtt-unix",
+	.tran_dialer   = &mqtt_tcptran_dialer_ops,
+	.tran_listener = &mqtt_tcptran_listener_ops,
+	.tran_pipe     = &mqtt_tcptran_pipe_ops,
+	.tran_init     = mqtt_tcptran_init,
+	.tran_fini     = mqtt_tcptran_fini,
+};
+#endif
+
 #ifndef NNG_ELIDE_DEPRECATED
 int
 nng_mqtt_tcp_register(void)
@@ -2009,4 +2068,8 @@ nni_mqtt_tcp_register(void)
 	nni_mqtt_tran_register(&mqtt_tcp_tran);
 	nni_mqtt_tran_register(&mqtt_tcp4_tran);
 	nni_mqtt_tran_register(&mqtt_tcp6_tran);
+#ifdef NNG_TRANSPORT_IPC
+	nni_mqtt_tran_register(&mqtt_ipc_tran);
+	nni_mqtt_tran_register(&mqtt_unix_tran);
+#endif
 }

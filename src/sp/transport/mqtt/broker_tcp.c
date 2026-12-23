@@ -2060,19 +2060,36 @@ tcptran_ep_init(tcptran_ep **epp, nng_url *url, nni_sock *sock)
 	return (0);
 }
 
+static inline bool
+tcptran_is_ipc_scheme(const char *s)
+{
+	return (s != NULL) &&
+	    ((strcmp(s, "nmq-ipc") == 0) || (strcmp(s, "nmq-unix") == 0));
+}
+
 static int
 tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 {
 	tcptran_ep *ep;
 	int         rv;
 	nni_sock   *sock = nni_listener_sock(nlistener);
+	nng_url     my_url;
+	nng_url    *alloc_url = url;
 
 	// Check for invalid URL components.
-	if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
-		return (NNG_EADDRINVAL);
-	}
 	if ((url->u_fragment != NULL) || (url->u_userinfo != NULL) ||
 	    (url->u_query != NULL)) {
+		return (NNG_EADDRINVAL);
+	}
+	if (tcptran_is_ipc_scheme(url->u_scheme)) {
+		if ((url->u_path == NULL) || (strlen(url->u_path) == 0)) {
+			return (NNG_EADDRINVAL);
+		}
+		my_url          = *url;
+		my_url.u_scheme = "ipc";
+		alloc_url       = &my_url;
+	} else if ((strlen(url->u_path) != 0) &&
+	    (strcmp(url->u_path, "/") != 0)) {
 		return (NNG_EADDRINVAL);
 	}
 
@@ -2082,7 +2099,8 @@ tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 
 	if (((rv = nni_aio_alloc(&ep->connaio, tcptran_accept_cb, ep)) != 0) ||
 	    ((rv = nni_aio_alloc(&ep->timeaio, tcptran_timer_cb, ep)) != 0) ||
-	    ((rv = nng_stream_listener_alloc_url(&ep->listener, url)) != 0)) {
+	    ((rv = nng_stream_listener_alloc_url(&ep->listener, alloc_url)) !=
+	        0)) {
 		tcptran_ep_fini(ep);
 		return (rv);
 	}
@@ -2114,6 +2132,14 @@ tcptran_ep_get_url(void *arg, void *v, size_t *szp, nni_opt_type t)
 	char       *s;
 	int         rv;
 	int         port = 0;
+
+	if (tcptran_is_ipc_scheme(ep->url->u_scheme)) {
+		if ((rv = nni_url_asprintf(&s, ep->url)) == 0) {
+			rv = nni_copyout_str(s, v, szp, t);
+			nni_strfree(s);
+		}
+		return (rv);
+	}
 
 	if (ep->listener != NULL) {
 		(void) nng_stream_listener_get_int(
@@ -2402,6 +2428,24 @@ static nni_sp_tran tcp6_tran_mqtt = {
 	.tran_fini     = tcptran_fini,
 };
 
+#ifdef NNG_TRANSPORT_IPC
+static nni_sp_tran ipc_tran_mqtt = {
+	.tran_scheme   = "nmq-ipc",
+	.tran_listener = &tcptran_listener_ops,
+	.tran_pipe     = &tcptran_pipe_ops,
+	.tran_init     = tcptran_init,
+	.tran_fini     = tcptran_fini,
+};
+
+static nni_sp_tran unix_tran_mqtt = {
+	.tran_scheme   = "nmq-unix",
+	.tran_listener = &tcptran_listener_ops,
+	.tran_pipe     = &tcptran_pipe_ops,
+	.tran_init     = tcptran_init,
+	.tran_fini     = tcptran_fini,
+};
+#endif
+
 #ifndef NNG_ELIDE_DEPRECATED
 int
 nmq_mqtt_tcp_register(void)
@@ -2419,4 +2463,8 @@ nni_nmq_broker_tcp_register(void)
 	nni_sp_tran_register(&tcp__tran_mqtt);
 	nni_sp_tran_register(&tcp4__tran_mqtt);
 	nni_sp_tran_register(&tcp6__tran_mqtt);
+#ifdef NNG_TRANSPORT_IPC
+	nni_sp_tran_register(&ipc_tran_mqtt);
+	nni_sp_tran_register(&unix_tran_mqtt);
+#endif
 }
