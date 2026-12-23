@@ -934,9 +934,6 @@ mqtt_finish_ack(mqtt_sock_t *s, uint16_t id, nni_aio *aio, nni_msg *reply)
 	nni_id_remove(&s->sent_unack, id);
 	nni_aio_set_prov_data(aio, NULL);
 	nni_msg_free(nni_aio_get_msg(aio));
-	if (reply != NULL) {
-		nni_msg_clone(reply);
-	}
 	nni_aio_set_msg(aio, reply);
 	nni_aio_finish(aio, 0, 0);
 }
@@ -1200,9 +1197,13 @@ mqtt_recv_cb(void *arg)
 		p->rid ++;
 		user_aio = nni_id_get(&s->sent_unack, packet_id);
 		if (user_aio != NULL) {
-			bool reply = packet_type == NNG_MQTT_SUBACK ||
-			    packet_type == NNG_MQTT_UNSUBACK;
-			mqtt_finish_ack(s, packet_id, user_aio, reply ? msg : NULL);
+			nni_msg *reply = NULL;
+			if (packet_type == NNG_MQTT_SUBACK ||
+			    packet_type == NNG_MQTT_UNSUBACK) {
+				reply = msg;
+				msg   = NULL;
+			}
+			mqtt_finish_ack(s, packet_id, user_aio, reply);
 			user_aio = NULL;
 		} else
 			log_warn("QoS msg ack failed %d", packet_id);
