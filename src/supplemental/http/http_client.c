@@ -172,11 +172,16 @@ nni_http_client_init(nni_http_client **cp, const nni_url *url)
 	if ((scheme = nni_http_stream_scheme(url->u_scheme)) == NULL) {
 		return (NNG_EADDRINVAL);
 	}
-	// Rewrite URLs to either TLS or TCP.
+	// Rewrite URLs to TLS, TCP, or IPC.
 	memcpy(&my_url, url, sizeof(my_url));
 	my_url.u_scheme = (char *) scheme;
 
-	if (strlen(url->u_hostname) == 0) {
+	if (strcmp(scheme, "ipc") == 0) {
+		if ((url->u_path == NULL) || (strlen(url->u_path) == 0)) {
+			return (NNG_EADDRINVAL);
+		}
+	} else if ((url->u_hostname == NULL) ||
+	    (strlen(url->u_hostname) == 0)) {
 		// We require a valid hostname.
 		return (NNG_EADDRINVAL);
 	}

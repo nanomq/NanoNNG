@@ -36,11 +36,10 @@ extern "C" {
 #define CONF_WS_URL_DEFAULT "nmq-ws://0.0.0.0:8083/mqtt"
 #define CONF_WSS_URL_DEFAULT "nmq-wss://0.0.0.0:8086/mqtt"
 
-#define CONF_IPC_DEFAULT_PERMISSIONS 0666
+#define CONF_UDS_DEFAULT_PERMISSIONS 0666
 
 #define BROKER_NMQ_TCP_URL_PREFIX "nmq-tcp"
-#define BROKER_NMQ_IPC_URL_PREFIX "nmq-ipc"
-#define BROKER_NMQ_UNIX_URL_PREFIX "nmq-unix"
+#define BROKER_NMQ_UDS_URL_PREFIX "nmq-uds"
 #define BROKER_NMQ_TCP_TLS_URL_PREFIX "tls+nmq-tcp"
 #define BROKER_NMQ_WS_URL_PREFIX "nmq-ws"
 #define BROKER_NMQ_WSS_URL_PREFIX "nmq-wss"
@@ -136,14 +135,14 @@ typedef struct {
 
 typedef struct {
 	bool  enable;
-	char *ipc_url;
+	char *uds_url;
 	int   permissions;
-} conf_ipc;
+} conf_uds;
 
 typedef struct {
 	size_t     count;
-	conf_ipc **nodes;
-} conf_ipc_list;
+	conf_uds **nodes;
+} conf_uds_list;
 
 typedef struct {
 	size_t     count;
@@ -248,6 +247,8 @@ struct conf_http_server {
 	bool        enable;
 	char       *ip_addr;	// only localhost or 0.0.0.0 is required
 	uint16_t    port;
+	char       *uds_url;
+	int         uds_permissions;
 	char       *username;
 	char       *password;
 	nng_mtx    *mtx;
@@ -470,7 +471,7 @@ struct conf_exchange_node {
 	nng_socket        *sock;
 	nng_mtx           *mtx;
 	char              *exchange_url;
-	int                ipc_permissions;
+	int                uds_permissions;
 
 	conf_exchange_encryption encryption;
 };
@@ -643,6 +644,7 @@ typedef struct conf_web_hook_rule conf_web_hook_rule;
 struct conf_web_hook {
 	bool                 enable;
 	char                *url;
+	char                *uds_url;
 	size_t               pool_size;
 	hook_payload_type    encode_payload;
 	size_t               header_count;
@@ -711,9 +713,9 @@ struct conf {
 	char      *conf_file;		// config file path
 	char      *url;
 	bool       enable;
-	bool       ipc_enable;
-	char      *ipc_url;
-	int        ipc_permissions;
+	bool       uds_enable;
+	char      *uds_url;
+	int        uds_permissions;
 	size_t     property_size;
 	size_t     msq_len;
     uint16_t   max_topic_alias;
@@ -733,7 +735,7 @@ struct conf {
 	bool       bridge_mode;				// global switch of bridging for hot update
 
 	conf_tcp_list        tcp_list;
-	conf_ipc_list        ipc_list;
+	conf_uds_list        uds_list;
 	conf_tls_list        tls_list;
 	conf_sqlite          sqlite;
 	conf_tls             tls;

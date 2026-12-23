@@ -446,6 +446,10 @@ NNG_DECL int nng_http_server_set_tls(
 NNG_DECL int nng_http_server_get_tls(
     nng_http_server *, struct nng_tls_config **);
 
+// nng_http_server_set_uds_permissions sets Unix domain socket file permissions
+// (e.g. 0666 or 0660) on an http+uds:// server prior to starting it.
+NNG_DECL int nng_http_server_set_uds_permissions(nng_http_server *, int);
+
 // nng_http_server_get_addr obtains the address with which the server was
 // initialized or returns NNG_EINVAL. Useful for instance when the port has
 // been automatically assigned.

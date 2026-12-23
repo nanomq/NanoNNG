@@ -1506,10 +1506,9 @@ mqtt_tcptran_ep_init(mqtt_tcptran_ep **epp, nng_url *url, nni_sock *sock)
 }
 
 static inline bool
-mqtt_tcptran_is_ipc_scheme(const char *s)
+mqtt_tcptran_is_uds_scheme(const char *s)
 {
-	return (s != NULL) &&
-	    ((strcmp(s, "mqtt-ipc") == 0) || (strcmp(s, "mqtt-unix") == 0));
+	return (s != NULL) && (strcmp(s, "mqtt-uds") == 0);
 }
 
 static int
@@ -1526,7 +1525,7 @@ mqtt_tcptran_dialer_init(void **dp, nng_url *url, nni_dialer *ndialer)
 	    (url->u_query != NULL)) {
 		return (NNG_EADDRINVAL);
 	}
-	if (mqtt_tcptran_is_ipc_scheme(url->u_scheme)) {
+	if (mqtt_tcptran_is_uds_scheme(url->u_scheme)) {
 		if ((url->u_path == NULL) || (strlen(url->u_path) == 0)) {
 			return (NNG_EADDRINVAL);
 		}
@@ -1589,7 +1588,7 @@ mqtt_tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 	    (url->u_query != NULL)) {
 		return (NNG_EADDRINVAL);
 	}
-	if (mqtt_tcptran_is_ipc_scheme(url->u_scheme)) {
+	if (mqtt_tcptran_is_uds_scheme(url->u_scheme)) {
 		if ((url->u_path == NULL) || (strlen(url->u_path) == 0)) {
 			return (NNG_EADDRINVAL);
 		}
@@ -1690,7 +1689,7 @@ mqtt_tcptran_ep_get_url(void *arg, void *v, size_t *szp, nni_opt_type t)
 	int              rv;
 	int              port = 0;
 
-	if (mqtt_tcptran_is_ipc_scheme(ep->url->u_scheme)) {
+	if (mqtt_tcptran_is_uds_scheme(ep->url->u_scheme)) {
 		if ((rv = nni_url_asprintf(&s, ep->url)) == 0) {
 			rv = nni_copyout_str(s, v, szp, t);
 			nni_strfree(s);
@@ -2035,17 +2034,8 @@ static nni_sp_tran mqtt_tcp6_tran = {
 };
 
 #ifdef NNG_TRANSPORT_IPC
-static nni_sp_tran mqtt_ipc_tran = {
-	.tran_scheme   = "mqtt-ipc",
-	.tran_dialer   = &mqtt_tcptran_dialer_ops,
-	.tran_listener = &mqtt_tcptran_listener_ops,
-	.tran_pipe     = &mqtt_tcptran_pipe_ops,
-	.tran_init     = mqtt_tcptran_init,
-	.tran_fini     = mqtt_tcptran_fini,
-};
-
-static nni_sp_tran mqtt_unix_tran = {
-	.tran_scheme   = "mqtt-unix",
+static nni_sp_tran mqtt_uds_tran = {
+	.tran_scheme   = "mqtt-uds",
 	.tran_dialer   = &mqtt_tcptran_dialer_ops,
 	.tran_listener = &mqtt_tcptran_listener_ops,
 	.tran_pipe     = &mqtt_tcptran_pipe_ops,
@@ -2069,7 +2059,6 @@ nni_mqtt_tcp_register(void)
 	nni_mqtt_tran_register(&mqtt_tcp4_tran);
 	nni_mqtt_tran_register(&mqtt_tcp6_tran);
 #ifdef NNG_TRANSPORT_IPC
-	nni_mqtt_tran_register(&mqtt_ipc_tran);
-	nni_mqtt_tran_register(&mqtt_unix_tran);
+	nni_mqtt_tran_register(&mqtt_uds_tran);
 #endif
 }

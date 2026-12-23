@@ -207,6 +207,7 @@ extern int nni_http_server_get_tls(
 
 extern int nni_http_server_set(
     nni_http_server *, const char *, const void *, size_t, nni_type);
+extern int nni_http_server_set_uds_permissions(nni_http_server *, int);
 extern int nni_http_server_get(
     nni_http_server *, const char *, void *, size_t *, nni_type);
 

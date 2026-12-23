@@ -954,6 +954,8 @@ conf_http_server_init(conf_http_server *http, uint16_t port)
 	http->enable              = false;
 	http->port                = port;
 	http->ip_addr             = NULL;
+	http->uds_url             = NULL;
+	http->uds_permissions     = CONF_UDS_DEFAULT_PERMISSIONS;
 	http->parallel            = 32;
 	http->max_body			  = 1024 * 1024;
 	http->username            = NULL;
@@ -975,6 +977,7 @@ conf_http_server_init(conf_http_server *http, uint16_t port)
 void
 conf_http_server_destroy(conf_http_server *http)
 {
+	nng_strfree(http->uds_url);
 	nng_strfree(http->username);
 	nng_strfree(http->password);
 	if (http->usernames) {
@@ -1048,11 +1051,11 @@ conf_init(conf *nanomq_conf)
 #endif
 	nanomq_conf->daemon           = false;
 	nanomq_conf->enable           = true;
-	nanomq_conf->ipc_enable       = false;
-	nanomq_conf->ipc_url          = NULL;
-	nanomq_conf->ipc_permissions  = CONF_IPC_DEFAULT_PERMISSIONS;
-	nanomq_conf->ipc_list.count   = 0;
-	nanomq_conf->ipc_list.nodes   = NULL;
+	nanomq_conf->uds_enable       = false;
+	nanomq_conf->uds_url          = NULL;
+	nanomq_conf->uds_permissions  = CONF_UDS_DEFAULT_PERMISSIONS;
+	nanomq_conf->uds_list.count   = 0;
+	nanomq_conf->uds_list.nodes   = NULL;
 	nanomq_conf->bridge_mode      = false;
 
 #if defined(ENABLE_LOG)
@@ -1073,6 +1076,7 @@ conf_init(conf *nanomq_conf)
 
 	nanomq_conf->web_hook.enable         = false;
 	nanomq_conf->web_hook.url            = NULL;
+	nanomq_conf->web_hook.uds_url        = NULL;
 	nanomq_conf->web_hook.encode_payload = plain;
 	nanomq_conf->web_hook.pool_size      = 32;
 	nanomq_conf->web_hook.headers        = NULL;
@@ -1286,6 +1290,9 @@ print_webhook_conf(conf_web_hook *webhook)
 {
 	if (webhook->enable) {
 		log_info("webhook url:       %s", webhook->url);
+		if (webhook->uds_url) {
+			log_info("webhook uds_url:   %s", webhook->uds_url);
+		}
 		log_info("webhook_hearders:");
 		for (size_t i = 0; i < webhook->header_count; i++) {
 			conf_http_header *header = webhook->headers[i];
@@ -1490,15 +1497,15 @@ print_conf(conf *nanomq_conf)
 	if (nanomq_conf->enable) {
 		log_info("tcp url:                  %s ", nanomq_conf->url);
 	}
-	if (nanomq_conf->ipc_enable && nanomq_conf->ipc_url) {
-		log_info("ipc url:                  %s (perms 0%o)",
-		    nanomq_conf->ipc_url, nanomq_conf->ipc_permissions);
+	if (nanomq_conf->uds_enable && nanomq_conf->uds_url) {
+		log_info("uds url:                  %s (perms 0%o)",
+		    nanomq_conf->uds_url, nanomq_conf->uds_permissions);
 	}
-	for (size_t i = 0; i < nanomq_conf->ipc_list.count; i++) {
-		conf_ipc *node = nanomq_conf->ipc_list.nodes[i];
-		if (node && node->enable && node->ipc_url) {
-			log_info("ipc url[%zu]:               %s (perms 0%o)",
-			    i, node->ipc_url, node->permissions);
+	for (size_t i = 0; i < nanomq_conf->uds_list.count; i++) {
+		conf_uds *node = nanomq_conf->uds_list.nodes[i];
+		if (node && node->enable && node->uds_url) {
+			log_info("uds url[%zu]:               %s (perms 0%o)",
+			    i, node->uds_url, node->permissions);
 		}
 	}
 	if (nanomq_conf->websocket.enable && nanomq_conf->websocket.url) {
@@ -1552,8 +1559,13 @@ print_conf(conf *nanomq_conf)
 
 	if (nanomq_conf->http_server.enable) {
 		conf_http_server hs = nanomq_conf->http_server;
-		log_info("http server port:         %d", hs.port);
-		log_info("http server url:          %s", hs.ip_addr);
+		if (hs.uds_url) {
+			log_info("http server uds_url:      %s (perms 0%o)",
+			    hs.uds_url, hs.uds_permissions);
+		} else {
+			log_info("http server port:         %d", hs.port);
+			log_info("http server url:          %s", hs.ip_addr);
+		}
 		log_info("http server limit_conn:   %u", hs.parallel);
 		log_info("http server max body:     %ld", hs.max_body);
 		log_info("http server username:     %s", hs.username);
@@ -4445,6 +4457,7 @@ static void
 conf_web_hook_destroy(conf_web_hook *web_hook)
 {
 	free(web_hook->url);
+	nng_strfree(web_hook->uds_url);
 
 	if (web_hook->header_count > 0 && web_hook->headers != NULL) {
 		for (size_t i = 0; i < web_hook->header_count; i++) {
@@ -4997,28 +5010,28 @@ conf_tcplist_destroy(conf_tcp_list *tcplist)
 }
 
 static void
-conf_ipc_node_destroy(conf_ipc *node)
+conf_uds_node_destroy(conf_uds *node)
 {
 	node->enable = false;
-	if (node->ipc_url) {
-		nng_strfree(node->ipc_url);
-		node->ipc_url = NULL;
+	if (node->uds_url) {
+		nng_strfree(node->uds_url);
+		node->uds_url = NULL;
 	}
 }
 
 static void
-conf_ipclist_destroy(conf_ipc_list *ipclist)
+conf_udslist_destroy(conf_uds_list *udslist)
 {
-	if (ipclist->count > 0) {
-		for (size_t i = 0; i < ipclist->count; i++) {
-			conf_ipc *node = ipclist->nodes[i];
-			conf_ipc_node_destroy(node);
+	if (udslist->count > 0) {
+		for (size_t i = 0; i < udslist->count; i++) {
+			conf_uds *node = udslist->nodes[i];
+			conf_uds_node_destroy(node);
 			free(node);
 		}
-		cvector_free(ipclist->nodes);
-		ipclist->nodes = NULL;
+		cvector_free(udslist->nodes);
+		udslist->nodes = NULL;
 	}
-	ipclist->count = 0;
+	udslist->count = 0;
 }
 
 static void
@@ -5042,7 +5055,7 @@ conf_fini(conf *nanomq_conf)
 		return;
 	}
 	nng_strfree(nanomq_conf->url);
-	nng_strfree(nanomq_conf->ipc_url);
+	nng_strfree(nanomq_conf->uds_url);
 	nng_strfree(nanomq_conf->conf_file);
 	if (nanomq_conf->vin)
 		nng_strfree(nanomq_conf->vin);
@@ -5075,7 +5088,7 @@ conf_fini(conf *nanomq_conf)
 #endif
 
 	conf_tcplist_destroy(&nanomq_conf->tcp_list);
-	conf_ipclist_destroy(&nanomq_conf->ipc_list);
+	conf_udslist_destroy(&nanomq_conf->uds_list);
 	conf_tlslist_destroy(&nanomq_conf->tls_list);
 
 	if (nanomq_conf->ext_qos_db) {

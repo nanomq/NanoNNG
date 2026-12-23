@@ -679,7 +679,7 @@ nano_pipe_start(void *arg)
 		    nano_pipe_get_local_port6(nng_pipe));
 	} else if (addr.s_family == NNG_AF_IPC) {
 		snprintf(p->conn_param->ip_addr_v4,
-		    sizeof(p->conn_param->ip_addr_v4), "%s", "unix");
+		    sizeof(p->conn_param->ip_addr_v4), "%s", "uds");
 		snprintf(p->conn_param->server_port,
 		    sizeof(p->conn_param->server_port), "%s", "0");
 	}
@@ -707,7 +707,7 @@ nano_pipe_start(void *arg)
 	}
 
 	if (addr.s_family == NNG_AF_IPC) {
-		log_debug("client connected! ipc path [%s]\n",
+		log_debug("client connected! uds path [%s]\n",
 		    addr.s_ipc.sa_path);
 	} else {
 		log_debug("client connected! addr [%s port [%d]\n",

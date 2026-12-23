@@ -100,6 +100,10 @@ static struct {
 	    .lower = "tls+tcp6",
 	},
 	{
+	    .upper = "http+uds",
+	    .lower = "ipc",
+	},
+	{
 	    .upper = NULL,
 	    .lower = NULL,
 	},

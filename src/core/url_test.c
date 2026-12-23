@@ -444,13 +444,12 @@ test_url_decode(void)
 }
 
 void
-test_url_mqtt_ipc(void)
+test_url_uds(void)
 {
 	const char *cases[] = {
-		"nmq-ipc:///tmp/test_broker.sock",
-		"nmq-unix:///tmp/test_broker.sock",
-		"mqtt-ipc:///tmp/test_client.sock",
-		"mqtt-unix:///tmp/test_client.sock",
+		"nmq-uds:///tmp/test_broker.sock",
+		"mqtt-uds:///tmp/test_client.sock",
+		"http+uds:///tmp/test_http.sock",
 	};
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
 		nng_url *url = NULL;
@@ -493,6 +492,6 @@ NUTS_TESTS = {
 	{ "url bad utf8", test_url_bad_utf8 },
 	{ "url good utf8", test_url_good_utf8 },
 	{ "url decode", test_url_decode },
-	{ "url mqtt ipc", test_url_mqtt_ipc },
+	{ "url uds", test_url_uds },
 	{ NULL, NULL },
 };

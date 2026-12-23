@@ -794,6 +794,21 @@ nng_http_server_get_tls(nng_http_server *srv, struct nng_tls_config **cfg)
 }
 
 int
+nng_http_server_set_uds_permissions(nng_http_server *srv, int perms)
+{
+#ifdef NNG_SUPP_HTTP
+	if (srv == NULL) {
+		return (NNG_EINVAL);
+	}
+	return (nni_http_server_set_uds_permissions(srv, perms));
+#else
+	NNI_ARG_UNUSED(srv);
+	NNI_ARG_UNUSED(perms);
+	return (NNG_ENOTSUP);
+#endif
+}
+
+int
 nng_http_server_get_addr(nng_http_server *srv, nng_sockaddr *addr)
 {
 #ifdef NNG_SUPP_HTTP

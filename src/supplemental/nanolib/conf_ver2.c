@@ -114,28 +114,62 @@ compose_url(char *head, char *address)
 }
 
 static char *
-compose_ipc_url(const char *default_prefix, const char *raw)
+strip_uds_scheme(const char *raw)
 {
 	if (raw == NULL || strlen(raw) == 0) {
 		return NULL;
 	}
-	if (strncmp(raw, "nmq-ipc://", 10) == 0 ||
-	    strncmp(raw, "nmq-unix://", 11) == 0 ||
-	    strncmp(raw, "ipc://", 6) == 0 ||
-	    strncmp(raw, "unix://", 7) == 0) {
+	const char *path = raw;
+	if (strncmp(raw, "http+uds://", 11) == 0) {
+		path = raw + 11;
+	} else if (strncmp(raw, "nmq-uds://", 10) == 0) {
+		path = raw + 10;
+	} else if (strncmp(raw, "uds://", 6) == 0) {
+		path = raw + 6;
+	} else if (strncmp(raw, "ipc://", 6) == 0) {
+		path = raw + 6;
+	} else if (strncmp(raw, "unix://", 7) == 0) {
+		path = raw + 7;
+	}
+	if (strlen(path) == 0) {
+		return NULL;
+	}
+	return nng_strdup(path);
+}
+
+static char *
+compose_uds_url(const char *default_prefix, const char *raw)
+{
+	if (raw == NULL || strlen(raw) == 0) {
+		return NULL;
+	}
+	if (strncmp(raw, default_prefix, strlen(default_prefix)) == 0) {
 		return nng_strdup(raw);
 	}
-	size_t url_len = strlen(default_prefix) + strlen(raw) + 1;
+	const char *path = raw;
+	if (strncmp(raw, "nmq-uds://", 10) == 0) {
+		path = raw + 10;
+	} else if (strncmp(raw, "uds://", 6) == 0) {
+		path = raw + 6;
+	} else if (strncmp(raw, "ipc://", 6) == 0) {
+		path = raw + 6;
+	} else if (strncmp(raw, "unix://", 7) == 0) {
+		path = raw + 7;
+	}
+	if (strlen(path) == 0) {
+		return NULL;
+	}
+	size_t url_len = strlen(default_prefix) + strlen(path) + 1;
 	char  *url     = nng_alloc(url_len);
 	if (url == NULL) {
 		return NULL;
 	}
-	snprintf(url, url_len, "%s%s", default_prefix, raw);
+	snprintf(url, url_len, "%s%s", default_prefix, path);
 	return url;
 }
 
 static int
-parse_ipc_permissions(cJSON *jso, const char *key, int default_val)
+parse_uds_permissions(cJSON *jso, const char *key, int default_val)
 {
 	cJSON *jso_key = cJSON_GetObjectItem(jso, key);
 	if (jso_key == NULL) {
@@ -148,7 +182,7 @@ parse_ipc_permissions(cJSON *jso, const char *key, int default_val)
 		    val >= 0 && val <= 0777) {
 			return (int) val;
 		}
-		log_warn("Invalid octal IPC permissions '%s', using default 0%o",
+		log_warn("Invalid octal UDS permissions '%s', using default 0%o",
 		    jso_key->valuestring, default_val);
 		return default_val;
 	}
@@ -157,7 +191,7 @@ parse_ipc_permissions(cJSON *jso, const char *key, int default_val)
 		if (val >= 0 && val <= 0777) {
 			return (int) val;
 		}
-		log_warn("Invalid numeric IPC permissions %ld (hint: quote octal like \"0660\"), using default 0%o",
+		log_warn("Invalid numeric UDS permissions %ld (hint: quote octal like \"0660\"), using default 0%o",
 		    val, default_val);
 		return default_val;
 	}
@@ -383,6 +417,7 @@ conf_http_server_parse_ver2(conf_http_server *http_server, cJSON *json)
 	cJSON *jso_http_server = cJSON_GetObjectItem(json, "http_server");
 	if (jso_http_server) {
 		http_server->enable = true;
+		hocon_read_bool(http_server, enable, jso_http_server);
 		hocon_read_num(http_server, port, jso_http_server);
 		hocon_read_num_base(
 		    http_server, parallel, "limit_conn", jso_http_server);
@@ -409,6 +444,18 @@ conf_http_server_parse_ver2(conf_http_server *http_server, cJSON *json)
 			log_error("Http Server: count of usernames and passwords are different");
 		}
 		hocon_read_str(http_server, ip_addr, jso_http_server);
+		cJSON *jso_uds_url =
+		    cJSON_GetObjectItem(jso_http_server, "uds_url");
+		if (cJSON_IsString(jso_uds_url) &&
+		    jso_uds_url->valuestring != NULL &&
+		    strlen(jso_uds_url->valuestring) > 0) {
+			FREE_NONULL(http_server->uds_url);
+			http_server->uds_url =
+			    strip_uds_scheme(jso_uds_url->valuestring);
+		}
+		http_server->uds_permissions = parse_uds_permissions(
+		    jso_http_server, "permissions",
+		    CONF_UDS_DEFAULT_PERMISSIONS);
 		hocon_read_enum(http_server, auth_type, jso_http_server,
 		    http_server_auth_type);
 
@@ -514,69 +561,61 @@ conf_basic_parse_ver2(conf *config, cJSON *jso)
 		}
 		config->tcp_list.count = cvector_size(config->tcp_list.nodes);
 
-		// parsing for IPC (Unix domain socket) listener(s)
-		cJSON *jso_ipc   = cJSON_GetObjectItem(jso_listeners, "ipc");
-		cJSON *ipc_array = hocon_get_obj("ipc", jso_listeners);
-		cJSON *ipc_node  = NULL;
-		config->ipc_enable = false;
+		// parsing for UDS (Unix domain socket) listener(s)
+		cJSON *jso_uds   = cJSON_GetObjectItem(jso_listeners, "uds");
+		cJSON *uds_array = hocon_get_obj("uds", jso_listeners);
+		cJSON *uds_node  = NULL;
+		config->uds_enable = false;
 
-		if (jso_ipc) {
-			cJSON *jso_ipc_url =
-			    cJSON_GetObjectItem(jso_ipc, "ipc_url");
-			if (jso_ipc_url == NULL) {
-				jso_ipc_url =
-				    cJSON_GetObjectItem(jso_ipc, "bind");
-			}
-			if (cJSON_IsString(jso_ipc_url) &&
-			    jso_ipc_url->valuestring != NULL &&
-			    strlen(jso_ipc_url->valuestring) > 0) {
-				FREE_NONULL(config->ipc_url);
-				config->ipc_url = compose_ipc_url(
-				    "nmq-ipc://", jso_ipc_url->valuestring);
-				config->ipc_enable = (config->ipc_url != NULL);
+		if (jso_uds) {
+			cJSON *jso_uds_url =
+			    cJSON_GetObjectItem(jso_uds, "uds_url");
+			if (cJSON_IsString(jso_uds_url) &&
+			    jso_uds_url->valuestring != NULL &&
+			    strlen(jso_uds_url->valuestring) > 0) {
+				FREE_NONULL(config->uds_url);
+				config->uds_url = compose_uds_url(
+				    "nmq-uds://", jso_uds_url->valuestring);
+				config->uds_enable = (config->uds_url != NULL);
 			}
 			hocon_read_bool_base(
-			    config, ipc_enable, "enable", jso_ipc);
-			config->ipc_permissions = parse_ipc_permissions(
-			    jso_ipc, "permissions",
-			    CONF_IPC_DEFAULT_PERMISSIONS);
+			    config, uds_enable, "enable", jso_uds);
+			config->uds_permissions = parse_uds_permissions(
+			    jso_uds, "permissions",
+			    CONF_UDS_DEFAULT_PERMISSIONS);
 		}
 
-		cJSON_ArrayForEach(ipc_node, ipc_array)
+		cJSON_ArrayForEach(uds_node, uds_array)
 		{
-			if (!cJSON_IsObject(ipc_node)) {
+			if (!cJSON_IsObject(uds_node)) {
 				continue;
 			}
-			cJSON *jso_ipc_url =
-			    cJSON_GetObjectItem(ipc_node, "ipc_url");
-			if (jso_ipc_url == NULL) {
-				jso_ipc_url =
-				    cJSON_GetObjectItem(ipc_node, "bind");
-			}
-			if (!cJSON_IsString(jso_ipc_url) ||
-			    jso_ipc_url->valuestring == NULL ||
-			    strlen(jso_ipc_url->valuestring) == 0) {
+			cJSON *jso_uds_url =
+			    cJSON_GetObjectItem(uds_node, "uds_url");
+			if (!cJSON_IsString(jso_uds_url) ||
+			    jso_uds_url->valuestring == NULL ||
+			    strlen(jso_uds_url->valuestring) == 0) {
 				continue;
 			}
-			conf_ipc *node = NNI_ALLOC_STRUCT(node);
+			conf_uds *node = NNI_ALLOC_STRUCT(node);
 			if (node == NULL) {
 				continue;
 			}
 			node->enable = true;
-			node->ipc_url = compose_ipc_url(
-			    "nmq-ipc://", jso_ipc_url->valuestring);
-			node->permissions = parse_ipc_permissions(
-			    ipc_node, "permissions",
-			    CONF_IPC_DEFAULT_PERMISSIONS);
-			hocon_read_bool_base(node, enable, "enable", ipc_node);
-			if (node->ipc_url) {
+			node->uds_url = compose_uds_url(
+			    "nmq-uds://", jso_uds_url->valuestring);
+			node->permissions = parse_uds_permissions(
+			    uds_node, "permissions",
+			    CONF_UDS_DEFAULT_PERMISSIONS);
+			hocon_read_bool_base(node, enable, "enable", uds_node);
+			if (node->uds_url) {
 				cvector_push_back(
-				    config->ipc_list.nodes, node);
+				    config->uds_list.nodes, node);
 			} else {
 				NNI_FREE_STRUCT(node);
 			}
 		}
-		config->ipc_list.count = cvector_size(config->ipc_list.nodes);
+		config->uds_list.count = cvector_size(config->uds_list.nodes);
 
 		cJSON *jso_websocket      = hocon_get_obj("listeners.ws", jso);
 		conf_websocket *websocket = &(config->websocket);
@@ -967,6 +1006,15 @@ conf_webhook_parse_ver2(conf *config, cJSON *jso)
 		webhook->enable        = true;
 		hocon_read_bool(webhook, enable, jso_webhook);
 		hocon_read_str(webhook, url, jso_webhook);
+		cJSON *jso_uds_url =
+		    cJSON_GetObjectItem(jso_webhook, "uds_url");
+		if (cJSON_IsString(jso_uds_url) &&
+		    jso_uds_url->valuestring != NULL &&
+		    strlen(jso_uds_url->valuestring) > 0) {
+			FREE_NONULL(webhook->uds_url);
+			webhook->uds_url =
+			    strip_uds_scheme(jso_uds_url->valuestring);
+		}
 		cJSON *webhook_headers = hocon_get_obj("headers", jso_webhook);
 		cJSON *webhook_header  = NULL;
 		cJSON_ArrayForEach(webhook_header, webhook_headers)
@@ -2255,22 +2303,22 @@ conf_exchange_parse_ver2(conf *config, cJSON *jso)
 		node->chunk_size         = 0;
 		node->rbufs_sz           = 0;
 		node->exchange_url       = NULL;
-		node->ipc_permissions    = CONF_IPC_DEFAULT_PERMISSIONS;
+		node->uds_permissions    = CONF_UDS_DEFAULT_PERMISSIONS;
 		node->limit_frequency    = 5;
 		node->encryption.enable  = false;
 		node->encryption.key     = NULL;
 
 		hocon_read_str(node, exchange_url, node_item);
-		cJSON *jso_ipc_url = cJSON_GetObjectItem(node_item, "ipc_url");
-		if (cJSON_IsString(jso_ipc_url) &&
-		    jso_ipc_url->valuestring != NULL &&
-		    strlen(jso_ipc_url->valuestring) > 0) {
+		cJSON *jso_uds_url = cJSON_GetObjectItem(node_item, "uds_url");
+		if (cJSON_IsString(jso_uds_url) &&
+		    jso_uds_url->valuestring != NULL &&
+		    strlen(jso_uds_url->valuestring) > 0) {
 			FREE_NONULL(node->exchange_url);
 			node->exchange_url =
-			    compose_ipc_url("ipc://", jso_ipc_url->valuestring);
+			    compose_uds_url("ipc://", jso_uds_url->valuestring);
 		}
-		node->ipc_permissions = parse_ipc_permissions(
-		    node_item, "permissions", CONF_IPC_DEFAULT_PERMISSIONS);
+		node->uds_permissions = parse_uds_permissions(
+		    node_item, "permissions", CONF_UDS_DEFAULT_PERMISSIONS);
 		hocon_read_num(node, limit_frequency, node_item);
 
 		cJSON *exchange = hocon_get_obj("exchange", node_item);

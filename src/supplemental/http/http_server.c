@@ -19,6 +19,7 @@
 
 #include "core/nng_impl.h"
 #include "nng/supplemental/tls/tls.h"
+#include "nng/transport/ipc/ipc.h"
 
 #include "http_api.h"
 
@@ -51,6 +52,7 @@ typedef struct http_sconn {
 	bool              close;
 	bool              closed;
 	bool              finished;
+	bool              expect_100;
 	nni_aio *         cbaio;
 	nni_aio *         rxaio;
 	nni_aio *         txaio;
@@ -79,6 +81,7 @@ struct nng_http_server {
 	nng_stream_listener *listener;
 	int                  port; // native order
 	char *               hostname;
+	char *               uds_path;
 	nni_list             errors;
 	nni_mtx              errors_mtx;
 	nni_reap_node        reap;
@@ -358,6 +361,12 @@ http_sconn_txdatdone(void *arg)
 
 	if (nni_aio_result(aio) != 0) {
 		http_sconn_close(sc);
+		return;
+	}
+
+	if (sc->expect_100) {
+		sc->expect_100 = false;
+		nni_http_read_full(sc->conn, sc->rxaio);
 		return;
 	}
 
@@ -741,6 +750,20 @@ http_sconn_rxdone(void *arg)
 			sc->handler = h;
 			nni_mtx_unlock(&s->mtx);
 			nni_aio_set_iov(sc->rxaio, 1, &iov);
+			const char *expect =
+			    nni_http_req_get_header(req, "Expect");
+			if ((expect != NULL) &&
+			    (nni_strcasestr(expect, "100-continue") != NULL)) {
+				static const char cont[] =
+				    "HTTP/1.1 100 Continue\r\n\r\n";
+				nng_iov ciov;
+				ciov.iov_buf   = (void *) cont;
+				ciov.iov_len   = sizeof(cont) - 1;
+				sc->expect_100 = true;
+				nni_aio_set_iov(sc->txdataio, 1, &ciov);
+				nni_http_write_full(sc->conn, sc->txdataio);
+				return;
+			}
 			nni_http_read_full(sc->conn, aio);
 			return;
 		}
@@ -936,6 +959,7 @@ http_server_fini(nni_http_server *s)
 	nni_aio_free(s->accaio);
 	nni_mtx_fini(&s->mtx);
 	nni_strfree(s->hostname);
+	nni_strfree(s->uds_path);
 	NNI_FREE_STRUCT(s);
 }
 
@@ -946,11 +970,16 @@ http_server_init(nni_http_server **serverp, const nni_url *url)
 	int              rv;
 	nng_url          my_url;
 	const char *     scheme;
+	bool             is_uds;
 
 	if ((scheme = nni_http_stream_scheme(url->u_scheme)) == NULL) {
 		return (NNG_EADDRINVAL);
 	}
-	// Rewrite URLs to either TLS or TCP.
+	is_uds = (strcmp(scheme, "ipc") == 0);
+	if (is_uds && ((url->u_path == NULL) || (strlen(url->u_path) == 0))) {
+		return (NNG_EADDRINVAL);
+	}
+	// Rewrite URLs to TLS, TCP, or IPC.
 	memcpy(&my_url, url, sizeof(my_url));
 	my_url.u_scheme = (char *) scheme;
 
@@ -970,13 +999,22 @@ http_server_init(nni_http_server **serverp, const nni_url *url)
 		return (rv);
 	}
 
-	// NB: We only support number port numbers, and the URL framework
-	// expands empty port numbers to 80 or 443 as appropriate.
-	s->port = atoi(url->u_port);
+	if (is_uds) {
+		s->port = 0;
+		if (((s->hostname = nni_strdup("")) == NULL) ||
+		    ((s->uds_path = nni_strdup(url->u_path)) == NULL)) {
+			http_server_fini(s);
+			return (NNG_ENOMEM);
+		}
+	} else {
+		// NB: We only support number port numbers, and the URL framework
+		// expands empty port numbers to 80 or 443 as appropriate.
+		s->port = atoi(url->u_port);
 
-	if ((s->hostname = nni_strdup(url->u_hostname)) == NULL) {
-		http_server_fini(s);
-		return (NNG_ENOMEM);
+		if ((s->hostname = nni_strdup(url->u_hostname)) == NULL) {
+			http_server_fini(s);
+			return (NNG_ENOMEM);
+		}
 	}
 
 	if ((rv = nng_stream_listener_alloc_url(&s->listener, &my_url)) != 0) {
@@ -994,15 +1032,31 @@ nni_http_server_init(nni_http_server **serverp, const nni_url *url)
 {
 	int              rv;
 	nni_http_server *s;
+	const char *     scheme = nni_http_stream_scheme(url->u_scheme);
+	bool             is_uds = (scheme != NULL && strcmp(scheme, "ipc") == 0);
 
 	nni_mtx_lock(&http_servers_lk);
 	NNI_LIST_FOREACH (&http_servers, s) {
-		if ((!s->closed) && (atoi(url->u_port) == s->port) &&
-		    (strcmp(url->u_hostname, s->hostname) == 0)) {
-			*serverp = s;
-			s->refcnt++;
-			nni_mtx_unlock(&http_servers_lk);
-			return (0);
+		if (s->closed) {
+			continue;
+		}
+		if (is_uds) {
+			if ((s->uds_path != NULL) && (url->u_path != NULL) &&
+			    (strcmp(url->u_path, s->uds_path) == 0)) {
+				*serverp = s;
+				s->refcnt++;
+				nni_mtx_unlock(&http_servers_lk);
+				return (0);
+			}
+		} else {
+			if ((s->uds_path == NULL) &&
+			    (atoi(url->u_port) == s->port) &&
+			    (strcmp(url->u_hostname, s->hostname) == 0)) {
+				*serverp = s;
+				s->refcnt++;
+				nni_mtx_unlock(&http_servers_lk);
+				return (0);
+			}
 		}
 	}
 
@@ -1023,7 +1077,7 @@ http_server_start(nni_http_server *s)
 	if ((rv = nng_stream_listener_listen(s->listener)) != 0) {
 		return (rv);
 	}
-	if (s->port == 0) {
+	if ((s->uds_path == NULL) && (s->port == 0)) {
 		nng_stream_listener_get_int(
 		    s->listener, NNG_OPT_TCP_BOUND_PORT, &s->port);
 	}
@@ -1921,6 +1975,16 @@ nni_http_server_set(nni_http_server *s, const char *name, const void *buf,
 {
 	// We have no local options, but we just pass them straight through.
 	return (nni_stream_listener_set(s->listener, name, buf, sz, t));
+}
+
+int
+nni_http_server_set_uds_permissions(nni_http_server *s, int perms)
+{
+	if (s->uds_path == NULL) {
+		return (NNG_ENOTSUP);
+	}
+	return (nng_stream_listener_set_int(
+	    s->listener, NNG_OPT_IPC_PERMISSIONS, perms));
 }
 
 int

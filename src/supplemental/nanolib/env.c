@@ -179,8 +179,8 @@ read_env_conf(conf *config)
 {
 	set_string_var(&config->url, NANOMQ_BROKER_URL);
 	set_bool_var(&config->enable, NANOMQ_TCP_ENABLE);
-	set_string_var(&config->ipc_url, NANOMQ_IPC_URL);
-	set_bool_var(&config->ipc_enable, NANOMQ_IPC_ENABLE);
+	set_string_var(&config->uds_url, NANOMQ_UDS_URL);
+	set_bool_var(&config->uds_enable, NANOMQ_UDS_ENABLE);
 	set_bool_var(&config->daemon, NANOMQ_DAEMON);
 	set_int_var(&config->num_taskq_thread, NANOMQ_NUM_TASKQ_THREAD);
 	set_int_var(&config->max_taskq_thread, NANOMQ_MAX_TASKQ_THREAD);
@@ -199,6 +199,7 @@ read_env_conf(conf *config)
 	set_string_var(&config->websocket.tls_url, NANOMQ_WEBSOCKET_TLS_URL);
 	set_bool_var(&config->http_server.enable, NANOMQ_HTTP_SERVER_ENABLE);
 	set_string_var(&config->http_server.ip_addr, NANOMQ_HTTP_SERVER_URL);
+	set_string_var(&config->http_server.uds_url, NANOMQ_HTTP_SERVER_UDS_URL);
 	set_int_var(
 	    (int *) &config->http_server.port, NANOMQ_HTTP_SERVER_PORT);
 	set_long_var((long *) &config->http_server.parallel,

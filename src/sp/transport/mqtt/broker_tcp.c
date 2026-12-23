@@ -2061,10 +2061,9 @@ tcptran_ep_init(tcptran_ep **epp, nng_url *url, nni_sock *sock)
 }
 
 static inline bool
-tcptran_is_ipc_scheme(const char *s)
+tcptran_is_uds_scheme(const char *s)
 {
-	return (s != NULL) &&
-	    ((strcmp(s, "nmq-ipc") == 0) || (strcmp(s, "nmq-unix") == 0));
+	return (s != NULL) && (strcmp(s, "nmq-uds") == 0);
 }
 
 static int
@@ -2081,7 +2080,7 @@ tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 	    (url->u_query != NULL)) {
 		return (NNG_EADDRINVAL);
 	}
-	if (tcptran_is_ipc_scheme(url->u_scheme)) {
+	if (tcptran_is_uds_scheme(url->u_scheme)) {
 		if ((url->u_path == NULL) || (strlen(url->u_path) == 0)) {
 			return (NNG_EADDRINVAL);
 		}
@@ -2133,7 +2132,7 @@ tcptran_ep_get_url(void *arg, void *v, size_t *szp, nni_opt_type t)
 	int         rv;
 	int         port = 0;
 
-	if (tcptran_is_ipc_scheme(ep->url->u_scheme)) {
+	if (tcptran_is_uds_scheme(ep->url->u_scheme)) {
 		if ((rv = nni_url_asprintf(&s, ep->url)) == 0) {
 			rv = nni_copyout_str(s, v, szp, t);
 			nni_strfree(s);
@@ -2429,16 +2428,8 @@ static nni_sp_tran tcp6_tran_mqtt = {
 };
 
 #ifdef NNG_TRANSPORT_IPC
-static nni_sp_tran ipc_tran_mqtt = {
-	.tran_scheme   = "nmq-ipc",
-	.tran_listener = &tcptran_listener_ops,
-	.tran_pipe     = &tcptran_pipe_ops,
-	.tran_init     = tcptran_init,
-	.tran_fini     = tcptran_fini,
-};
-
-static nni_sp_tran unix_tran_mqtt = {
-	.tran_scheme   = "nmq-unix",
+static nni_sp_tran uds_tran_mqtt = {
+	.tran_scheme   = "nmq-uds",
 	.tran_listener = &tcptran_listener_ops,
 	.tran_pipe     = &tcptran_pipe_ops,
 	.tran_init     = tcptran_init,
@@ -2464,7 +2455,6 @@ nni_nmq_broker_tcp_register(void)
 	nni_sp_tran_register(&tcp4__tran_mqtt);
 	nni_sp_tran_register(&tcp6__tran_mqtt);
 #ifdef NNG_TRANSPORT_IPC
-	nni_sp_tran_register(&ipc_tran_mqtt);
-	nni_sp_tran_register(&unix_tran_mqtt);
+	nni_sp_tran_register(&uds_tran_mqtt);
 #endif
 }
