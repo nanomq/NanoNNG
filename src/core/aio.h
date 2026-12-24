@@ -236,6 +236,7 @@ struct nng_aio {
 	bool         a_expiring;   // Expiration in progress
 	bool         a_use_expire; // Use expire instead of timeout
 	bool         a_abort;      // Abort the operation.
+	bool         a_sendmsg;    // Blocking sendmsg cannot receive a reply.
 	nni_task     a_task;
 
 	// Read/write operations.
@@ -260,5 +261,19 @@ struct nng_aio {
 	nni_list_node     a_expire_node; // Expiration node
 	nni_reap_node     a_reap_node;
 };
+
+static inline void
+nni_aio_init_sendmsg(nni_aio *aio, nni_msg *msg)
+{
+	nni_aio_init(aio, NULL, NULL);
+	aio->a_sendmsg = true;
+	aio->a_msg     = msg;
+}
+
+static inline bool
+nni_aio_is_sendmsg(const nni_aio *aio)
+{
+	return (aio->a_sendmsg);
+}
 
 #endif // CORE_AIO_H

@@ -253,14 +253,13 @@ nng_sendmsg(nng_socket s, nng_msg *msg, int flags)
 		return (rv);
 	}
 
-	nni_aio_init(&aio, NULL, NULL);
+	nni_aio_init_sendmsg(&aio, msg);
 	if ((flags & NNG_FLAG_NONBLOCK) == NNG_FLAG_NONBLOCK) {
 		nni_aio_set_timeout(&aio, NNG_DURATION_ZERO);
 	} else {
 		nni_aio_set_timeout(&aio, NNG_DURATION_DEFAULT);
 	}
 
-	nng_aio_set_msg(&aio, msg);
 	nni_sock_send(sock, &aio);
 	nni_sock_rele(sock);
 
@@ -475,14 +474,13 @@ nng_ctx_sendmsg(nng_ctx cid, nng_msg *msg, int flags)
 		return (rv);
 	}
 
-	nni_aio_init(&aio, NULL, NULL);
+	nni_aio_init_sendmsg(&aio, msg);
 	if ((flags & NNG_FLAG_NONBLOCK) == NNG_FLAG_NONBLOCK) {
 		nni_aio_set_timeout(&aio, NNG_DURATION_ZERO);
 	} else {
 		nni_aio_set_timeout(&aio, NNG_DURATION_DEFAULT);
 	}
 
-	nng_aio_set_msg(&aio, msg);
 	nni_ctx_send(ctx, &aio);
 	nni_ctx_rele(ctx);
 
