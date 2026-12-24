@@ -1521,7 +1521,11 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 		// fall through
 	case NNG_MQTT_SUBSCRIBE:
 	case NNG_MQTT_UNSUBSCRIBE:
-		packet_id = mqtt_get_next_packet_id(&s->next_packet_id);
+		// Skip in-flight IDs on wrap while a free ID exists.
+		do {
+			packet_id = mqtt_get_next_packet_id(&s->next_packet_id);
+		} while (nni_id_get(&s->sent_unack, packet_id) != NULL &&
+		    nni_id_count(&s->sent_unack) < UINT16_MAX);
 		nni_mqtt_msg_set_packet_id(msg, packet_id);
 		break;
 	default:
