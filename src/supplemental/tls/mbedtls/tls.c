@@ -688,6 +688,24 @@ config_own_cert(nng_tls_engine_config *cfg, const char *cert, const char *key,
 		goto err;
 	}
 
+	// A truncated certificate after a valid leaf can be silently skipped.
+	int cert_count = 0;
+	const char *s = cert;
+	while ((s = strstr(s, "-----BEGIN CERTIFICATE-----")) != NULL) {
+		cert_count++;
+		s += sizeof("-----BEGIN CERTIFICATE-----") - 1;
+	}
+	if (cert_count != 0) {
+		for (mbedtls_x509_crt *c = &p->crt; c != NULL && c->raw.p != NULL;
+		     c = c->next) {
+			cert_count--;
+		}
+		if (cert_count != 0) {
+			rv = NNG_ECRYPTO;
+			goto err;
+		}
+	}
+
 	pem = (const uint8_t *) key;
 	len = strlen(key) + 1;
 #if MBEDTLS_VERSION_MAJOR < 3

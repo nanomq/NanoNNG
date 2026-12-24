@@ -1,163 +1,104 @@
+//
+// Copyright 2026 NanoMQ Team, Inc. <jaylin@emqx.io>
+//
+// This software is supplied under the terms of the MIT License, a
+// copy of which should be located in the distribution where this
+// file was obtained (LICENSE.txt).  A copy of the license may also be
+// found online at https://opensource.org/licenses/MIT.
+//
 
-#include "nng/supplemental/nanolib/base64.h"
+#include "nng/supplemental/nanolib/nmq_base64.h"
+#include "supplemental/base64/base64.h"
+#include <nng/nng.h>
 
-#define BASE64_PAD '='
-#define BASE64DE_FIRST '+'
-#define BASE64DE_LAST 'z'
-
-/* BASE 64 encode table */
-static const char base64en[] = {
-	'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
-	'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P',
-	'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X',
-	'Y', 'Z', 'a', 'b', 'c', 'd', 'e', 'f',
-	'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n',
-	'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
-	'w', 'x', 'y', 'z', '0', '1', '2', '3',
-	'4', '5', '6', '7', '8', '9', '+', '/',
-};
-
-/* ASCII order for BASE 64 decode, 255 in unused character */
-static const unsigned char base64de[] = {
-	/* nul, soh, stx, etx, eot, enq, ack, bel, */
-	   255, 255, 255, 255, 255, 255, 255, 255,
-
-	/*  bs,  ht,  nl,  vt,  np,  cr,  so,  si, */
-	   255, 255, 255, 255, 255, 255, 255, 255,
-
-	/* dle, dc1, dc2, dc3, dc4, nak, syn, etb, */
-	   255, 255, 255, 255, 255, 255, 255, 255,
-
-	/* can,  em, sub, esc,  fs,  gs,  rs,  us, */
-	   255, 255, 255, 255, 255, 255, 255, 255,
-
-	/*  sp, '!', '"', '#', '$', '%', '&', ''', */
-	   255, 255, 255, 255, 255, 255, 255, 255,
-
-	/* '(', ')', '*', '+', ',', '-', '.', '/', */
-	   255, 255, 255,  62, 255, 255, 255,  63,
-
-	/* '0', '1', '2', '3', '4', '5', '6', '7', */
-	    52,  53,  54,  55,  56,  57,  58,  59,
-
-	/* '8', '9', ':', ';', '<', '=', '>', '?', */
-	    60,  61, 255, 255, 255, 255, 255, 255,
-
-	/* '@', 'A', 'B', 'C', 'D', 'E', 'F', 'G', */
-	   255,   0,   1,  2,   3,   4,   5,    6,
-
-	/* 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', */
-	     7,   8,   9,  10,  11,  12,  13,  14,
-
-	/* 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', */
-	    15,  16,  17,  18,  19,  20,  21,  22,
-
-	/* 'X', 'Y', 'Z', '[', '\', ']', '^', '_', */
-	    23,  24,  25, 255, 255, 255, 255, 255,
-
-	/* '`', 'a', 'b', 'c', 'd', 'e', 'f', 'g', */
-	   255,  26,  27,  28,  29,  30,  31,  32,
-
-	/* 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', */
-	    33,  34,  35,  36,  37,  38,  39,  40,
-
-	/* 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', */
-	    41,  42,  43,  44,  45,  46,  47,  48,
-
-	/* 'x', 'y', 'z', '{', '|', '}', '~', del, */
-	    49,  50,  51, 255, 255, 255, 255, 255
-};
-
-unsigned int
-base64_encode(const unsigned char *in, unsigned int inlen, char *out)
+size_t
+nmq_base64_encode(const uint8_t *in, size_t in_len, char *out, size_t out_len)
 {
-	int s;
-	unsigned int i;
-	unsigned int j;
-	unsigned char c;
-	unsigned char l;
+	return nni_base64_encode(in, in_len, out, out_len);
+}
 
-	s = 0;
-	l = 0;
-	for (i = j = 0; i < inlen; i++) {
-		c = in[i];
+size_t
+nmq_base64_decode(const char *in, size_t in_len, uint8_t *out, size_t out_len)
+{
+	return nni_base64_decode(in, in_len, out, out_len);
+}
 
-		switch (s) {
-		case 0:
-			s = 1;
-			out[j++] = base64en[(c >> 2) & 0x3F];
-			break;
-		case 1:
-			s = 2;
-			out[j++] = base64en[((l & 0x3) << 4) | ((c >> 4) & 0xF)];
-			break;
-		case 2:
-			s = 0;
-			out[j++] = base64en[((l & 0xF) << 2) | ((c >> 6) & 0x3)];
-			out[j++] = base64en[c & 0x3F];
-			break;
+static int
+base64_value(char ch)
+{
+	if (ch >= 'A' && ch <= 'Z') {
+		return ch - 'A';
+	}
+	if (ch >= 'a' && ch <= 'z') {
+		return ch - 'a' + 26;
+	}
+	if (ch >= '0' && ch <= '9') {
+		return ch - '0' + 52;
+	}
+	if (ch == '+') {
+		return 62;
+	}
+	if (ch == '/') {
+		return 63;
+	}
+	return -1;
+}
+
+size_t
+nmq_base64_decode_strict(
+	const char *in, size_t in_len, uint8_t *out, size_t out_len)
+{
+	size_t padding = 0;
+
+	if (in == NULL || (in_len != 0 && out == NULL) || (in_len & 3) != 0) {
+		return (size_t) -1;
+	}
+
+	for (size_t i = 0; i < in_len; i++) {
+		char ch = in[i];
+
+		if (ch == '=') {
+			if (padding == 0) {
+				padding = 1;
+			} else if (padding == 1 && i == in_len - 1) {
+				padding = 2;
+			} else {
+				return (size_t) -1;
+			}
+		} else if (base64_value(ch) >= 0) {
+			if (padding != 0) {
+				return (size_t) -1;
+			}
+		} else {
+			return (size_t) -1;
 		}
-		l = c;
 	}
 
-	switch (s) {
-	case 1:
-		out[j++] = base64en[(l & 0x3) << 4];
-		out[j++] = BASE64_PAD;
-		out[j++] = BASE64_PAD;
-		break;
-	case 2:
-		out[j++] = base64en[(l & 0xF) << 2];
-		out[j++] = BASE64_PAD;
-		break;
+	if (padding == 1 &&
+	    (base64_value(in[in_len - 2]) & 0x03) != 0) {
+		return (size_t) -1;
+	}
+	if (padding == 2 &&
+	    (base64_value(in[in_len - 3]) & 0x0f) != 0) {
+		return (size_t) -1;
 	}
 
-	out[j] = 0;
+	return nni_base64_decode(in, in_len, out, out_len);
+}
 
-	return j;
+// Keep the original ABI for applications built with nanolib/base64.h.
+unsigned int
+base64_encode(const unsigned char *in, unsigned int len, char *out)
+{
+	size_t cap = BASE64_ENCODE_OUT_SIZE(len);
+	if (cap == 0 || cap > UINT32_MAX) return 0;
+	size_t n = nmq_base64_encode(in, len, out, cap);
+	return n == (size_t) -1 ? 0 : (unsigned int) n;
 }
 
 unsigned int
-base64_decode(const char *in, unsigned int inlen, unsigned char *out)
+base64_decode(const char *in, unsigned int len, unsigned char *out)
 {
-	unsigned int i;
-	unsigned int j;
-	unsigned char c;
-
-	if (inlen & 0x3) {
-		return 0;
-	}
-
-	for (i = j = 0; i < inlen; i++) {
-		if (in[i] == BASE64_PAD) {
-			break;
-		}
-		if (in[i] < BASE64DE_FIRST || in[i] > BASE64DE_LAST) {
-			return 0;
-		}
-
-		c = base64de[(unsigned char)in[i]];
-		if (c == 255) {
-			return 0;
-		}
-
-		switch (i & 0x3) {
-		case 0:
-			out[j] = (c << 2) & 0xFF;
-			break;
-		case 1:
-			out[j++] |= (c >> 4) & 0x3;
-			out[j] = (c & 0xF) << 4; 
-			break;
-		case 2:
-			out[j++] |= (c >> 2) & 0xF;
-			out[j] = (c & 0x3) << 6;
-			break;
-		case 3:
-			out[j++] |= c;
-			break;
-		}
-	}
-
-	return j;
+	size_t n = nmq_base64_decode(in, len, out, (len / 4) * 3);
+	return n == (size_t) -1 ? 0 : (unsigned int) n;
 }

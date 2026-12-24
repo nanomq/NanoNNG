@@ -68,6 +68,9 @@ test_handle_server_first_msg(void)
 	void *ctx = scram_ctx_create(pwd, strlen(pwd), 4096, SCRAM_SHA256, 0);
 	NUTS_ASSERT(NULL != ctx);
 
+	// The client final message covers the client first message.
+	NUTS_ASSERT(NULL != scram_client_first_msg(ctx, username));
+
 	char *client_final_msg =
 		scram_handle_server_first_msg(ctx, server_first_msg, strlen(server_first_msg));
 	NUTS_ASSERT(NULL != client_final_msg);
@@ -76,7 +79,6 @@ test_handle_server_first_msg(void)
 
 	nng_free(client_final_msg, 0);
 	scram_ctx_free(ctx);
-	(void)username;
 }
 
 void
@@ -227,6 +229,54 @@ test_full_auth_unmatch(void)
 	scram_ctx_free(sctx);
 }
 
+// The server must not accept a malformed encoding of the right proof.
+void
+test_full_auth_bad_proof_encoding(void)
+{
+	char *username = "admin";
+	char *pwd      = "public";
+	int   salt     = nng_random();
+
+	void *cctx = scram_ctx_create(pwd, strlen(pwd), 4096, SCRAM_SHA256, 0);
+	NUTS_ASSERT(NULL != cctx);
+	void *sctx = scram_ctx_create(pwd, strlen(pwd), 4096, SCRAM_SHA256, salt);
+	NUTS_ASSERT(NULL != sctx);
+
+	char *client_first_msg = scram_client_first_msg(cctx, username);
+	NUTS_ASSERT(NULL != client_first_msg);
+	char *server_first_msg = scram_handle_client_first_msg(
+	    sctx, client_first_msg, strlen(client_first_msg));
+	NUTS_ASSERT(NULL != server_first_msg);
+	char *client_final_msg = scram_handle_server_first_msg(
+	    cctx, server_first_msg, strlen(server_first_msg));
+	NUTS_ASSERT(NULL != client_final_msg);
+
+	// A 32 byte proof encodes to 44 characters ending in one '='.
+	size_t len = strlen(client_final_msg);
+	NUTS_ASSERT(client_final_msg[len - 1] == '=');
+	char *bad = nng_strdup(client_final_msg);
+	NUTS_ASSERT(NULL != bad);
+	bad[len - 1] = '!';
+	NUTS_ASSERT(NULL == scram_handle_client_final_msg(sctx, bad, len));
+
+	// Drop the last four characters: valid base64, but a 30 byte proof.
+	bad[len - 1] = '=';
+	bad[len - 4] = '\0';
+	NUTS_ASSERT(NULL == scram_handle_client_final_msg(sctx, bad, len - 4));
+	nng_strfree(bad);
+
+	// The unmodified message is still accepted.
+	char *server_final_msg = scram_handle_client_final_msg(
+	    sctx, client_final_msg, strlen(client_final_msg));
+	NUTS_ASSERT(NULL != server_final_msg);
+
+	nng_free(server_first_msg, 0);
+	nng_free(client_final_msg, 0);
+	nng_free(server_final_msg, 0);
+	scram_ctx_free(cctx);
+	scram_ctx_free(sctx);
+}
+
 TEST_LIST = {
 	{ "client first msg", test_client_first_msg },
 	{ "handle client first msg", test_handle_client_first_msg },
@@ -235,5 +285,7 @@ TEST_LIST = {
 	//{ "handle server final msg", test_handle_server_final_msg },
 	{ "full enhanced auth", test_full_auth },
 	{ "full enhanced auth with unmatch password", test_full_auth_unmatch },
+	{ "full enhanced auth with bad proof encoding",
+	    test_full_auth_bad_proof_encoding },
 	{ NULL, NULL },
 };

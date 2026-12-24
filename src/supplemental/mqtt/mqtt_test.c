@@ -171,6 +171,42 @@ test_dup_publish(void)
 	nng_msg_free(msg2);
 }
 
+static void
+test_publish_payload_representations(void)
+{
+	nng_msg *msg;
+	uint32_t len;
+	uint8_t *payload;
+
+	// A client can replace its payload after encoding the wire body.
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PUBLISH);
+	NUTS_PASS(nng_mqtt_msg_set_publish_topic(msg, "test"));
+	NUTS_PASS(nng_mqtt_msg_set_publish_payload(msg, (uint8_t *) "old", 3));
+	NUTS_PASS(nng_mqtt_msg_encode(msg));
+	nng_msg_set_payload_ptr(
+	    msg, (uint8_t *) nng_msg_body(msg) + nng_msg_len(msg) - 3);
+	NUTS_PASS(nng_mqtt_msg_set_publish_payload(msg, (uint8_t *) "updated", 7));
+	payload = nng_mqtt_msg_get_publish_payload(msg, &len);
+	NUTS_TRUE(len == 7 && memcmp(payload, "updated", 7) == 0);
+	nng_msg_free(msg);
+
+	// Broker messages keep a wire slice and can have an unrelated tag.
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_append(msg, "\0\1tdata", 7));
+	payload = (uint8_t *) nng_msg_body(msg) + 3;
+	nng_msg_set_payload_ptr(msg, payload);
+	nng_msg_set_proto_data(msg, NULL, (void *) (uintptr_t) 123);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_proto_version(msg) == 0);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, &len) == payload && len == 4);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, NULL) == payload);
+	NUTS_PASS(nng_msg_chop(msg, 4));
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, &len) == payload && len == 0);
+	NUTS_PASS(nng_msg_chop(msg, 1));
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, &len) == NULL && len == 0);
+	nng_msg_free(msg);
+}
+
 void
 test_encode_connect(void)
 {
@@ -907,13 +943,65 @@ test_decode_connect(void)
 	nng_msg_free(msg);
 }
 
+static void
+test_decode_retry(void)
+{
+	int (*decode[])(nng_msg *) = { nng_mqtt_msg_decode, nng_mqttv5_msg_decode };
+	uint8_t header[] = { 0x20, 1 };
+	uint8_t body[]   = { 0, 0, 0 };
+
+	for (size_t i = 0; i < 2; ++i) {
+		nng_msg *msg;
+		NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+		NUTS_PASS(nng_msg_header_append(msg, header, sizeof(header)));
+		NUTS_PASS(nng_msg_append(msg, body, 1));
+		// Missing CONNACK return code. Repeating the call must still fail.
+		NUTS_FAIL(decode[i](msg), MQTT_ERR_PROTOCOL);
+		NUTS_FAIL(decode[i](msg), MQTT_ERR_PROTOCOL);
+		((uint8_t *) nng_msg_header(msg))[1] = (uint8_t) (2 + i);
+		NUTS_PASS(nng_msg_append(msg, body + 1, 1 + i));
+		NUTS_PASS(decode[i](msg));
+		NUTS_PASS(decode[i](msg));
+		nng_msg_free(msg);
+	}
+
+	// A retry can fail before it reaches a previously decoded property list.
+	nng_msg *msg;
+	uint8_t bad_qos[] = { 0, 0, 2, PUBLISH_MAXIMUM_QOS, 2 };
+	header[1] = sizeof(bad_qos);
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_header_append(msg, header, sizeof(header)));
+	NUTS_PASS(nng_msg_append(msg, bad_qos, sizeof(bad_qos)));
+	NUTS_TRUE(nng_mqttv5_msg_decode(msg) != MQTT_SUCCESS);
+	NUTS_PASS(nng_msg_chop(msg, sizeof(bad_qos) - 1));
+	((uint8_t *) nng_msg_header(msg))[1] = 1;
+	NUTS_FAIL(nng_mqttv5_msg_decode(msg), MQTT_ERR_PROTOCOL);
+	NUTS_NULL(nng_mqtt_msg_get_connack_property(msg));
+	nng_msg_free(msg);
+
+	// A failed bridge PUBLISH must still use downstream property checks.
+	uint8_t publish[] = { 0, 1, 't', 2, PAYLOAD_FORMAT_INDICATOR, 2 };
+	header[0] = CMD_PUBLISH;
+	header[1] = sizeof(publish);
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_header_append(msg, header, sizeof(header)));
+	NUTS_PASS(nng_msg_append(msg, publish, sizeof(publish)));
+	nng_msg_set_cmd_type(msg, CMD_PUBLISH_V5_RECV);
+	NUTS_FAIL(nng_mqttv5_msg_decode(msg), MQTT_ERR_PROTOCOL);
+	NUTS_TRUE(nng_msg_cmd_type(msg) == CMD_PUBLISH_V5_RECV);
+	((uint8_t *) nng_msg_body(msg))[5] = 1;
+	NUTS_PASS(nng_mqttv5_msg_decode(msg));
+	NUTS_TRUE(nng_msg_cmd_type(msg) == CMD_PUBLISH_V5);
+	nng_msg_free(msg);
+}
+
 void
 test_decode_connack_v5(void)
 {
 	nng_msg *msg;
-	uint8_t  connack[] = { 0x20, 0x13, 0x00, 0x00, 0x10, 0x27, 0x00, 0x10,
-		 0x00, 0x00, 0x25, 0x01, 0x2a, 0x01, 0x29, 0x01, 0x22, 0xff,
-		 0xff, 0x28, 0x01 };
+	uint8_t  connack[] = { 0x20, 0x18, 0x00, 0x00, 0x15, 0x11, 0x00, 0x00,
+		 0x00, 0x3c, 0x27, 0x00, 0x10, 0x00, 0x00, 0x25, 0x01, 0x2a,
+		 0x01, 0x29, 0x01, 0x22, 0xff, 0xff, 0x28, 0x01 };
 
 	size_t sz = sizeof(connack) / sizeof(uint8_t);
 
@@ -924,6 +1012,11 @@ test_decode_connack_v5(void)
 	memcpy(nng_msg_body(msg), connack + 2, sz - 2);
 
 	NUTS_PASS(nni_mqttv5_msg_decode(msg));
+
+	property_data *session_expiry = mqtt_property_get_value(
+	    nng_mqtt_msg_get_connack_property(msg), SESSION_EXPIRY_INTERVAL);
+	NUTS_TRUE(session_expiry != NULL);
+	NUTS_TRUE(session_expiry->p_value.u32 == 60);
 
 	print_mqtt_msg(msg);
 
@@ -1189,6 +1282,26 @@ test_decode_disconnect_v5(void)
 	nng_msg_free(msg);
 }
 
+void
+test_decode_disconnect_v5_short(void)
+{
+	// MQTT 5.0 3.14.2.1: Remaining Length 0 and 1 are valid DISCONNECTs
+	uint8_t pkts[][3] = { { 0xe0, 0x00, 0x00 }, { 0xe0, 0x01, 0x04 } };
+	uint8_t codes[]   = { 0x00, 0x04 };
+
+	for (size_t i = 0; i < 2; i++) {
+		nng_msg *msg;
+		NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+		nng_msg_header_append(msg, pkts[i], 2);
+		nng_msg_append(msg, pkts[i] + 2, pkts[i][1]);
+		NUTS_PASS(nng_mqttv5_msg_decode(msg));
+		nni_mqtt_proto_data *mqtt = nng_msg_get_proto_data(msg);
+		NUTS_TRUE(mqtt->var_header.disconnect.reason_code == codes[i]);
+		NUTS_NULL(mqtt->var_header.disconnect.properties);
+		nng_msg_free(msg);
+	}
+}
+
 static nni_msg *
 create_msg(uint8_t *packet, size_t sz, size_t header_sz)
 {
@@ -1299,9 +1412,10 @@ test_packet_validate(void)
 	               sizeof(valid_packet4) / sizeof(uint8_t), 3,
 	               MQTT_PROTOCOL_VERSION_v311) == MQTT_SUCCESS);
 
+	// 修复：由于 valid_packet4 缺少 MQTT v5 必需的 Properties Length 字段，预期校验失败
 	TEST_CHECK(nni_mqtt_msg_packet_validate(valid_packet4,
 	               sizeof(valid_packet4) / sizeof(uint8_t), 3,
-	               MQTT_PROTOCOL_VERSION_v5) == MQTT_SUCCESS);
+	               MQTT_PROTOCOL_VERSION_v5) != MQTT_SUCCESS);
 
 	nni_msg *msg1 = create_msg(
 	    invalid_packet1, sizeof(invalid_packet1) / sizeof(uint8_t), 2);
@@ -1333,7 +1447,7 @@ test_packet_validate(void)
 	TEST_CHECK(nng_mqtt_msg_validate(msg4, MQTT_PROTOCOL_VERSION_v311) ==
 	    MQTT_SUCCESS);
 
-	TEST_CHECK(nng_mqtt_msg_validate(msg4, MQTT_PROTOCOL_VERSION_v5) ==
+	TEST_CHECK(nng_mqtt_msg_validate(msg4, MQTT_PROTOCOL_VERSION_v5) !=
 	    MQTT_SUCCESS);
 
 	nng_msg_free(msg1);
@@ -1582,6 +1696,40 @@ test_property_api(void)
 	NUTS_PASS(mqtt_property_free(plist));
 }
 
+void
+test_check_will_property_ids(void)
+{
+	property *plist = mqtt_property_alloc();
+
+	// The complete set of legal will properties.
+	mqtt_property_append(
+	    plist, mqtt_property_set_value_u32(WILL_DELAY_INTERVAL, 32));
+	mqtt_property_append(
+	    plist, mqtt_property_set_value_u8(PAYLOAD_FORMAT_INDICATOR, 1));
+	mqtt_property_append(
+	    plist, mqtt_property_set_value_u32(MESSAGE_EXPIRY_INTERVAL, 60));
+	mqtt_property_append(plist,
+	    mqtt_property_set_value_str(CONTENT_TYPE, "tp", 2, true));
+	mqtt_property_append(plist,
+	    mqtt_property_set_value_str(RESPONSE_TOPIC, "resp", 4, true));
+	mqtt_property_append(plist,
+	    mqtt_property_set_value_binary(
+	        CORRELATION_DATA, (uint8_t *) "cd", 2, true));
+	mqtt_property_append(plist,
+	    mqtt_property_set_value_strpair(
+	        USER_PROPERTY, "a", 1, "b", 1, true));
+
+	NUTS_TRUE(check_will_properties(plist) == NNG_MQTT_SUCCESS);
+
+	// Session Expiry Interval is a CONNECT property, not a Will property.
+	mqtt_property_append(
+	    plist, mqtt_property_set_value_u32(SESSION_EXPIRY_INTERVAL, 10));
+
+	NUTS_TRUE(check_will_properties(plist) == MALFORMED_PACKET);
+
+	NUTS_PASS(mqtt_property_free(plist));
+}
+
 TEST_LIST = {
 	// TODO: there is still some encode & decode functions should be
 	// tested.
@@ -1590,6 +1738,8 @@ TEST_LIST = {
 	{ "dup unsub message", test_dup_unsub },
 	{ "dup suback message", test_dup_suback },
 	{ "dup publish message", test_dup_publish },
+	{ "publish payload representations", test_publish_payload_representations },
+	{ "decode retry", test_decode_retry },
 	{ "encode connect", test_encode_connect },
 	{ "encode connect v5", test_encode_connect_v5 },
 	{ "encode conack", test_encode_connack },
@@ -1625,6 +1775,7 @@ TEST_LIST = {
 	{ "decode unsubscribe v5", test_decode_unsubscribe_v5 },
 	{ "decode disconnect", test_decode_disconnect },
 	{ "decode disconnect v5", test_decode_disconnect_v5 },
+	{ "decode disconnect v5 short form", test_decode_disconnect_v5_short },
 	{ "validate packet", test_packet_validate },
 	{ "byte_number_for_var_len", test_byte_number_for_var_len },
 	{ "test mqtt msg dump", test_mqtt_msg_dump },
@@ -1634,5 +1785,6 @@ TEST_LIST = {
 	{ "test topic_qos create & free", test_topic_qos_array_create_free },
 	{ "test topic create & free", test_topic_array_create_free },
 	{ "test property api", test_property_api },
+	{ "check will property ids", test_check_will_property_ids },
 	{ NULL, NULL },
 };

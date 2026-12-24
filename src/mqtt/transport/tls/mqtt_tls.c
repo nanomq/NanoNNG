@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "core/nng_impl.h"
+#include "mqtt/transport/mqtt_tcp_stream.h"
 #include "nng/mqtt/mqtt_client.h"
 #include "nng/supplemental/nanolib/log.h"
 #include "nng/supplemental/tls/tls.h"
@@ -146,18 +147,16 @@ mqtts_tcptran_fini(void)
 static void
 mqtts_tcptran_pipe_close(void *arg)
 {
-	nni_aio *aio;
 	mqtts_tcptran_pipe *p = arg;
 
-	nni_atomic_set_bool(&p->closed, true);
-	// in case reap blocking
-	nni_mtx_lock(&p->mtx);
-	while ((aio = nni_list_first(&p->sendq)) != NULL) {
-		nni_list_remove(&p->sendq, aio);
-		log_warn("pipe %p closed! clean sendq", p->npipe);
-		nni_aio_finish_error(aio, SERVER_SHUTTING_DOWN);
+	if (nni_atomic_swap_bool(&p->closed, true)) {
+		return;
 	}
+	// Wait for submissions that passed the closed check. Leave the
+	// active requests on their queues for the stream callbacks.
+	nni_mtx_lock(&p->mtx);
 	nni_mtx_unlock(&p->mtx);
+
 	nni_aio_close(p->rxaio);
 	nni_aio_close(p->txaio);
 	nni_aio_close(p->negoaio);
@@ -169,12 +168,10 @@ static void
 mqtts_tcptran_pipe_stop(void *arg)
 {
 	mqtts_tcptran_pipe *p = arg;
-	log_warn("Start pipe reaper of %p !", p->npipe);
 	nni_aio_stop(p->rxaio);
 	nni_aio_stop(p->txaio);
 	nni_aio_stop(p->negoaio);
 	nni_aio_stop(p->rpaio);
-	log_warn("%p pipe stopped!", p->npipe);
 }
 
 static int
@@ -184,8 +181,6 @@ mqtts_tcptran_pipe_init(void *arg, nni_pipe *npipe)
 
 	p->npipe = npipe;
 	// nni_lmq_init(&p->rslmq, 16);
-	nni_atomic_init_bool(&p->closed);
-	nni_atomic_set_bool(&p->closed, false);
 	// set max value by default
 	p->packmax == 0 ? p->packmax = (uint32_t)0xFFFFFFFF : p->packmax;
 	p->qosmax  == 0 ? p->qosmax  = 2 : p->qosmax;
@@ -220,6 +215,7 @@ mqtts_tcptran_pipe_fini(void *arg)
 	// nni_lmq_fini(&p->rslmq);
 	nni_mtx_fini(&p->mtx);
 #ifdef NNG_HAVE_MQTT_BROKER
+	nni_msg_free(p->connack);
 	conn_param_free(p->cparam);
 #endif
 	NNI_FREE_STRUCT(p);
@@ -229,9 +225,7 @@ static void
 mqtts_tcptran_pipe_reap(mqtts_tcptran_pipe *p)
 {
 	if (!nni_atomic_flag_test_and_set(&p->reaped)) {
-		if (p->conn != NULL) {
-			nng_stream_close(p->conn);
-		}
+		mqtts_tcptran_pipe_close(p);
 		nni_reap(&tcptran_pipe_reap_list, p);
 	}
 }
@@ -246,6 +240,8 @@ mqtts_tcptran_pipe_alloc(mqtts_tcptran_pipe **pipep)
 		return (NNG_ENOMEM);
 	}
 	nni_mtx_init(&p->mtx);
+	// The negotiation reads closed, and it runs before pipe_init.
+	nni_atomic_init_bool(&p->closed);
 	if (((rv = nni_aio_alloc(&p->txaio, mqtts_tcptran_pipe_send_cb, p)) != 0) ||
 	    ((rv = nni_aio_alloc(&p->rxaio, mqtts_tcptran_pipe_recv_cb, p)) != 0) ||
 	    ((rv = nni_aio_alloc(&p->rpaio, mqtts_tcptran_pipe_rp_send_cb, p)) != 0) ||
@@ -300,48 +296,52 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 
 	nni_mtx_lock(&ep->mtx);
 
+	// ep_close queued this pipe for reaping. fini waits for us.
+	if (nni_atomic_get_bool(&p->closed)) {
+		nni_mtx_unlock(&ep->mtx);
+		return;
+	}
 	if ((rv = nni_aio_result(aio)) != 0) {
 		log_info("aio result %s", nng_strerror(rv));
 		rv = SERVER_UNAVAILABLE;
 		goto error;
 	}
-	// We start transmitting before we receive.
+	// CONNECT/AUTH and the response may each span multiple stream
+	// completions. Advance the submitted buffers, including on UDS.
+	size_t n = nni_aio_count(aio);
 	if (p->gottxhead < p->wanttxhead) {
-		p->gottxhead += nni_aio_count(aio);
-	} else if (p->gotrxhead < p->wantrxhead) {
-		p->gotrxhead += nni_aio_count(aio);
-	}
-
-	if (p->gottxhead < p->wanttxhead) {
-		nni_iov iov;
-		iov.iov_len = p->wanttxhead - p->gottxhead;
-		iov.iov_buf = &p->txlen[p->gottxhead];
-		// send it down...
-		nni_aio_set_iov(aio, 1, &iov);
-		nng_stream_send(p->conn, aio);
-		nni_mtx_unlock(&ep->mtx);
-		return;
-	}
-
-	// receving fixed header
-	if (p->gotrxhead == 0 ||
-	    (p->gotrxhead <= 5 && p->rxlen[p->gotrxhead - 1] > 0x7f &&
-	        p->rxmsg == NULL)) {
-		nni_iov iov;
-		iov.iov_buf = &p->rxlen[p->gotrxhead];
-		if (p->gotrxhead == 0) {
-			iov.iov_len = p->wantrxhead - p->gotrxhead;
-		} else {
-			iov.iov_len = 1;
+		p->gottxhead += n;
+		if (mqtt_tcp_stream_partial(aio, n)) {
+			nng_stream_send(p->conn, aio);
+			nni_mtx_unlock(&ep->mtx);
+			return;
 		}
+	} else {
+		p->gotrxhead += n;
+		if (mqtt_tcp_stream_partial(aio, n)) {
+			nng_stream_recv(p->conn, aio);
+			nni_mtx_unlock(&ep->mtx);
+			return;
+		}
+	}
+
+	if (p->rxmsg == NULL && (p->gotrxhead == 0 ||
+	        (p->rxlen[p->gotrxhead - 1] & MQTT_LENGTH_CONTINUATION_BIT))) {
+		nni_iov iov;
+		if (p->gotrxhead > MQTT_MAX_LENGTH_BYTES) {
+			rv = PROTOCOL_ERROR;
+			goto error;
+		}
+		iov.iov_buf = &p->rxlen[p->gotrxhead];
+		iov.iov_len = p->gotrxhead == 0 ? 2 : 1;
 		nni_aio_set_iov(aio, 1, &iov);
 		nng_stream_recv(p->conn, aio);
 		nni_mtx_unlock(&ep->mtx);
 		return;
 	}
 	// only accept CONNACK/AUTH msg
-	if (((p->rxlen[0] & CMD_CONNACK) != CMD_CONNACK) &&
-	    ((p->rxlen[0] & CMD_AUTH_V5) != CMD_AUTH_V5)) {
+	if (p->rxlen[0] != CMD_CONNACK &&
+	    (p->proto != MQTT_PROTOCOL_VERSION_v5 || p->rxlen[0] != CMD_AUTH_V5)) {
 		log_error("Invalid type received %x %x", p->rxlen[0], p->rxlen[1]);
 		rv = PROTOCOL_ERROR;
 		goto error;
@@ -349,9 +349,15 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 	// finish recevied fixed header
 	if (p->rxmsg == NULL) {
 		pos = 0;
-		if ((rv = mqtt_get_remaining_length(p->rxlen, p->gotrxhead,
+		if ((rv = mqtt_get_remaining_length(p->rxlen, p->gotrxhead - 1,
 		         (uint32_t *) &var_int, &pos)) != 0) {
 			rv = PAYLOAD_FORMAT_INVALID;
+			goto error;
+		}
+		size_t rcvmax = p->rcvmax > 0 ? p->rcvmax : NANO_MAX_PACKET_SIZE;
+		if ((size_t) var_int > rcvmax) {
+			log_error("Packet too large in negotiation: %zu > %zu", (size_t)var_int, rcvmax);
+			rv = PACKET_TOO_LARGE;
 			goto error;
 		}
 
@@ -363,8 +369,7 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 		nni_msg_header_append(p->rxmsg, p->rxlen, pos + 1);
 
 		p->wantrxhead = var_int + 1 + pos;
-		if (p->proto == MQTT_PROTOCOL_VERSION_v311 &&
-		    ((rv = (p->wantrxhead <= 4) ? 0 : NNG_EPROTO) != 0)) {
+		if (p->proto == MQTT_PROTOCOL_VERSION_v311 && p->wantrxhead != 4) {
 			// Broker send a invalid CONNACK!
 			rv = PROTOCOL_ERROR;
 			goto error;
@@ -471,10 +476,27 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 				return;
 			}
 #endif
+			if (nni_mqtt_msg_get_packet_type(p->rxmsg) != NNG_MQTT_CONNACK) {
+				// AUTH is only valid inside an enhanced auth exchange
+				log_warn("Unexpected AUTH during connect!");
+				rv = MQTT_ERR_PROTOCOL;
+				ep->reason_code = rv;
+				goto error;
+			}
 			property_free(ep->property);
 			ep->property = NULL;
 			property *prop = nni_mqtt_msg_get_connack_property(p->rxmsg);
-			if (property_dup((property **) &ep->property, prop) != 0) {
+#ifdef SUPP_SCRAM
+			if (prop == NULL && ep->scram_ctx) {
+				// We want a authenticate response. but not found
+				log_error("Enhanced Authentication failed");
+				rv = MQTT_ERR_PROTOCOL;
+				ep->reason_code = rv;
+				goto error;
+			}
+#endif
+			if (prop != NULL &&
+			    property_dup((property **) &ep->property, prop) != 0) {
 				log_warn("Malformed packet found in Property!");
 				rv = MQTT_ERR_PROTOCOL;
 				ep->reason_code = rv;
@@ -547,6 +569,12 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 			ep->property = NULL;
 		}
 		ep->reason_code = nni_mqtt_msg_get_connack_return_code(p->rxmsg);
+		if (ep->reason_code != MQTT_SUCCESS) {
+			log_warn("Broker rejected CONNECT with reason code %d",
+			    ep->reason_code);
+			rv = NNG_ECONNREFUSED;
+			goto error;
+		}
 	}
 
 mqtt_error:
@@ -588,27 +616,14 @@ mqtt_error:
 	return;
 
 error:
-	// If the connection is closed, we need to pass back a different
-	// error code.  This is necessary to avoid a problem where the
-	// closed status is confused with the accept file descriptor
-	// being closed.
-	if (rv == NNG_ECLOSED) {
-		rv = SERVER_SHUTTING_DOWN;
-	}
-	nng_stream_close(p->conn);
-
-	if (p->rxmsg != NULL) {
-		nni_msg_free(p->rxmsg);
-		p->rxmsg = NULL;
-	}
-
+	// Queue cleanup before waking the dialer or releasing the endpoint.
+	nni_list_remove(&ep->negopipes, p);
+	mqtts_tcptran_pipe_reap(p);
 	if ((uaio = ep->useraio) != NULL) {
 		ep->useraio = NULL;
 		nni_aio_finish_error(uaio, rv);
 	}
-	nni_list_remove(&ep->negopipes, p);
 	nni_mtx_unlock(&ep->mtx);
-	mqtts_tcptran_pipe_reap(p);
 }
 
 static void
@@ -619,42 +634,32 @@ mqtts_tcptran_pipe_send_cb(void *arg)
 	nni_aio *           aio;
 	size_t              n;
 	nni_msg *           msg;
-	nni_aio            *txaio = p->txaio;
+	nni_aio *           txaio = p->txaio;
 
 	nni_mtx_lock(&p->mtx);
-	aio = nni_list_first(&p->sendq);
 
 	if ((rv = nni_aio_result(txaio)) != 0) {
 		nni_pipe_bump_error(p->npipe, rv);
-		log_warn("send aio result %s", nng_strerror(rv));
-		// Intentionally we do not queue up another transfer.
-		// There's an excellent chance that the pipe is no longer
-		// usable, with a partial transfer.
-		// The protocol should see this error, and close the
-		// pipe itself, we hope.
-		if (aio) {
-			nni_aio_list_remove(aio);
-			nni_aio_finish_error(aio, rv);
+		log_info("aio result %s", nng_strerror(rv));
+		mqtt_tcp_stream_drain(&p->sendq, rv);
+		nni_mtx_unlock(&p->mtx);
+		return;
+	}
+
+	if (mqtt_tcp_stream_partial(txaio, nni_aio_count(txaio))) {
+		if (mqtt_tcp_stream_closed(p->npipe, &p->closed)) {
+			mqtt_tcp_stream_drain(&p->sendq, SERVER_SHUTTING_DOWN);
+		} else {
+			nng_stream_send(p->conn, txaio);
 		}
 		nni_mtx_unlock(&p->mtx);
 		return;
 	}
-
-	n = nni_aio_count(txaio);
-	nni_aio_iov_advance(txaio, n);
-	if (nni_aio_iov_count(txaio) > 0) {
-		nng_stream_send(p->conn, txaio);
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	if (nni_atomic_get_bool(&p->closed) || aio == NULL) {
-		// connection aborted at other place.
-		nni_mtx_unlock(&p->mtx);
-		log_info("txaio finished after disconnection!");
-		return;
-	}
+	aio = nni_list_first(&p->sendq);
 	nni_aio_list_remove(aio);
-	mqtts_tcptran_pipe_send_start(p);
+	if (!nni_list_empty(&p->sendq)) {
+		mqtts_tcptran_pipe_send_start(p);
+	}
 
 	msg = nni_aio_get_msg(aio);
 	n   = nni_msg_len(msg);
@@ -677,32 +682,26 @@ mqtts_tcptran_pipe_rp_send_cb(void *arg)
 	int                 rv;
 
 	if ((rv = nni_aio_result(rpaio)) != 0) {
-		log_warn(" rp send aio error %s", nng_strerror(rv));
+		log_warn(" send aio error %s", nng_strerror(rv));
 		// pipe is reaped in nego_cb
 		return;
 	}
 
 	nni_mtx_lock(&p->mtx);
 	n = nni_aio_count(rpaio);
-	nni_aio_iov_advance(rpaio, n);
-
-	// more bytes to send
-	if (nni_aio_iov_count(rpaio) > 0) {
+	if (mqtt_tcp_stream_partial(rpaio, n) &&
+	    !nni_atomic_get_bool(&p->closed)) {
 		nng_stream_send(p->conn, rpaio);
-		nni_mtx_unlock(&p->mtx);
-		return;
 	}
 	nni_mtx_unlock(&p->mtx);
-	return;
 }
 
 static void
 mqtts_tcptran_pipe_recv_cb(void *arg)
 {
 	nni_aio *           aio;
-	nni_iov             iov;
-	uint8_t             type, pos, flags;
-	uint32_t            len = 0, rv;
+	uint8_t             type, flags;
+	int                 rv;
 	size_t              n;
 	nni_msg *           msg;
 	mqtts_tcptran_pipe *p     = arg;
@@ -711,76 +710,27 @@ mqtts_tcptran_pipe_recv_cb(void *arg)
 
 	nni_mtx_lock(&p->mtx);
 
-	aio = nni_list_first(&p->recvq);
-
 	if ((rv = nni_aio_result(rxaio)) != 0) {
-		log_warn("recv aio result %s", nng_strerror(rv));
+		log_info("aio result %s", nng_strerror(rv));
 		rv = SERVER_UNAVAILABLE;
 		goto recv_error;
 	}
 
-	n = nni_aio_count(rxaio);
-	p->gotrxhead += n;
-
-	// in case one aio is not enough for handling whole buffer
-	nni_aio_iov_advance(rxaio, n);
-	if (nni_aio_iov_count(rxaio) > 0) {
+	rv = mqtt_tcp_stream_advance(rxaio, p->rxlen, &p->gotrxhead,
+	    &p->rxmsg, p->rcvmax,
+	    mqtt_tcp_stream_closed(p->npipe, &p->closed));
+	if (rv == NNG_EAGAIN) {
 		nng_stream_recv(p->conn, rxaio);
 		nni_mtx_unlock(&p->mtx);
 		return;
 	}
-
-	rv = mqtt_get_remaining_length(p->rxlen, p->gotrxhead, &len, &pos);
-	p->wantrxhead = len + 1 + pos;
-	if (p->gotrxhead <= 5 && p->rxlen[p->gotrxhead - 1] > 0x7f) {
-		if (p->gotrxhead == NNI_NANO_MAX_HEADER_SIZE) {
-			rv = PACKET_TOO_LARGE;
-			goto recv_error;
-		}
-		// same packet, continue receving next byte of remaining length
-		iov.iov_buf = &p->rxlen[p->gotrxhead];
-		iov.iov_len = 1;
-		nni_aio_set_iov(rxaio, 1, &iov);
-		nng_stream_recv(p->conn, rxaio);
-		nni_mtx_unlock(&p->mtx);
-		return;
+	if (rv != 0) {
+		goto recv_error;
 	}
 
-	// fixed header finished
-	if (NULL == p->rxmsg) {
-		// Make sure the message payload is not too big.  If it is
-		// the caller will shut down the pipe.
-		if ((len > p->rcvmax) && (p->rcvmax > 0)) {
-			rv = PACKET_TOO_LARGE;
-			goto recv_error;
-		}
-
-		if ((rv = nni_msg_alloc(&p->rxmsg, (size_t) len)) != 0) {
-			rv = UNSPECIFIED_ERROR;
-			goto recv_error;
-		}
-
-		// Submit the rest of the data for a read -- seperate Fixed
-		// header with variable header and so on
-		//  we want to read the entire message now.
-		if (len != 0) {
-			iov.iov_buf = nni_msg_body(p->rxmsg);
-			iov.iov_len = (size_t) len;
-
-			nni_aio_set_iov(rxaio, 1, &iov);
-			// second recv action
-			nng_stream_recv(p->conn, rxaio);
-			nni_mtx_unlock(&p->mtx);
-			return;
-		}
-	}
-
-	// We read a message completely.  Let the user know the good news. use
-	// as application message callback of users
-	nni_aio_list_remove(aio);
-	nni_msg_header_append(p->rxmsg, p->rxlen, pos + 1);
+	// Keep the message and request until validation succeeds.
+	aio      = nni_list_first(&p->recvq);
 	msg      = p->rxmsg;
-	p->rxmsg = NULL;
 	n        = nni_msg_len(msg);
 	type     = p->rxlen[0] & 0xf0;
 	flags    = p->rxlen[0] & 0x0f;
@@ -845,6 +795,7 @@ mqtts_tcptran_pipe_recv_cb(void *arg)
 			goto recv_error;
 		}
 		if (p->proto == MQTT_PROTOCOL_VERSION_v5) {
+			property_free(prop);
 			p->sndmax++;
 		}
 		break;
@@ -858,6 +809,7 @@ mqtts_tcptran_pipe_recv_cb(void *arg)
 		break;
 	default:
 		log_warn("invalid packet type %d", type);
+		rv = PROTOCOL_ERROR;
 		goto recv_error;
 	}
 
@@ -866,7 +818,7 @@ mqtts_tcptran_pipe_recv_cb(void *arg)
 		// sake of compatibility with nng.
 		nni_msg *qmsg;
 		if ((rv = nni_msg_alloc(&qmsg, 0)) != 0) {
-			ack = false;
+			property_free(prop);
 			rv  = UNSPECIFIED_ERROR;
 			goto recv_error;
 		}
@@ -882,7 +834,8 @@ mqtts_tcptran_pipe_recv_cb(void *arg)
 		ack = false;
 	}
 
-	// keep connection & Schedule next receive
+	nni_aio_list_remove(aio);
+	p->rxmsg = NULL;
 	if (!nni_list_empty(&p->recvq)) {
 		mqtts_tcptran_pipe_recv_start(p);
 	}
@@ -899,14 +852,12 @@ mqtts_tcptran_pipe_recv_cb(void *arg)
 	return;
 
 recv_error:
-	nni_aio_list_remove(aio);
 	msg      = p->rxmsg;
 	p->rxmsg = NULL;
 	nni_pipe_bump_error(p->npipe, rv);
+	mqtt_tcp_stream_drain(&p->recvq, SERVER_UNAVAILABLE);
 	nni_mtx_unlock(&p->mtx);
-
 	nni_msg_free(msg);
-	nni_aio_finish_error(aio, SERVER_UNAVAILABLE);
 }
 
 static void
@@ -915,22 +866,9 @@ mqtts_tcptran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 	mqtts_tcptran_pipe *p = arg;
 
 	nni_mtx_lock(&p->mtx);
-	if (!nni_aio_list_active(aio)) {
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	// If this is being sent, then cancel the pending transfer.
-	// The callback on the txaio will cause the user aio to
-	// be canceled too.
-	if (nni_list_first(&p->sendq) == aio) {
-		nni_aio_abort(p->txaio, rv);
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	nni_aio_list_remove(aio);
+	mqtt_tcp_stream_cancel(&p->sendq, aio, p->txaio, rv,
+	    mqtt_tcp_stream_closed(p->npipe, &p->closed));
 	nni_mtx_unlock(&p->mtx);
-
-	nni_aio_finish_error(aio, rv);
 }
 
 static void
@@ -942,26 +880,19 @@ mqtts_tcptran_pipe_send_start(mqtts_tcptran_pipe *p)
 	int      niov;
 	nni_iov  iov[3];
 
-	if (nni_atomic_get_bool(&p->closed)) {
-		while ((aio = nni_list_first(&p->sendq)) != NULL) {
-			nni_list_remove(&p->sendq, aio);
-			nni_aio_finish_error(aio, SERVER_SHUTTING_DOWN);
-		}
+	if (mqtt_tcp_stream_closed(p->npipe, &p->closed)) {
+		mqtt_tcp_stream_drain(&p->sendq, SERVER_SHUTTING_DOWN);
 		return;
 	}
 
-	if ((aio = nni_list_first(&p->sendq)) == NULL) {
-		return;
-	}
-
-	// This runs to send the message.
+	aio = nni_list_first(&p->sendq);
 	msg = nni_aio_get_msg(aio);
 	uint8_t *header = nni_msg_header(msg);
 
 	if (msg != NULL && p->proto == MQTT_PROTOCOL_VERSION_v5) {
 		if ((*header & 0XF0) == CMD_PUBLISH) {
 			// check max qos
-			uint8_t qos = nni_msg_get_pub_qos(msg);
+			uint8_t qos = nni_mqtt_msg_get_publish_qos(msg);
 			if (qos > 0)
 				p->sndmax --;
 			if (qos > p->qosmax) {
@@ -1027,21 +958,9 @@ mqtts_tcptran_pipe_recv_cancel(nni_aio *aio, void *arg, int rv)
 	mqtts_tcptran_pipe *p = arg;
 
 	nni_mtx_lock(&p->mtx);
-	if (!nni_aio_list_active(aio)) {
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	// If receive in progress, then cancel the pending transfer.
-	// The callback on the rxaio will cause the user aio to
-	// be canceled too.
-	if (nni_list_first(&p->recvq) == aio) {
-		nni_aio_abort(p->rxaio, rv);
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-	nni_aio_list_remove(aio);
+	mqtt_tcp_stream_cancel(&p->recvq, aio, p->rxaio, rv,
+	    mqtt_tcp_stream_closed(p->npipe, &p->closed));
 	nni_mtx_unlock(&p->mtx);
-	nni_aio_finish_error(aio, rv);
 }
 
 static void
@@ -1050,25 +969,16 @@ mqtts_tcptran_pipe_recv_start(mqtts_tcptran_pipe *p)
 	nni_aio *rxaio;
 	nni_iov  iov;
 
-	if (nni_atomic_get_bool(&p->closed)) {
-		nni_aio *aio;
-		while ((aio = nni_list_first(&p->recvq)) != NULL) {
-			nni_list_remove(&p->recvq, aio);
-			nni_aio_finish_error(aio, SERVER_SHUTTING_DOWN);
-		}
-		return;
-	}
-	if (nni_list_empty(&p->recvq)) {
+	if (mqtt_tcp_stream_closed(p->npipe, &p->closed)) {
+		mqtt_tcp_stream_drain(&p->recvq, SERVER_SHUTTING_DOWN);
 		return;
 	}
 
 	// Schedule a read of the header.
 	rxaio         = p->rxaio;
 	p->gotrxhead  = 0;
-	p->wantrxhead = 2;
 	iov.iov_buf   = p->rxlen;
 	iov.iov_len   = 2;
-	memset(p->rxlen, '\0', NNI_NANO_MAX_HEADER_SIZE * sizeof(p->rxlen[0]));
 	nni_aio_set_iov(rxaio, 1, &iov);
 	nng_stream_recv(p->conn, rxaio);
 }
@@ -1138,7 +1048,7 @@ mqtts_tcptran_pipe_start(
 	p->ep      = ep;
 	p->qosmax  = 0;
 	p->packmax = 0;
-	p->rcvmax  = 0;
+	p->rcvmax  = NANO_MAX_PACKET_SIZE;
 	p->sndmax  = 65535;
 #ifdef NNG_HAVE_MQTT_BROKER
 	p->cparam = NULL;
@@ -1238,9 +1148,12 @@ mqtts_tcptran_pipe_start(
 	p->rxmsg      = NULL;
 	p->proto      = mqtt_version;
 
+	if (nni_msg_header_len(connmsg) > 0) {
+		iov[niov].iov_buf = nni_msg_header(connmsg);
+		iov[niov].iov_len = nni_msg_header_len(connmsg);
+		niov++;
+	}
 	if (nni_msg_len(connmsg) > 0) {
-		nni_msg_insert(connmsg, nni_msg_header(connmsg),
-		    nni_msg_header_len(connmsg));
 		iov[niov].iov_buf = nni_msg_body(connmsg);
 		iov[niov].iov_len = nni_msg_len(connmsg);
 		niov++;
@@ -1303,11 +1216,13 @@ mqtts_tcptran_ep_close(void *arg)
 	if (ep->listener != NULL) {
 		nng_stream_listener_close(ep->listener);
 	}
+	// The socket owns only the busy pipes. Queue the others now, even
+	// if a negotiation callback is still pending when the dialer closes.
 	NNI_LIST_FOREACH (&ep->negopipes, p) {
-		mqtts_tcptran_pipe_close(p);
+		mqtts_tcptran_pipe_reap(p);
 	}
 	NNI_LIST_FOREACH (&ep->waitpipes, p) {
-		mqtts_tcptran_pipe_close(p);
+		mqtts_tcptran_pipe_reap(p);
 	}
 	NNI_LIST_FOREACH (&ep->busypipes, p) {
 		mqtts_tcptran_pipe_close(p);
@@ -1319,6 +1234,38 @@ mqtts_tcptran_ep_close(void *arg)
 
 	nni_mtx_unlock(&ep->mtx);
 }
+
+#ifdef NNG_TEST_LIB
+// Attach a controlled byte stream to an unstarted dialer for I/O tests.
+void *
+nni_mqtts_tcptran_test_pipe(void *arg, nng_stream *conn, uint8_t proto)
+{
+	mqtts_tcptran_ep   *ep = arg;
+	mqtts_tcptran_pipe *p;
+
+	if (mqtts_tcptran_pipe_alloc(&p) != 0) {
+		return (NULL);
+	}
+	ep->refcnt++;
+	p->ep     = ep;
+	p->conn   = conn;
+	p->proto  = proto;
+	p->sndmax = UINT16_MAX;
+	return (p);
+}
+
+bool
+nni_mqtts_tcptran_test_has_pipe(void *arg, bool negotiating)
+{
+	mqtts_tcptran_ep *ep = arg;
+	bool             present;
+
+	nni_mtx_lock(&ep->mtx);
+	present = !nni_list_empty(negotiating ? &ep->negopipes : &ep->waitpipes);
+	nni_mtx_unlock(&ep->mtx);
+	return (present);
+}
+#endif
 
 // This parses off the optional source address that this transport
 // uses. The special handling of this URL format is quite honestly an
@@ -1453,7 +1400,7 @@ mqtts_tcptran_dial_cb(void *arg)
 	nng_stream *        conn;
 
 	if ((rv = nni_aio_result(aio)) != 0) {
-		log_warn("aio result %s", nng_strerror(rv));
+		log_info("aio result %s", nng_strerror(rv));
 		goto error;
 	}
 
@@ -1647,140 +1594,93 @@ mqtts_tcptran_ep_cancel(nni_aio *aio, void *arg, int rv)
 	nni_mtx_unlock(&ep->mtx);
 }
 
-static void
-nng_dialer_reload_tls(conf_bridge_node *node, nni_dialer *ndialer)
+#ifdef NNG_HAVE_MQTT_BROKER
+// A TLS reconnect may race an HTTP read of the live bridge configuration.
+// Never free or modify its credential buffers while refreshing files.
+static int
+mqtts_load_tls_file(const conf_tls *tls, const char *path, char **buf)
 {
-	int             rv;
-	int             len;
-	nng_tls_config *cfg = NULL;
-	conf_tls       *tls = &node->tls;
-
-	if (node == NULL)
-		return;
-	nng_free(tls->key, sizeof(tls->key));
-	if (tls->keyfile) {
-		if (tls->cert_encrypted == false) {
-			len = file_load_data(tls->keyfile, (void **) &tls->key);
-			if (len == 0)
-				log_error("Read keyfile %s failed!", tls->keyfile);
-		} else {
+	if (path == NULL || path[0] == '\0') {
+		return (0);
+	}
+	if (!tls->cert_encrypted) {
+		return (file_load_data(path, (void **) buf) ? 0 : NNG_ECRYPTO);
+	}
 #ifdef SUPP_PARQUET
-			len = file_load_aes_decrypt(tls->keyfile,
-			    (void **) &tls->key, tls->encrypted_key.buf,
-			    tls->encrypted_key.length, tls->encrypt_method);
-			if (len == 0)
-				log_error("Read encrypted keyfile %s failed!", tls->keyfile);
+	return (file_load_aes_decrypt(path, (void **) buf, tls->encrypted_key.buf,
+	            tls->encrypted_key.length, tls->encrypt_method)
+	        ? 0 : NNG_ECRYPTO);
 #else
-			log_error("Recompile with Parquet enabled!");
+	return (NNG_ENOTSUP);
 #endif
-		}
-	} else {
-		log_warn("keyfile %s is null!", tls->keyfile);
-	}
-
-	nng_free(tls->cert, sizeof(tls->cert));
-	if (tls->certfile) {
-		if (tls->cert_encrypted == false) {
-			len = file_load_data(tls->certfile, (void **) &tls->cert);
-			if (len == 0)
-				log_error("Read certfile %s failed!", tls->certfile);
-		} else {
-#ifdef SUPP_PARQUET
-			len = file_load_aes_decrypt(tls->certfile,
-			    (void **) &tls->cert, tls->encrypted_key.buf,
-			    tls->encrypted_key.length, tls->encrypt_method);
-			if (len == 0)
-				log_error("Read encrypted certfile %s failed!", tls->certfile);
-#else
-			log_error("Recompile with Parquet enabled!");
-#endif
-		}
-	} else {
-		log_warn("certfile %s is null!", tls->certfile);
-	}
-
-	nng_free(tls->ca, sizeof(tls->ca));
-	if (tls->cafile) {
-		if (tls->cert_encrypted == false) {
-			len = file_load_data(tls->cafile, (void **) &tls->ca);
-			if (len == 0)
-				log_error("Read cafile %s failed!", tls->cafile);
-		} else {
-#ifdef SUPP_PARQUET
-			len = file_load_aes_decrypt(tls->cafile,
-			    (void **) &tls->ca, tls->encrypted_key.buf,
-			    tls->encrypted_key.length, tls->encrypt_method);
-			if (len == 0)
-				log_error("Read encrypted cafile %s failed!", tls->cafile);
-#else
-			log_error("Recompile with Parquet enabled!");
-#endif
-		}
-	} else {
-		log_error("cafile %s is null!", tls->cafile);
-	}
-
-	if (ndialer != NULL) {
-		nni_dialer_hold(ndialer);
-		rv = nni_dialer_getopt(
-		    ndialer, NNG_OPT_TLS_CONFIG, &cfg, NULL, NNI_TYPE_POINTER);
-		nni_dialer_rele(ndialer);
-	}
-	if (cfg != NULL)
-		nng_tls_config_free(cfg);
-	if ((rv = nng_tls_config_alloc(&cfg, NNG_TLS_MODE_CLIENT)) != 0) {
-		log_error("alloc tls config failed!");
-		return;
-	}
-
-	nng_tls_auth_mode auth_mode = tls->verify_peer
-	    ? NNG_TLS_AUTH_MODE_REQUIRED
-	    : NNG_TLS_AUTH_MODE_NONE;
-
-	if ((rv = nng_tls_config_auth_mode(cfg, auth_mode)) != 0) {
-		log_error("failed to set auth mode");
-		nng_tls_config_free(cfg);
-		return;
-	}
-
-	if (node->tls.cert != NULL && node->tls.key != NULL) {
-		if ((rv = nng_tls_config_own_cert(cfg, node->tls.cert,
-		         node->tls.key, node->tls.key_password)) != 0) {
-			log_error("restart tls config failed!");
-		}
-	}
-#if defined(ENABLE_ANDROID_KEYSTORE2)
-	// 将 Keystore2 参数传入 TLS 引擎
-	// conf_tls 字段已初始化为宏默认值，配置文件中的值会覆盖
-	keystore2_engine_set_config(
-		node->tls.keystore_alias,
-		node->tls.keystore_namespace,
-		node->tls.keystore_digest_none);
-	// Keystore2 路径：即使 cafile 为空也要调用 ca_chain，
-	// open_config_ca_chain 会从 Keystore2 certificateChain 构建信任锚
-	if ((rv = nng_tls_config_ca_chain(cfg, node->tls.ca, NULL)) != 0) {
-		log_error("ca_chain failed (rv=%d): no trust anchors available, "
-		          "server verification will fail", rv);
-	}
-#else
-	if (node->tls.ca != NULL) {
-		if ((rv = nng_tls_config_ca_chain(cfg, node->tls.ca, NULL)) != 0) {
-			log_error("restart tls config failed!");
-		}
-	}
-#endif
-	if (node->tls.sni != NULL) {
-		nng_tls_config_server_name(cfg, node->tls.sni);
-	}
-
-	if (ndialer != NULL) {
-		nni_dialer_hold(ndialer);
-		rv = nni_dialer_setopt(
-		    ndialer, NNG_OPT_TLS_CONFIG, &cfg, sizeof(cfg), NNI_TYPE_POINTER);
-		nni_dialer_rele(ndialer);
-	}
-	nng_tls_config_free(cfg);
 }
+
+// Called under ep->mtx. Install only a complete, validated configuration.
+static int
+mqtts_dialer_reload_tls(mqtts_tcptran_ep *ep)
+{
+	const conf_tls *tls;
+	nng_tls_config *cfg = NULL;
+	char *key = NULL, *cert = NULL, *ca = NULL;
+	const char *sni;
+	int rv;
+
+	if (ep->bridge_conf == NULL) {
+		return (0);
+	}
+	tls = &ep->bridge_conf->tls;
+#if defined(ENABLE_ANDROID_KEYSTORE2)
+	// The engine loads the certificate during nng_tls_config_alloc().
+	keystore2_engine_set_config(tls->keystore_alias,
+	    tls->keystore_namespace, tls->keystore_digest_none);
+#else
+	if ((rv = mqtts_load_tls_file(tls, tls->keyfile, &key)) != 0 ||
+	    (rv = mqtts_load_tls_file(tls, tls->certfile, &cert)) != 0) {
+		goto done;
+	}
+#endif
+	if ((rv = mqtts_load_tls_file(tls, tls->cafile, &ca)) != 0 ||
+	    (rv = nng_tls_config_alloc(&cfg, NNG_TLS_MODE_CLIENT)) != 0 ||
+	    (rv = nng_tls_config_auth_mode(cfg, tls->verify_peer
+	            ? NNG_TLS_AUTH_MODE_REQUIRED : NNG_TLS_AUTH_MODE_NONE)) != 0) {
+		goto done;
+	}
+
+#if !defined(ENABLE_ANDROID_KEYSTORE2)
+	const char *certificate = cert != NULL ? cert : tls->cert;
+	const char *private_key = key != NULL ? key : tls->key;
+	if (certificate != NULL && private_key != NULL &&
+	    (rv = nng_tls_config_own_cert(cfg, certificate, private_key,
+	         tls->key_password)) != 0) {
+		goto done;
+	}
+#endif
+	const char *anchors = ca != NULL ? ca : tls->ca;
+#if !defined(ENABLE_ANDROID_KEYSTORE2)
+	if (anchors != NULL)
+#endif
+	{
+		// Keystore2 can populate the trust store from certificateChain.
+		if ((rv = nng_tls_config_ca_chain(cfg, anchors, NULL)) != 0) {
+			goto done;
+		}
+	}
+	sni = tls->sni != NULL && tls->sni[0] != '\0'
+	    ? tls->sni : ep->url->u_hostname;
+	if ((rv = nng_tls_config_server_name(cfg, sni)) == 0) {
+		rv = nng_stream_dialer_set_ptr(ep->dialer, NNG_OPT_TLS_CONFIG, cfg);
+	}
+
+done:
+	if (cfg != NULL) {
+		nng_tls_config_free(cfg);
+	}
+	nng_free(key, 0);
+	nng_free(cert, 0);
+	nng_free(ca, 0);
+	return (rv);
+}
+#endif
 
 static void
 mqtts_tcptran_ep_connect(void *arg, nni_aio *aio)
@@ -1788,15 +1688,7 @@ mqtts_tcptran_ep_connect(void *arg, nni_aio *aio)
 	mqtts_tcptran_ep *ep = arg;
 	int               rv;
 
-	if (ep->useraio != NULL) {
-		log_error("ep->useraio is not NULL 111");
-		// log_info("--------- useraio finished %p", aio);
-		// nni_aio_finish_error(aio, NNG_EBUSY);
-		return;
-	}
-
 	if (nni_aio_begin(aio) != 0) {
-		log_error("ep connect aio begin error");
 		return;
 	}
 	if (ep->closed) {
@@ -1816,26 +1708,28 @@ mqtts_tcptran_ep_connect(void *arg, nni_aio *aio)
 	nni_mtx_lock(&ep->mtx);
 	if (ep->closed) {
 		nni_mtx_unlock(&ep->mtx);
-		log_error("ep clsoed");
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 		return;
 	}
 	if (ep->useraio != NULL) {
 		nni_mtx_unlock(&ep->mtx);
-		log_error("ep->useraio is not NULL");
-		// log_info("--------- useraio finished %p", aio);
-		// nni_aio_finish_error(aio, NNG_EBUSY);
+		nni_aio_finish_error(aio, NNG_EBUSY);
 		return;
 	}
 	if ((rv = nni_aio_schedule(aio, mqtts_tcptran_ep_cancel, ep)) != 0) {
 		nni_mtx_unlock(&ep->mtx);
-		log_error("aio schedule failed");
 		nni_aio_finish_error(aio, rv);
 		return;
 	}
 	ep->useraio = aio;
 #ifdef NNG_HAVE_MQTT_BROKER
-	nng_dialer_reload_tls(ep->bridge_conf, ep->ndialer);
+	if ((rv = mqtts_dialer_reload_tls(ep)) != 0) {
+		ep->useraio = NULL;
+		nni_mtx_unlock(&ep->mtx);
+		log_error("Bridge TLS reload failed (%d)", rv);
+		nni_aio_finish_error(aio, rv);
+		return;
+	}
 #endif
 	nng_stream_dialer_dial(ep->dialer, ep->connaio);
 	nni_mtx_unlock(&ep->mtx);
@@ -2073,10 +1967,12 @@ static const nni_option mqtts_tcptran_ep_opts[] = {
 	    .o_get  = mqtts_tcptran_ep_get_connmsg,
 	    .o_set  = mqtts_tcptran_ep_set_connmsg,
 	},
+#ifdef NNG_HAVE_MQTT_BROKER
 	{
 	    .o_name = NNG_OPT_MQTT_TLS_BRIDGE_CONF,
 	    .o_set  = mqtts_tcptran_ep_set_conf,
 	},
+#endif
 	{
 	    .o_name = NNG_OPT_MQTT_RECONNECT_BACKOFF_MAX,
 	    .o_set  = mqtts_tcptran_ep_set_reconnect_backoff,

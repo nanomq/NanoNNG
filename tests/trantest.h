@@ -246,7 +246,8 @@ mqtt_trantest_init(trantest *tt, const char *addr)
 void
 mqtt_broker_trantest_init(trantest *tt, const char *addr)
 {
-	mqtt_trantest_set_address(tt->addr, addr);
+	// Use CTest's per-test port. The v3 and v5 brokers run in parallel.
+	trantest_next_address(tt->addr, addr);
 
 	So(nng_req_open(&tt->reqsock) == 0);
 
@@ -750,7 +751,8 @@ trantest_broker_start(trantest *tt, nng_listener listener)
 	// alloc and init nmq_conf
 	conf *nanomq_conf = NULL;
 	So((nanomq_conf = nng_zalloc(sizeof(conf))) != NULL);
-	conf_init(nanomq_conf);
+	conf_init_default(nanomq_conf);
+	So(conf_init_late(nanomq_conf) == 0);
 
 	// set sock.date and open sock.
 	tt->repsock.data = nanomq_conf;
@@ -767,7 +769,7 @@ trantest_broker_start(trantest *tt, nng_listener listener)
 	work->state  = INIT;
 	work->proto  = 0;
 	work->config = nanomq_conf;
-	work->code   = SUCCESS;
+	work->code   = NNG_MQTT_SUCCESS;
 }
 
 int
@@ -804,7 +806,7 @@ decode_sub_msg(nano_work *work)
 	if (MQTT_PROTOCOL_VERSION_v5 == proto_ver) {
 		sub_pkt->properties =
 		    decode_properties(msg, (uint32_t *)&vpos, &sub_pkt->prop_len, true);
-		if (check_properties(sub_pkt->properties, NULL) != SUCCESS) {
+		if (check_properties(sub_pkt->properties, NULL) != NNG_MQTT_SUCCESS) {
 			return PROTOCOL_ERROR;
 		}
 	}
@@ -994,7 +996,7 @@ decode_unsub_msg(nano_work *work)
 	if (MQTT_PROTOCOL_VERSION_v5 == proto_ver) {
 		unsub_pkt->properties =
 		    decode_properties(msg, &vpos, &unsub_pkt->prop_len, false);
-		if (check_properties(unsub_pkt->properties, NULL) != SUCCESS) {
+		if (check_properties(unsub_pkt->properties, NULL) != NNG_MQTT_SUCCESS) {
 			return PROTOCOL_ERROR;
 		}
 	}
@@ -1114,13 +1116,14 @@ void
 trantest_mqtt_broker_send_recv(trantest *tt)
 {
 	Convey("mqtt broker pub and sub", {
-		const char      *url   = "mqtt-tcp://127.0.0.1:1883";
+		char             url[NNG_MAXADDRLEN];
+		trantest_prev_address(url, "mqtt-tcp://127.0.0.1:");
 		uint8_t          qos   = 0; // TODO: test for qos 2;
 		const char      *topic = "Topic-nanomq-test";
 		const char      *data  = "ping";
 		nng_dialer       dialer;
 		nng_mqtt_client *client = NULL; // will be used in sub and pub.
-		nng_listener     listener;
+		nng_listener     listener = NNG_LISTENER_INITIALIZER;
 		nng_msg         *rmsg = NULL;
 		nng_msg         *msg  = NULL;
 		conn_param      *cp = NULL;
@@ -1140,10 +1143,11 @@ trantest_mqtt_broker_send_recv(trantest *tt)
 		So((client = nng_mqtt_client_alloc(tt->reqsock, &send_callback, true)) != NULL);
 
 		// server recv CONNECT msg.
-		nng_ctx_recv(work->ctx, work->aio);
-
-		nng_msleep(20);
-		So((rmsg = nng_aio_get_msg(work->aio)) != NULL);
+		// recv synchronously: it establishes a happens-before edge
+		// with the broker worker threads, unlike sleeping and
+		// peeking at work->aio (which cannot be waited on, since
+		// nano_ctx_send never finishes it)
+		So(nng_ctx_recvmsg(work->ctx, &rmsg, 0) == 0);
 
 		// we don't need conn_parm in trantest so we just free it.
 		So((cp = nng_msg_get_conn_param(rmsg)) != NULL);
@@ -1163,9 +1167,7 @@ trantest_mqtt_broker_send_recv(trantest *tt)
 
 		// client send sub & server send suback.
 		trantest_mqtt_sub_send(tt->reqsock, client, true);
-		nng_msleep(20);
-		nng_ctx_recv(work->ctx, work->aio);
-		So((rmsg = nng_aio_get_msg(work->aio)) != NULL);
+		So(nng_ctx_recvmsg(work->ctx, &rmsg, 0) == 0);
 		So(nng_msg_get_type(rmsg) == CMD_SUBSCRIBE);
 		// decode sub msg and encode suback msg.
 		So((work->sub_pkt = nng_alloc(sizeof(packet_subscribe))) != NULL);
@@ -1183,9 +1185,7 @@ trantest_mqtt_broker_send_recv(trantest *tt)
 
 		// client send pub msg & server send pub msg.
 		trantest_mqtt_pub(tt->reqsock, false);
-		nng_msleep(20);
-		nng_ctx_recv(work->ctx, work->aio);
-		So((rmsg = nng_aio_get_msg(work->aio)) != NULL);
+		So(nng_ctx_recvmsg(work->ctx, &rmsg, 0) == 0);
 		So(nng_msg_get_type(rmsg) == CMD_PUBLISH);
 		nng_aio_set_msg(work->aio, rmsg);
 		nng_aio_set_prov_data(work->aio, &pipe.id);
@@ -1196,9 +1196,7 @@ trantest_mqtt_broker_send_recv(trantest *tt)
 
 		// client send unsub msg and server recv unsub msg.
 		trantest_mqtt_unsub_send(tt->reqsock, client, true);
-		nng_msleep(20);
-		nng_ctx_recv(work->ctx, work->aio);
-		So((rmsg = nng_aio_get_msg(work->aio)) != NULL);
+		So(nng_ctx_recvmsg(work->ctx, &rmsg, 0) == 0);
 		So(nng_msg_get_type(rmsg) == CMD_UNSUBSCRIBE);
 		So((work->unsub_pkt = nng_alloc(sizeof(packet_unsubscribe))) != NULL);
 		work->msg = rmsg;
@@ -1226,13 +1224,14 @@ void
 trantest_mqttv5_broker_send_recv(trantest *tt)
 {
 	Convey("mqttv5 broker pub and sub", {
-		const char      *url   = "mqtt-tcp://127.0.0.1:1883";
+		char             url[NNG_MAXADDRLEN];
+		trantest_prev_address(url, "mqtt-tcp://127.0.0.1:");
 		uint8_t          qos   = 0; // TODO: test for qos 2;
 		const char      *topic = "Topic-nanomq-test";
 		const char      *data  = "ping";
 		nng_dialer       dialer;
 		nng_mqtt_client *client = NULL; // will be used in sub and pub.
-		nng_listener     listener;
+		nng_listener     listener = NNG_LISTENER_INITIALIZER;
 		nng_msg         *rmsg = NULL;
 		nng_msg         *msg  = NULL;
 		conn_param      *cp = NULL;
@@ -1252,11 +1251,11 @@ trantest_mqttv5_broker_send_recv(trantest *tt)
 		So((client = nng_mqtt_client_alloc(tt->reqsock, &send_callback, true)) != NULL);
 
 		// server recv CONNECT msg.
-		nng_ctx_recv(work->ctx, work->aio);
-
-		// recv aio may be slightly behind.
-		nng_msleep(20);
-		So((rmsg = nng_aio_get_msg(work->aio)) != NULL);
+		// recv synchronously: it establishes a happens-before edge
+		// with the broker worker threads, unlike sleeping and
+		// peeking at work->aio (which cannot be waited on, since
+		// nano_ctx_send never finishes it)
+		So(nng_ctx_recvmsg(work->ctx, &rmsg, 0) == 0);
 
 		// we don't need conn_parm in trantest so we just free it.
 		So((cp = nng_msg_get_conn_param(rmsg)) != NULL);
@@ -1276,9 +1275,7 @@ trantest_mqttv5_broker_send_recv(trantest *tt)
 
 		// client send sub & server send suback.
 		trantest_mqtt_sub_send(tt->reqsock, client, true);
-		nng_msleep(20);
-		nng_ctx_recv(work->ctx, work->aio);
-		So((rmsg = nng_aio_get_msg(work->aio)) != NULL);
+		So(nng_ctx_recvmsg(work->ctx, &rmsg, 0) == 0);
 		So(nng_msg_get_type(rmsg) == CMD_SUBSCRIBE);
 		// decode sub msg and encode suback msg.
 		So((work->sub_pkt = nng_alloc(sizeof(packet_subscribe))) != NULL);
@@ -1296,9 +1293,7 @@ trantest_mqttv5_broker_send_recv(trantest *tt)
 
 		// client send pub msg & server send pub msg.
 		trantest_mqtt_pub(tt->reqsock, false);
-		nng_msleep(100);
-		nng_ctx_recv(work->ctx, work->aio);
-		So((rmsg = nng_aio_get_msg(work->aio)) != NULL);
+		So(nng_ctx_recvmsg(work->ctx, &rmsg, 0) == 0);
 		So(nng_msg_get_type(rmsg) == CMD_PUBLISH);
 		nng_msg_set_cmd_type(rmsg, CMD_PUBLISH_V5);
 		nng_aio_set_msg(work->aio, rmsg);
@@ -1310,9 +1305,7 @@ trantest_mqttv5_broker_send_recv(trantest *tt)
 
 		// client send unsub msg and server recv unsub msg.
 		trantest_mqtt_unsub_send(tt->reqsock, client, true);
-		nng_msleep(100);
-		nng_ctx_recv(work->ctx, work->aio);
-		So((rmsg = nng_aio_get_msg(work->aio)) != NULL);
+		So(nng_ctx_recvmsg(work->ctx, &rmsg, 0) == 0);
 		So(nng_msg_get_type(rmsg) == CMD_UNSUBSCRIBE);
 		So((work->unsub_pkt = nng_alloc(sizeof(packet_unsubscribe))) != NULL);
 		work->msg = rmsg;

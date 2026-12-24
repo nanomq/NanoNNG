@@ -30,7 +30,7 @@
 
 #ifndef _WIN32
 static void
-uds_test_roundtrip(const char *path, int perms, mode_t expected_mode)
+uds_test_roundtrip(const char *path, int perms, mode_t expected_mode, uint8_t ver)
 {
 	char         broker_url[256];
 	char         client_url[256];
@@ -55,7 +55,8 @@ uds_test_roundtrip(const char *path, int perms, mode_t expected_mode)
 	const char  *payload = "hello-uds";
 
 	So(cfg != NULL);
-	conf_init(cfg);
+	conf_init_default(cfg);
+	So(conf_init_late(cfg) == 0);
 	dbtree_create(&db);
 	dbhash_init_cached_table();
 	dbhash_init_pipe_table();
@@ -84,13 +85,16 @@ uds_test_roundtrip(const char *path, int perms, mode_t expected_mode)
 	So((st.st_mode & 0777) == expected_mode);
 
 	// Start non-blocking client dial over mqtt-uds://.
-	So(nng_mqtt_client_open(&csock) == 0);
+	if (ver == MQTT_PROTOCOL_VERSION_v5) {
+		So(nng_mqttv5_client_open(&csock) == 0);
+	} else {
+		So(nng_mqtt_client_open(&csock) == 0);
+	}
 	So(nng_socket_set_ms(csock, NNG_OPT_RECVTIMEO, 2000) == 0);
 	So(nng_dialer_create(&d, csock, client_url) == 0);
 	So(nng_mqtt_msg_alloc(&connmsg, 0) == 0);
 	nng_mqtt_msg_set_packet_type(connmsg, NNG_MQTT_CONNECT);
-	nng_mqtt_msg_set_connect_proto_version(
-	    connmsg, MQTT_PROTOCOL_VERSION_v311);
+	nng_mqtt_msg_set_connect_proto_version(connmsg, ver);
 	nng_mqtt_msg_set_connect_keep_alive(connmsg, 60);
 	nng_mqtt_msg_set_connect_clean_session(connmsg, true);
 	nng_mqtt_msg_set_connect_client_id(connmsg, "uds-test-cli");
@@ -99,21 +103,29 @@ uds_test_roundtrip(const char *path, int perms, mode_t expected_mode)
 
 	// Broker receives CONNECT and verifies UDS remote address is "uds".
 	nng_ctx_recv(bctx, aio);
-	nng_msleep(50);
+	nng_aio_wait(aio);
+	So(nng_aio_result(aio) == 0);
 	rcvmsg = nng_aio_get_msg(aio);
 	So(rcvmsg != NULL);
 	cp = nng_msg_get_conn_param(rcvmsg);
 	So(cp != NULL);
+	So(conn_param_get_protover(cp) == ver);
 	So(strcmp((const char *) conn_param_get_ip_addr_v4(cp), "uds") == 0);
 
-	// Broker replies CONNACK back to client (nano_ctx_send does not finish aio).
+	// REST enumerates the same UDS session through the broker snapshot.
 	pipe = nng_msg_get_pipe(rcvmsg);
+	nng_mqtt_pipe_snapshot snapshot = { 0 };
+	size_t                 size = sizeof(snapshot);
+	So(nng_socket_get(bsock, NMQ_OPT_MQTT_PIPE_SNAPSHOT, &snapshot, &size) == 0);
+	So(snapshot.count == 1 && snapshot.ids[0] == pipe.id);
+	nng_mqtt_pipe_snapshot_free(&snapshot);
+
+	// The broker send hands the message to the transport synchronously.
 	nng_aio_set_msg(aio, rcvmsg);
 	nng_aio_set_prov_data(aio, &pipe.id);
 	nng_ctx_send(bctx, aio);
-	nni_aio_finish(aio, 0, 0);
+	So(nng_aio_get_msg(aio) == NULL);
 	conn_param_free(cp);
-	nng_msleep(50);
 
 	// Client receives CONNACK.
 	So(nng_recvmsg(csock, &cmsg, 0) == 0);
@@ -131,26 +143,25 @@ uds_test_roundtrip(const char *path, int perms, mode_t expected_mode)
 	    pubmsg, (uint8_t *) payload, (uint32_t) strlen(payload));
 	So(nng_sendmsg(csock, pubmsg, 0) == 0);
 
-	nng_msleep(50);
 	nng_ctx_recv(bctx, aio);
-	nng_msleep(50);
+	nng_aio_wait(aio);
+	So(nng_aio_result(aio) == 0);
 	rcvmsg = nng_aio_get_msg(aio);
 	So(rcvmsg != NULL);
 	So(nng_msg_get_type(rcvmsg) == CMD_PUBLISH);
+	So(nng_msg_get_conn_param(rcvmsg) == cp);
+	conn_param_free(cp);
 	nng_msg_free(rcvmsg);
 
-	// Clean shutdown (mirror trantest.h ordering so no UAF/leaks under ASAN).
-	So(nng_close(bsock) == 0);
-	nng_ctx_close(bctx);
+	// Undelivered disconnect notifications belong to the broker.
+	So(nng_ctx_close(bctx) == 0);
 	nng_aio_free(aio);
+	So(nng_close(bsock) == 0);
 	if (rcp != NULL) {
 		conn_param_free(rcp);
 	}
 	nng_msg_free(cmsg);
-	conn_param_free(cp);
-	conn_param_free(cp);
 	So(nng_close(csock) == 0);
-	nng_msleep(50);
 	(void) unlink(path);
 	dbtree_destory(db);
 }
@@ -203,13 +214,19 @@ TestMain("Broker-MQTT-UDS Transport", {
 		char path[128];
 		snprintf(path, sizeof(path), "/tmp/nng_mqtt_uds_666_%d.sock",
 		    (int) getpid());
-		uds_test_roundtrip(path, 0666, 0666);
+		uds_test_roundtrip(path, 0666, 0666, MQTT_PROTOCOL_VERSION_v311);
 	});
 	Convey("nmq-uds and mqtt-uds round-trip with perms 0660", {
 		char path[128];
 		snprintf(path, sizeof(path), "/tmp/nng_mqtt_uds_660_%d.sock",
 		    (int) getpid());
-		uds_test_roundtrip(path, 0660, 0660);
+		uds_test_roundtrip(path, 0660, 0660, MQTT_PROTOCOL_VERSION_v311);
+	});
+	Convey("MQTT 5 UDS round-trip with perms 0660", {
+		char path[128];
+		snprintf(path, sizeof(path), "/tmp/nng_mqtt5_uds_660_%d.sock",
+		    (int) getpid());
+		uds_test_roundtrip(path, 0660, 0660, MQTT_PROTOCOL_VERSION_v5);
 	});
 	Convey("pair0 exchange UDS listener with perms 0666 and recvmaxsz", {
 		char path[128];

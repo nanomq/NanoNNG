@@ -106,6 +106,7 @@ typedef struct {
 	nni_mtx            lk; // protects the config
 } tls_dialer;
 
+/** Closes the underlying TCP dialer. */
 static void
 tls_dialer_close(void *arg)
 {
@@ -113,6 +114,7 @@ tls_dialer_close(void *arg)
 	nng_stream_dialer_close(d->d);
 }
 
+/** Releases a TLS dialer with its TCP dialer, TLS configuration and lock. */
 static void
 tls_dialer_free(void *arg)
 {
@@ -125,29 +127,33 @@ tls_dialer_free(void *arg)
 	}
 }
 
-// For dialing, we need to have our own completion callback, instead of
-// the user's completion callback.
-
+/** Completes TCP connect/accept, queuing failed TLS connection cleanup before
+ * notifying the user's AIO. */
 static void
 tls_conn_cb(void *arg)
 {
 	tls_conn *  conn = arg;
 	nng_stream *tcp;
+	nni_aio *   uaio;
 	int         rv;
 
 	if ((rv = nni_aio_result(&conn->conn_aio)) != 0) {
-		log_warn("tls tcp layer connect failed %d", rv);
-		nni_aio_finish_error(conn->user_aio, rv);
+		// Free before finishing, so the reap is queued before
+		// anyone waiting on the user aio can go on to nng_fini.
+		uaio = conn->user_aio;
 		nng_stream_free(&conn->stream);
+		nni_aio_finish_error(uaio, rv);
 		return;
 	}
-	log_warn("tls tcp layer is connected");
 
 	tcp = nni_aio_get_output(&conn->conn_aio, 0);
 
 	if ((rv = tls_start(conn, tcp)) != 0) {
-		nni_aio_finish_error(conn->user_aio, rv);
+		// Free before finishing, so the reap is queued before
+		// anyone waiting on the user aio can go on to nng_fini.
+		uaio = conn->user_aio;
 		nng_stream_free(&conn->stream);
+		nni_aio_finish_error(uaio, rv);
 		return;
 	}
 
@@ -169,13 +175,14 @@ tls_conn_cancel(nni_aio *aio, void *arg, int rv)
 	nni_aio_abort(&conn->conn_aio, rv);
 }
 
+/** Starts a TLS dial on the user's AIO, queuing connection cleanup before
+ * failing it when the AIO can no longer be scheduled. */
 static void
 tls_dialer_dial(void *arg, nng_aio *aio)
 {
 	tls_dialer *d = arg;
 	int         rv;
 	tls_conn *  conn;
-	log_warn("tls tcp dialer is running");
 
 	if (nni_aio_begin(aio) != 0) {
 		return;
@@ -187,12 +194,13 @@ tls_dialer_dial(void *arg, nng_aio *aio)
 	conn->is_dialer = true;
 
 	if ((rv = nni_aio_schedule(aio, tls_conn_cancel, conn)) != 0) {
-		nni_aio_finish_error(aio, rv);
+		// Free before finishing, so the reap is queued before
+		// anyone waiting on the user aio can go on to nng_fini.
 		tls_free(conn);
+		nni_aio_finish_error(aio, rv);
 		return;
 	}
 
-	log_warn("tls tcp dialer is started");
 	nng_stream_dialer_dial(d->d, &conn->conn_aio);
 }
 
@@ -446,6 +454,8 @@ tls_listener_listen(void *arg)
 	return (nng_stream_listener_listen(l->l));
 }
 
+/** Starts a TLS accept on the user's AIO, queuing connection cleanup before
+ * failing it when the AIO can no longer be scheduled. */
 static void
 tls_listener_accept(void *arg, nng_aio *aio)
 {
@@ -463,8 +473,10 @@ tls_listener_accept(void *arg, nng_aio *aio)
 	conn->is_dialer = false;
 
 	if ((rv = nni_aio_schedule(aio, tls_conn_cancel, conn)) != 0) {
-		nni_aio_finish_error(aio, rv);
+		// Free before finishing, so the reap is queued before
+		// anyone waiting on the user aio can go on to nng_fini.
 		tls_free(conn);
+		nni_aio_finish_error(aio, rv);
 		return;
 	}
 
@@ -676,9 +688,14 @@ tls_cancel(nni_aio *aio, void *arg, int rv)
 {
 	tls_conn *conn = arg;
 	nni_mtx_lock(&conn->lock);
-	if (aio == nni_list_first(&conn->recv_queue)) {
+	if ((aio == nni_list_first(&conn->recv_queue)) ||
+	    (aio == nni_list_first(&conn->send_queue))) {
+		// The engine may hold partial TLS state for the head
+		// operation, so the connection cannot continue without it.
+		// A stalled handshake can be waiting on the opposite TCP
+		// direction, so abort both; the failing one then fails the
+		// connection and every queued operation with it.
 		nni_aio_abort(&conn->tcp_recv, rv);
-	} else if (aio == nni_list_first(&conn->send_queue)) {
 		nni_aio_abort(&conn->tcp_send, rv);
 	} else if (nni_aio_list_active(aio)) {
 		nni_aio_list_remove(aio);

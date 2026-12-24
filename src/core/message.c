@@ -1,5 +1,5 @@
 //
-// Copyright 2024 Staysail Systems, Inc. <info@staysail.tech>
+// Copyright 2026 Staysail Systems, Inc. <info@staysail.tech>
 // Copyright 2018 Capitar IT Group BV <info@capitar.com>
 //
 // This software is supplied under the terms of the MIT License, a
@@ -404,6 +404,11 @@ nni_msg_alloc(nni_msg **mp, size_t sz)
 	nni_msg *m;
 	int      rv;
 
+	// Avoid overflows, and reserve the upper four bits
+	// for use by SP stream transports.
+	if (((uint64_t)sz > 0x0fffffffffffffffull) || (sz >= (SIZE_MAX - 32))) {
+		return (NNG_EMSGSIZE);
+	}
 	if ((m = NNI_ALLOC_STRUCT(m)) == NULL) {
 		return (NNG_ENOMEM);
 	}
@@ -475,6 +480,7 @@ void
 nni_msg_free(nni_msg *m)
 {
 	if ((m != NULL) && (nni_atomic_dec_nv(&m->m_refcnt) == 0)) {
+		// struct nni_msg_opt *mo;
 		nni_chunk_free(&m->m_body);
 
 		if (m->m_proto_ops != NULL &&
@@ -748,6 +754,12 @@ nni_msg_set_proto_data(nng_msg *m, nni_proto_msg_ops *ops, void *data)
 	m->m_proto_data = data;
 }
 
+const nni_proto_msg_ops *
+nni_msg_get_proto_ops(const nng_msg *m)
+{
+	return (m->m_proto_ops);
+}
+
 void *
 nni_msg_get_proto_data(nng_msg *m)
 {
@@ -792,19 +804,23 @@ uint16_t
 nni_msg_get_pub_pid(nni_msg *m)
 {
 	uint16_t pid;
-	uint8_t *pos;
 	uint16_t len;
+	uint8_t *pos;
+	size_t   msg_len = nni_msg_len(m);
+
+	if (msg_len < 2) {
+		return 0;
+	}
 
 	pos = nni_msg_body(m);
 	NNI_GET16(pos, len);
 
-	// Prevent out-of-bounds read if the packet is malformed
-	if (len > nni_msg_len(m) - 2)
+	if (msg_len < (size_t)len + 4) {
 		return 0;
-	else {
-		NNI_GET16(pos + len + 2, pid);
-		return pid;
 	}
+
+	NNI_GET16(pos + len + 2, pid);
+	return pid;
 }
 
 /**
@@ -814,7 +830,7 @@ nni_msg_get_pub_pid(nni_msg *m)
  * @return uint8_t
  */
 char *
-nni_msg_get_pub_topic(nni_msg *m, int *topic_len)
+nni_msg_get_pub_topic(nni_msg *m, uint16_t *topic_len)
 {
 	uint8_t *pos;
 	uint16_t len;

@@ -1,5 +1,7 @@
 //
 // Copyright 2021 NanoMQ Team, Inc. <jaylin@emqx.io> //
+// Copyright 2026 Liebherr-Digital Development Center (LDC) <peter.bestler@liebherr.de>
+// Copyright 2026 Wolfgang Petroschka <wp@seadex.de>
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
 // file was obtained (LICENSE.txt).  A copy of the license may also be
@@ -21,7 +23,9 @@
 #include "nng/protocol/mqtt/mqtt_parser.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 
 static void conf_bridge_parse(conf *nanomq_conf, const char *path);
 static void conf_aws_bridge_parse(conf *nanomq_conf, const char *path);
@@ -414,6 +418,21 @@ conf_tls_parse(
 
 
 
+// Reject invalid work counts before the broker allocates any sender slots.
+static uint64_t
+conf_count_parse(const char *value)
+{
+	char *end;
+	errno = 0;
+	unsigned long long count = strtoull(value, &end, 10);
+	if (value[0] == '-' || end == value || *end != '\0' ||
+	    errno == ERANGE || count > INT_MAX) {
+		log_error("invalid non-negative integer in configuration");
+		return UINT64_MAX;
+	}
+	return count;
+}
+
 static void
 conf_basic_parse(conf *config, const char *path)
 {
@@ -456,9 +475,9 @@ conf_basic_parse(conf *config, const char *path)
 			nng_strfree(value);
 		} else if ((value = get_conf_value(line, sz, "parallel")) !=
 		    NULL) {
-			n = atoi(value);
-			if (n > 0)
-				config->parallel = n;
+			uint64_t count = conf_count_parse(value);
+			if (count > 0)
+				config->parallel = (uint32_t) count;
 			nng_strfree(value);
 		} else if ((value = get_conf_value(
 		                line, sz, "property_size")) != NULL) {
@@ -669,13 +688,13 @@ conf_set_threads(conf *nanomq_conf)
 {
 	nng_init_set_parameter(NNG_INIT_NUM_RESOLVER_THREADS, 1);
 	// taskq and max_taskq
-	if (nanomq_conf->num_taskq_thread) {
+	if (nanomq_conf->num_taskq_thread > 0) {
 		nng_init_set_parameter(
 		    NNG_INIT_NUM_TASK_THREADS, nanomq_conf->num_taskq_thread);
 		nng_init_set_parameter(NNG_INIT_NUM_EXPIRE_THREADS,
 		    nanomq_conf->num_taskq_thread);
 	}
-	if (nanomq_conf->max_taskq_thread) {
+	if (nanomq_conf->max_taskq_thread > 0) {
 		nng_init_set_parameter(
 		    NNG_INIT_MAX_TASK_THREADS, nanomq_conf->max_taskq_thread);
 		nng_init_set_parameter(NNG_INIT_MAX_EXPIRE_THREADS,
@@ -703,7 +722,6 @@ conf_parse(conf *nanomq_conf)
 
 	conf *config = nanomq_conf;
 	conf_basic_parse(config, conf_path);
-	conf_set_threads(config);
 #ifdef ACL_SUPP
 	conf_acl_parse(&config->acl, conf_path);
 #endif
@@ -723,6 +741,11 @@ conf_parse(conf *nanomq_conf)
 	conf_auth_parse(&config->auths, conf_path);
 	conf_auth_http_parse(&config->auth_http, conf_path);
 
+	// Legacy callers may parse additional resources after conf_init().
+	if (config->auth_http.acl_cache_mtx != NULL &&
+	    conf_init_late(config) != 0) {
+		log_error("Failed to initialize parsed configuration resources");
+	}
 	log_clear_callback();
 
 }
@@ -942,14 +965,15 @@ conf_sqlite_init(conf_sqlite *sqlite)
 static void
 conf_rule_init(conf_rule *rule_en)
 {
-	rule_en->option = 0;
-	rule_en->rules  = NULL;
+	rule_en->option     = 0;
+	rule_en->rules      = NULL;
+	rule_en->rule_mutex = NULL;
 	memset(rule_en->rdb, 0, sizeof(void *) * 5);
 }
 #endif
 
-void
-conf_http_server_init(conf_http_server *http, uint16_t port)
+static void
+conf_http_server_defaults(conf_http_server *http, uint16_t port)
 {
 	http->enable              = false;
 	http->port                = port;
@@ -968,15 +992,24 @@ conf_http_server_init(conf_http_server *http, uint16_t port)
 	http->jwt.public_key      = NULL;
 	http->jwt.private_keyfile = NULL;
 	http->jwt.public_keyfile  = NULL;
-	if (0 != nng_mtx_alloc(&http->mtx)) {
-		log_error("failed to alloc mtx for http server");
-	}
+	http->mtx = NULL;
 	conf_tls_init(&http->tls);
 }
 
 void
+conf_http_server_init(conf_http_server *http, uint16_t port)
+{
+	conf_http_server_defaults(http, port);
+	if (nng_mtx_alloc(&http->mtx) != 0) {
+		log_error("Failed to allocate mutex for http_server config");
+	}
+}
+
+
+void
 conf_http_server_destroy(conf_http_server *http)
 {
+	nng_strfree(http->ip_addr);
 	nng_strfree(http->uds_url);
 	nng_strfree(http->username);
 	nng_strfree(http->password);
@@ -1006,8 +1039,50 @@ conf_http_server_destroy(conf_http_server *http)
 	}
 }
 
+static bool
+conf_http_cred_match(const char *username, const char *password,
+    const char *userpass, size_t len)
+{
+	size_t ulen;
+	size_t plen;
+
+	if (username == NULL || password == NULL || userpass == NULL) {
+		return false;
+	}
+	ulen = strlen(username);
+	plen = strlen(password);
+	if (ulen + plen + 1 != len) {
+		return false;
+	}
+	if (memcmp(userpass, username, ulen) != 0) {
+		return false;
+	}
+	if (userpass[ulen] != ':') {
+		return false;
+	}
+	return memcmp(userpass + ulen + 1, password, plen) == 0;
+}
+
+bool
+conf_http_server_cred_check(
+    conf_http_server *http, const char *userpass, size_t len)
+{
+	if (http == NULL || userpass == NULL || http->mtx == NULL) {
+		return false;
+	}
+	nng_mtx_lock(http->mtx);
+	bool ok = conf_http_cred_match(http->username, http->password, userpass, len);
+	for (size_t i = 0; !ok && i < cvector_size(http->usernames) &&
+	     i < cvector_size(http->passwords); ++i) {
+		ok = conf_http_cred_match(http->usernames[i], http->passwords[i],
+		    userpass, len);
+	}
+	nng_mtx_unlock(http->mtx);
+	return ok;
+}
+
 void
-conf_init(conf *nanomq_conf)
+conf_init_default(conf *nanomq_conf)
 {
 	nanomq_conf->vin              = NULL;
 	nanomq_conf->hook_ipc_url     = NULL;
@@ -1028,8 +1103,8 @@ conf_init(conf *nanomq_conf)
 
 	int ncpu = nni_plat_ncpu();
 
-	nanomq_conf->num_taskq_thread = ncpu * 2;
-	nanomq_conf->max_taskq_thread = ncpu * 2;
+	nanomq_conf->num_taskq_thread = 0; // Use NNG's compiled defaults.
+	nanomq_conf->max_taskq_thread = 0;
 	nanomq_conf->parallel         = ncpu * 2;
 
 	nanomq_conf->property_size = sizeof(uint8_t) * 32;
@@ -1064,7 +1139,7 @@ conf_init(conf *nanomq_conf)
 	conf_sqlite_init(&nanomq_conf->sqlite);
 	conf_tls_init(&nanomq_conf->tls);
 
-	conf_http_server_init(&nanomq_conf->http_server, 8081);
+	conf_http_server_defaults(&nanomq_conf->http_server, 8081);
 
 	nanomq_conf->websocket.enable     = false;
 	nanomq_conf->websocket.tls_enable = false;
@@ -1111,15 +1186,85 @@ conf_init(conf *nanomq_conf)
 	nanomq_conf->auth_http.cache_ttl           = 0;
 	nanomq_conf->auth_http.acl_cache_map       = NULL;
 	nanomq_conf->auth_http.acl_cache_mtx       = NULL;
-	nng_mtx_alloc(&nanomq_conf->auth_http.acl_cache_mtx);
 	nanomq_conf->auth_http.acl_cache_reset_aio = NULL;
+	nanomq_conf->batch_resend = false;
 	nanomq_conf->ext_qos_db                    = NULL;
 	conf_preset_sessions_init(&nanomq_conf->pre_sessions);
 	conf_nng_proxy_init(&nanomq_conf->nng_proxy);
 
 	memset(nanomq_conf->exec_path, 0, 512);
 	memset(nanomq_conf->exec_fname, 0, 64);
-	nng_atomic_alloc(&nanomq_conf->lc);	// Marks current total connections
+	nanomq_conf->lc = NULL;
+}
+
+static int
+conf_ensure_mutex(nng_mtx **mtx)
+{
+	return (*mtx == NULL ? nng_mtx_alloc(mtx) : 0);
+}
+
+static int
+conf_bridge_init_mutexes(conf_bridge *bridge)
+{
+	for (size_t i = 0; i < bridge->count; i++) {
+		int rv = conf_ensure_mutex(&bridge->nodes[i]->mtx);
+		if (rv != 0) {
+			return (rv);
+		}
+	}
+	return (0);
+}
+
+static int
+conf_init_resources(conf *config)
+{
+	conf_auth_http *http = &config->auth_http;
+	conf_auth_http_req *requests[] = {
+		&http->auth_req, &http->super_req, &http->acl_req
+	};
+	int rv;
+
+	if ((rv = nni_init()) != 0 ||
+	    (config->lc == NULL && (rv = nng_atomic_alloc(&config->lc)) != 0) ||
+	    (rv = conf_ensure_mutex(&config->http_server.mtx)) != 0 ||
+	    (rv = conf_ensure_mutex(&config->auths.mtx)) != 0 ||
+	    (rv = conf_ensure_mutex(&http->acl_cache_mtx)) != 0) {
+		return (rv);
+	}
+	for (size_t i = 0; i < NNI_NUM_ELEMENTS(requests); i++) {
+		if (requests[i]->url != NULL &&
+		    (rv = conf_ensure_mutex(&requests[i]->mtx)) != 0) {
+			return (rv);
+		}
+	}
+	if ((rv = conf_bridge_init_mutexes(&config->bridge)) != 0 ||
+	    (rv = conf_bridge_init_mutexes(&config->aws_bridge)) != 0) {
+		return (rv);
+	}
+#ifdef SUPP_RULE_ENGINE
+	return (conf_ensure_mutex(&config->rule_eng.rule_mutex));
+#else
+	return (0);
+#endif
+}
+
+int
+conf_init_late(conf *config)
+{
+	if (config == NULL) {
+		return (NNG_EINVAL);
+	}
+	conf_set_threads(config);
+	return (conf_init_resources(config));
+}
+
+void
+conf_init(conf *config)
+{
+	conf_init_default(config);
+	if (conf_init_resources(config) != 0) {
+		log_error("Failed to initialize configuration resources");
+	}
 }
 
 static void
@@ -1660,7 +1805,7 @@ conf_auth_init(conf_auth *auth)
 	auth->count     = 0;
 	auth->usernames = NULL;
 	auth->passwords = NULL;
-	nng_mtx_alloc(&auth->mtx);
+	auth->mtx       = NULL;
 }
 
 static void
@@ -2513,7 +2658,6 @@ conf_rule_parse(conf_rule *rule, const char *path)
 		log_error("File %s open failed\n", path);
 		return;
 	}
-	nng_mtx_alloc(&(rule->rule_mutex));
 
 	char *value;
 	while (nano_getline(&line, &sz, fp) != -1) {
@@ -3412,6 +3556,7 @@ conf_bridge_node_init(conf_bridge_node *node)
 	node->will_retain  = false;
 
 	node->bridge_aio   = NULL;
+	node->bridge_aio_count = 0;
 	node->bridge_arg   = NULL;
 
 	node->sqlite       = NULL;
@@ -3525,7 +3670,6 @@ conf_bridge_node_parse_with_name(const char *path,const char *key_prefix, const 
 	}
 
 	conf_bridge_node *node = calloc(1, sizeof(conf_bridge_node));
-	nng_mtx_alloc(&node->mtx);
 	conf_bridge_node_init(node);
 	char * line         = NULL;
 	size_t sz           = 0;
@@ -3613,12 +3757,14 @@ conf_bridge_node_parse_with_name(const char *path,const char *key_prefix, const 
 			free(value);
 		} else if ((value = get_conf_value_with_prefix2(line, sz,
 		                key_prefix, name, ".parallel")) != NULL) {
-			node->parallel = atoi(value);
+			node->parallel = conf_count_parse(value);
 			free(value);
 		} else if ((value = get_conf_value_with_prefix2(line, sz,
 		                key_prefix, name, ".max_send_queue_len")) != NULL) {
-			node->max_send_queue_len = atoi(value);
-			nng_lmq_alloc(&node->ctx_msgs, node->max_send_queue_len);
+			uint64_t count = conf_count_parse(value);
+			if (count <= SIZE_MAX / sizeof(void *) / 2) {
+				node->max_send_queue_len = (size_t) count;
+			}
 			free(value);
 		} else if ((value = get_conf_value_with_prefix2(line, sz,
 		                key_prefix, name, ".resend_interval")) != NULL) {
@@ -3697,6 +3843,8 @@ conf_bridge_node_parse_with_name(const char *path,const char *key_prefix, const 
 		    node, path, key_prefix, name);
 	}
 
+	// Allocate once, even if the legacy config omits the queue length.
+	nng_lmq_alloc(&node->ctx_msgs, node->max_send_queue_len);
 	conf_bridge_node_parse_subs(node, path, key_prefix, name);
 	conf_bridge_node_parse_forwards(node, path, key_prefix, name);
 
@@ -4507,6 +4655,8 @@ get_size(const char *str, uint64_t *size)
 		} else {
 			return -1;
 		}
+	} else if (res == 1) {
+		num *= 1;
 	} else {
 		return -1;
 	}
@@ -4725,14 +4875,19 @@ conf_auth_http_req_parse(
 		log_error("File %s open failed", path);
 		return;
 	}
-	char * line = NULL;
-	size_t sz   = 0;
+	char * line   = NULL;
+	size_t sz     = 0;
+	int    enable = -1;
 
 	char *value;
 	while (nano_getline(&line, &sz, fp) != -1) {
 		if ((value = get_conf_value_with_prefix(
 		         line, sz, key_prefix, ".url")) != NULL) {
 			req->url = value;
+		} else if ((value = get_conf_value_with_prefix(
+		                line, sz, key_prefix, ".enable")) != NULL) {
+			enable = nni_strcasecmp(value, "true") == 0;
+			free(value);
 		} else if ((value = get_conf_value_with_prefix(
 		                line, sz, key_prefix, ".method")) != NULL) {
 			if (nni_strcasecmp(value, "POST") == 0 ||
@@ -4757,9 +4912,14 @@ conf_auth_http_req_parse(
 	}
 	fclose(fp);
 
+	if (req->method == NULL) {
+		req->method = nng_strdup("POST");
+	}
+	// a request with a url is active unless explicitly disabled
+	req->enable = enable == -1 ? req->url != NULL : enable == 1;
+
 	req->headers =
 	    conf_parse_http_headers(path, key_prefix, &req->header_count);
-	nng_mtx_alloc(&req->mtx);
 }
 
 static void
@@ -4936,7 +5096,9 @@ conf_parquet_destroy(conf_parquet *parquet)
 	if (parquet) {
 		nng_strfree(parquet->dir);
 		nng_strfree(parquet->file_name_prefix);
-
+		parquet->dir              = NULL;
+		parquet->name             = NULL;
+		parquet->file_name_prefix = NULL;
 		if (parquet->encryption.enable) {
 			nng_strfree(parquet->encryption.key);
 			nng_strfree(parquet->encryption.key_id);
@@ -5049,6 +5211,34 @@ conf_tlslist_destroy(conf_tls_list *tlslist)
 }
 
 void
+nmq_acl_cache_reset_cb(void *k, void *v, void *arg)
+{
+	(void) v;
+	conf_auth_http *conf = arg;
+	uint64_t key = *(uint64_t *)k;
+	nng_id_remove(conf->acl_cache_map, key);
+}
+
+static void
+conf_auth_http_acl_cache_destroy(conf_auth_http *conf)
+{
+	nng_aio_stop(conf->acl_cache_reset_aio);
+
+	if (conf->acl_cache_mtx != NULL) {
+		nng_mtx_lock(conf->acl_cache_mtx);
+	}
+	if (conf->acl_cache_map != NULL) {
+		nng_id_map_free(conf->acl_cache_map);
+		conf->acl_cache_map = NULL;
+	}
+	if (conf->acl_cache_mtx != NULL) {
+		nng_mtx_unlock(conf->acl_cache_mtx);
+	}
+
+	nng_aio_free(conf->acl_cache_reset_aio);
+}
+
+void
 conf_fini(conf *nanomq_conf)
 {
 	if (nanomq_conf == NULL) {
@@ -5080,6 +5270,7 @@ conf_fini(conf *nanomq_conf)
 	conf_bridge_destroy(&nanomq_conf->aws_bridge);
 	conf_nng_proxy_destroy(&nanomq_conf->nng_proxy);
 	conf_web_hook_destroy(&nanomq_conf->web_hook);
+	conf_auth_http_acl_cache_destroy(&nanomq_conf->auth_http);
 	conf_auth_http_destroy(&nanomq_conf->auth_http);
 	conf_auth_destroy(&nanomq_conf->auths);
 	conf_exchange_destroy(&nanomq_conf->exchange);
@@ -5099,7 +5290,6 @@ conf_fini(conf *nanomq_conf)
 #if defined(SUPP_PARQUET)
 	conf_parquet_destroy(&nanomq_conf->parquet);
 #endif
-
 	nng_atomic_free(nanomq_conf->lc);
 	free(nanomq_conf);
 }

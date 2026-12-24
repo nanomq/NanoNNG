@@ -1,3 +1,13 @@
+// Copyright 2026 Liebherr-Digital Development Center (LDC) <peter.bestler@liebherr.de>
+// Copyright 2026 NanoMQ Team, Inc.
+// Copyright 2026 Wolfgang Petroschka <wp@seadex.de>
+//
+// This software is supplied under the terms of the MIT License, a
+// copy of which should be located in the distribution where this
+// file was obtained (LICENSE.txt).  A copy of the license may also be
+// found online at https://opensource.org/licenses/MIT.
+//
+
 #ifndef CONF_H
 #define CONF_H
 
@@ -196,7 +206,7 @@ typedef struct conf_http_param conf_http_param;
 
 struct conf_auth_http_req {
 	nng_mtx           *mtx;
-	bool               enable;
+	bool               enable; // set when url is configured, unless disabled
 	char              *url;
 	char              *method;
 	size_t             header_count;
@@ -263,6 +273,8 @@ struct conf_http_server {
 };
 
 typedef struct conf_http_server conf_http_server;
+NNG_DECL bool conf_http_server_cred_check(
+    conf_http_server *http, const char *userpass, size_t len);
 
 struct conf_websocket {
 	bool  enable;
@@ -380,6 +392,7 @@ struct conf_bridge_node {
 	conf_tcp     tcp;
 	conf_sqlite *sqlite;
 	nng_aio    **bridge_aio;
+	size_t       bridge_aio_count; // allocated per-work sender slots
 	nng_aio		*resend_aio;
 	nng_dialer  *dialer;
 	nng_lmq		*ctx_msgs;  // only cache qos msg blocked by aio busy
@@ -713,6 +726,7 @@ struct conf {
 	char      *conf_file;		// config file path
 	char      *url;
 	bool       enable;
+	bool       batch_resend;
 	bool       uds_enable;
 	char      *uds_url;
 	int        uds_permissions;
@@ -796,6 +810,13 @@ NNG_DECL void conf_vsomeip_gateway_parse_ver2(vsomeip_gateway_conf *config);
 NNG_DECL void conf_dds_gateway_init(dds_gateway_conf *config);
 NNG_DECL void conf_dds_gateway_parse_ver2(dds_gateway_conf *config);
 NNG_DECL void conf_dds_gateway_destory(dds_gateway_conf *config);
+// Initialize an unpublished configuration without starting the NNG runtime.
+NNG_DECL void conf_init_default(conf *nanomq_conf);
+// Allocate resources before publishing the config. To configure NNG threads,
+// call on the startup thread with final settings, before any other NNG startup.
+// On failure, retry or release the configuration with conf_fini().
+NNG_DECL int  conf_init_late(conf *nanomq_conf);
+// Compatibility initializer for callers that need a ready-to-use config.
 NNG_DECL void conf_init(conf *nanomq_conf);
 NNG_DECL void print_conf(conf *nanomq_conf);
 NNG_DECL void conf_set_threads(conf *nanomq_conf);
@@ -815,6 +836,8 @@ NNG_DECL void conf_update_var2(const char *fpath, const char *key1,
     const char *key2, const char *key3, uint8_t type, void *var);
 NNG_DECL const char* conf_get_vin(void); 
 NNG_DECL void conf_free_vin();
+
+NNG_DECL void nmq_acl_cache_reset_cb(void *k, void *v, void *arg);
 
 #define conf_update_int(path, key, var) \
 	conf_update_var(path, key, 0, (void *) &(var))

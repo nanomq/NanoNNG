@@ -61,6 +61,7 @@ NNG_DECL int32_t conn_handler(uint8_t *packet, conn_param *conn_param, size_t ma
 NNG_DECL int     conn_param_alloc(conn_param **cparam);
 NNG_DECL void    conn_param_free(conn_param *cparam);
 NNG_DECL void    conn_param_clone(conn_param *cparam);
+NNG_DECL int     conn_param_ref(conn_param *cparam);
 NNG_DECL int     ws_msg_adaptor(uint8_t *packet, nng_msg *dst);
 
 // parser
@@ -110,8 +111,13 @@ NNG_DECL nng_msg *nano_encode_publish_msg(uint8_t proto_ver, uint8_t qos,
     property *prop, const char *topic, const char *topic_suffix);
 // TODO : check duplicated declaration
 NNG_DECL reason_code check_properties(property *prop, nng_msg *msg);
+NNG_DECL reason_code check_will_properties(property *prop);
+NNG_DECL reason_code check_downstream_pub_properties(property *prop);
+NNG_DECL void decode_pub_msg_expiry_property(nng_msg *msg);
+NNG_DECL reason_code sanitize_out_pub_properties(property *prop);
 NNG_DECL property *decode_buf_properties(uint8_t *packet, uint32_t packet_len,
     uint32_t *pos, uint32_t *len, bool copy_value);
+NNG_DECL void      property_remove(property *prop_list, uint8_t prop_id);
 NNG_DECL property *decode_properties(
     nng_msg *msg, uint32_t *pos, uint32_t *len, bool copy_value);
 NNG_DECL int      encode_properties(nng_msg *msg, property *prop, uint8_t cmd);
@@ -135,11 +141,17 @@ NNG_DECL property *property_set_value_strpair(uint8_t prop_id, const char *key,
     uint32_t key_len, const char *value, uint32_t value_len, bool copy_value);
 NNG_DECL void      property_append(property *prop_list, property *last);
 
+// Decode subscription state from the message body. Return a topic count on
+// success or a negative value on failure. MQTT v5 properties are validated
+// within their declared span before processing the topic payload.
+// nmq_subtopic_decode publishes an owned queue through ptq only on success.
+// nmq_subinfo_decode and nmq_unsubinfo_decode leave the list unchanged on error.
 NNG_DECL int  nmq_subtopic_decode(nng_msg *msg, uint8_t ver, topic_queue **ptq);
 NNG_DECL int  nmq_subinfo_decode(nng_msg *msg, void *l, uint8_t ver);
 NNG_DECL int  nmq_unsubinfo_decode(nng_msg *msg, void *l, uint8_t ver);
 NNG_DECL bool topic_filter(const char *origin, const char *input);
 NNG_DECL bool topic_filtern(const char *origin, const char *input, size_t n);
+NNG_DECL const char *shared_filter_skip(const char *filter);
 
 NNG_DECL int nmq_auth_http_connect(conn_param *cparam, conf_auth_http *conf);
 
@@ -150,5 +162,7 @@ NNG_DECL int mqtt_get_remaining_length(uint8_t *, uint32_t, uint32_t *, uint8_t 
 
 NNG_DECL nng_msg *nng_sub0_msg_adapter(
     nng_msg *origin, conf_nng_sub_node *snode, char *default_topic);
+NNG_DECL size_t str_append(char **dest, const char *str);
 
+NNG_DECL bool is_msg_expired(nng_msg *msg);
 #endif // NNG_MQTT_H

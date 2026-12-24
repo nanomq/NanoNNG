@@ -14,6 +14,7 @@
 #include "nng/supplemental/nanolib/ringbuffer.h"
 #include "supplemental/base64/base64.h"
 #include <ctype.h>
+#include <limits.h>
 #include <string.h>
 
 
@@ -425,33 +426,50 @@ conf_http_server_parse_ver2(conf_http_server *http_server, cJSON *json)
 		    http_server, max_body, "max_body", jso_http_server);
 		hocon_read_str(http_server, username, jso_http_server);
 		hocon_read_str(http_server, password, jso_http_server);
-		cJSON *usernames_obj = hocon_get_obj("usernames", jso_http_server);
-		cJSON *username_obj = NULL;
-		cJSON_ArrayForEach(username_obj, usernames_obj) {
-			if (cJSON_IsString(username_obj))
-				cvector_push_back(http_server->usernames,
-						nng_strdup(username_obj->valuestring));
-		}
-		cJSON *passwords_obj = hocon_get_obj("passwords", jso_http_server);
-		cJSON *password_obj = NULL;
-		cJSON_ArrayForEach(password_obj, passwords_obj) {
-			if (cJSON_IsString(password_obj))
-				cvector_push_back(http_server->passwords,
-						nng_strdup(password_obj->valuestring));
-		}
-		if (cvector_size(http_server->passwords) !=
-				cvector_size(http_server->usernames)) {
-			log_error("Http Server: count of usernames and passwords are different");
+		cJSON *users = cJSON_GetObjectItem(jso_http_server, "usernames");
+		cJSON *passes = cJSON_GetObjectItem(jso_http_server, "passwords");
+		if (users != NULL || passes != NULL) {
+			// Never skip individual entries: it can pair a username
+			// with the next account's password.
+			if (!cJSON_IsArray(users) || !cJSON_IsArray(passes) ||
+			    cJSON_GetArraySize(users) != cJSON_GetArraySize(passes)) {
+				log_error("Invalid HTTP account arrays, disabling HTTP listener");
+				http_server->enable = false;
+				return;
+			}
+			cJSON *user;
+			cJSON *pass = passes->child;
+			cJSON_ArrayForEach(user, users) {
+				if (!cJSON_IsString(user) || !cJSON_IsString(pass)) {
+					log_error("Invalid HTTP account, disabling HTTP listener");
+					http_server->enable = false;
+					return;
+				}
+				char *name = nng_strdup(user->valuestring);
+				char *password = nng_strdup(pass->valuestring);
+				if (name == NULL || password == NULL) {
+					nng_strfree(name);
+					nng_strfree(password);
+					http_server->enable = false;
+					return;
+				}
+				cvector_push_back(http_server->usernames, name);
+				cvector_push_back(http_server->passwords, password);
+				pass = pass->next;
+			}
 		}
 		hocon_read_str(http_server, ip_addr, jso_http_server);
 		cJSON *jso_uds_url =
 		    cJSON_GetObjectItem(jso_http_server, "uds_url");
-		if (cJSON_IsString(jso_uds_url) &&
-		    jso_uds_url->valuestring != NULL &&
-		    strlen(jso_uds_url->valuestring) > 0) {
+		if (jso_uds_url != NULL) {
 			FREE_NONULL(http_server->uds_url);
-			http_server->uds_url =
-			    strip_uds_scheme(jso_uds_url->valuestring);
+			http_server->uds_url = cJSON_IsString(jso_uds_url)
+			    ? strip_uds_scheme(jso_uds_url->valuestring)
+			    : NULL;
+			if (http_server->uds_url == NULL) {
+				log_error("Invalid HTTP uds_url, disabling HTTP listener");
+				http_server->enable = false;
+			}
 		}
 		http_server->uds_permissions = parse_uds_permissions(
 		    jso_http_server, "permissions",
@@ -480,6 +498,24 @@ conf_http_server_parse_ver2(conf_http_server *http_server, cJSON *json)
 	}
 }
 
+// Missing and zero values retain the supplied fallback. The broker rejects
+// an invalid parallel count before sizing the worker arrays.
+static uint64_t
+conf_count_parse_ver2(cJSON *object, const char *key, uint64_t fallback)
+{
+	cJSON *item = cJSON_GetObjectItem(object, key);
+	if (item == NULL) {
+		return fallback;
+	}
+	double value = item->valuedouble;
+	if (!cJSON_IsNumber(item) || !(value >= 0 && value <= INT_MAX) ||
+	    value != (double) (uint64_t) value) {
+		log_error("%s must be a non-negative integer within range", key);
+		return UINT64_MAX;
+	}
+	return value == 0 ? fallback : (uint64_t) value;
+}
+
 static void
 conf_basic_parse_ver2(conf *config, cJSON *jso)
 {
@@ -488,7 +524,8 @@ conf_basic_parse_ver2(conf *config, cJSON *jso)
 		hocon_read_bool(config, daemon, jso_sys);
 		hocon_read_num(config, num_taskq_thread, jso_sys);
 		hocon_read_num(config, max_taskq_thread, jso_sys);
-		hocon_read_num(config, parallel, jso_sys);
+		config->parallel = (uint32_t) conf_count_parse_ver2(
+		    jso_sys, "parallel", config->parallel);
 		hocon_read_bool_base(
 		    config, ipc_internal, "enable_ipc_internal", jso_sys);
 		hocon_read_str(config, hook_ipc_url, jso_sys);
@@ -528,6 +565,10 @@ conf_basic_parse_ver2(conf *config, cJSON *jso)
 	config->ext_qos_db = nni_zalloc(sizeof(nni_id_map));
 	nni_id_map_init((nni_id_map *)config->ext_qos_db, 0, 0, false);
 
+	conf_websocket *websocket = &(config->websocket);
+	FREE_NONULL(websocket->tls_url);
+	websocket->tls_enable = false;
+
 	cJSON *jso_listeners = cJSON_GetObjectItem(jso, "listeners");
 	if (jso_listeners) {
 		cJSON *jso_tcp = cJSON_GetObjectItem(jso_listeners, "tcp");
@@ -548,7 +589,10 @@ conf_basic_parse_ver2(conf *config, cJSON *jso)
 		cJSON_ArrayForEach(tcp_node, tcp_array)
 		{
 			conf_tcp *node = NNI_ALLOC_STRUCT(node);
-
+			if (node == NULL) {
+				continue;
+			}
+			node->enable = true;
 			hocon_read_address_base(
 			    node, url, "bind", "nmq-tcp://", tcp_node);
 			hocon_read_bool_base(node, enable, "enable", tcp_node);
@@ -618,7 +662,6 @@ conf_basic_parse_ver2(conf *config, cJSON *jso)
 		config->uds_list.count = cvector_size(config->uds_list.nodes);
 
 		cJSON *jso_websocket      = hocon_get_obj("listeners.ws", jso);
-		conf_websocket *websocket = &(config->websocket);
 		if (NULL == jso_websocket) {
 			log_info("Read websocket config failed!");
 			websocket->enable = false;
@@ -629,19 +672,19 @@ conf_basic_parse_ver2(conf *config, cJSON *jso)
 			hocon_read_bool_base(websocket, enable, "enable", jso_websocket);
 		}
 
-		conf_tls *tls = &(config->tls);
-		if (tls != NULL) {
-			cJSON *jso_websocket_tls =
-			    hocon_get_obj("listeners.wss", jso);
-			if (jso_websocket_tls != NULL) {
+		cJSON *jso_websocket_tls =
+		    hocon_get_obj("listeners.wss", jso);
+		if (jso_websocket_tls != NULL) {
+			cJSON *bind = cJSON_GetObjectItem(jso_websocket_tls, "bind");
+			if (cJSON_IsString(bind) && bind->valuestring != NULL &&
+			    bind->valuestring[0] != '\0') {
 				hocon_read_address_base(websocket, tls_url,
 				    "bind", "nmq-wss://", jso_websocket_tls);
-				websocket->tls_enable = true;
-				hocon_read_bool_base(websocket, tls_enable, "enable", jso_websocket_tls);
-			} else {
-				websocket->tls_enable = false;
 			}
-			//log_info("websocket tls: %d", websocket->tls_enable);
+			websocket->tls_enable = websocket->tls_url != NULL;
+			if (!websocket->tls_enable) {
+				log_warn("WSS listener has no bind URL; disabling");
+			}
 		}
 	}
 
@@ -779,7 +822,18 @@ conf_tcp_parse_ver2_base(conf_tcp *tcp, cJSON *jso_tcp)
 		hocon_read_bool(tcp, quickack, jso_tcp);
 		hocon_read_time(tcp, keepidle, jso_tcp);
 		hocon_read_time(tcp, keepintvl, jso_tcp);
-		hocon_read_time(tcp, keepcnt, jso_tcp);
+		// keepcnt is a packet count (TCP_KEEPCNT), not a duration, so a plain
+		// number is the correct form. It was historically parsed as a
+		// duration, so a value such as "1000s" is still accepted as a
+		// fallback rather than being silently dropped.
+		cJSON *jso_keepcnt = cJSON_GetObjectItem(jso_tcp, "keepcnt");
+		if (jso_keepcnt != NULL && !cJSON_IsNumber(jso_keepcnt)) {
+			log_warn("Config \"keepcnt\" is a packet count, write it as a "
+			         "number (e.g. keepcnt = 3), not a duration");
+			hocon_read_time(tcp, keepcnt, jso_tcp);
+		} else {
+			hocon_read_num(tcp, keepcnt, jso_tcp);
+		}
 		hocon_read_time(tcp, sendtimeo, jso_tcp);
 		hocon_read_time(tcp, recvtimeo, jso_tcp);
 		hocon_read_str(tcp, bind_interface, jso_tcp);
@@ -1180,12 +1234,12 @@ conf_auth_http_req_parse_ver2(conf_auth_http_req *config, cJSON *jso)
 {
 	if (jso == NULL)
 		return;
-	hocon_read_bool(config, enable, jso);
 	hocon_read_str(config, url, jso);
+	config->enable = config->url != NULL;
+	hocon_read_bool(config, enable, jso);
 	hocon_read_str(config, method, jso);
-	nng_mtx_alloc(&config->mtx);
-	if (nni_strcasecmp(config->method, "POST") != 0 &&
-	    nni_strcasecmp(config->method, "GET") != 0) {
+	if (config->method == NULL || (nni_strcasecmp(config->method, "POST") != 0 &&
+	    nni_strcasecmp(config->method, "GET") != 0)) {
 		nng_strfree(config->method);
 		config->method = nng_strdup("POST");
 	}
@@ -1351,10 +1405,32 @@ conf_bridge_conn_properties_parse_ver2(conf_bridge_node *node, cJSON *jso_prop)
 
 	hocon_read_num(prop, session_expiry_interval, jso_prop);
 
-	hocon_read_num_base(prop, request_problem_info,
-	    "request_problem_infomation", jso_prop);
-	hocon_read_num_base(prop, request_response_info,
-	    "request_response_infomation", jso_prop);
+	// The correct spellings are read first. The historical misspelling
+	// ("infomation") is still honoured as a fallback, with a warning, so that
+	// configs written against it do not silently stop applying: an unmatched
+	// HOCON key is ignored with no diagnostic at all, so a hard rename would
+	// fail invisibly. See docs/adr/0003-backward-compatible-config-changes.md.
+	if (cJSON_GetObjectItem(jso_prop, "request_problem_information") != NULL) {
+		hocon_read_num_base(prop, request_problem_info,
+		    "request_problem_information", jso_prop);
+	} else if (cJSON_GetObjectItem(
+	               jso_prop, "request_problem_infomation") != NULL) {
+		log_warn("Config \"request_problem_infomation\" is misspelled and "
+		         "deprecated, use \"request_problem_information\"");
+		hocon_read_num_base(prop, request_problem_info,
+		    "request_problem_infomation", jso_prop);
+	}
+
+	if (cJSON_GetObjectItem(jso_prop, "request_response_information") != NULL) {
+		hocon_read_num_base(prop, request_response_info,
+		    "request_response_information", jso_prop);
+	} else if (cJSON_GetObjectItem(
+	               jso_prop, "request_response_infomation") != NULL) {
+		log_warn("Config \"request_response_infomation\" is misspelled and "
+		         "deprecated, use \"request_response_information\"");
+		hocon_read_num_base(prop, request_response_info,
+		    "request_response_infomation", jso_prop);
+	}
 	hocon_read_num(prop, receive_maximum, jso_prop);
 	hocon_read_num(prop, topic_alias_maximum, jso_prop);
 	hocon_read_num(prop, maximum_packet_size, jso_prop);
@@ -1731,7 +1807,8 @@ void
 conf_bridge_node_parse(
     conf_bridge_node *node, conf_sqlite *bridge_sqlite, cJSON *obj)
 {
-	node->name = nng_strdup(obj->string);
+	// sock name max at 64 bytes
+	node->name = nng_strndup(obj->string, 64);
 	node->enable = true;	// from 0.23.3, enable option returned.
 	conf_bridge_connector_parse_ver2(node, obj);
 	node->sqlite = bridge_sqlite;
@@ -1892,13 +1969,21 @@ conf_bridge_node_parse(
 		cvector_push_back(node->hybrid_servers, strdup(hybrid_server->valuestring));
 	}
 
-	hocon_read_num_base(node, parallel, "max_parallel_processes", obj);
+	node->parallel = conf_count_parse_ver2(
+	    obj, "max_parallel_processes", node->parallel);
 	update_bridge_node_vin(node, CONF_NODE_SUBSCRIPTION);
 	update_bridge_node_vin(node, CONF_NODE_FORWARD);
 	hocon_read_num(node, max_recv_queue_len, obj);
-	hocon_read_num(node, max_send_queue_len, obj);
-	if (node->ctx_msgs == NULL)
+	// An explicit zero disables the memory queue.
+	if (cJSON_GetObjectItem(obj, "max_send_queue_len") != NULL) {
+		uint64_t count = conf_count_parse_ver2(obj, "max_send_queue_len", 0);
+		if (count <= SIZE_MAX / sizeof(void *) / 2) {
+			node->max_send_queue_len = (size_t) count;
+		}
+	}
+	if (node->ctx_msgs == NULL) {
 		nng_lmq_alloc(&node->ctx_msgs, node->max_send_queue_len);
+	}
 	hocon_read_num(node, resend_interval, obj);
 	hocon_read_num(node, resend_wait, obj);
 	hocon_read_num(node, cancel_timeout, obj);
@@ -2041,7 +2126,6 @@ conf_bridge_parse_ver2(conf *config, cJSON *jso)
 			    bridge_sqlite, mounted_file_path, node_item);
 		} else {
 			conf_bridge_node *node = NNI_ALLOC_STRUCT(node);
-			nng_mtx_alloc(&node->mtx);
 			conf_bridge_node_init(node);
 			conf_bridge_node_parse(node, bridge_sqlite, node_item);
 			cvector_push_back(config->bridge.nodes, node);
@@ -2369,7 +2453,6 @@ conf_aws_bridge_parse_ver2(conf *config, cJSON *jso)
 	cJSON_ArrayForEach(bridge_aws_node, bridge_aws_nodes)
 	{
 		conf_bridge_node *node = NNI_ALLOC_STRUCT(node);
-		nng_mtx_alloc(&node->mtx);
 		conf_bridge_node_init(node);
 		node->name   = nng_strdup(bridge_aws_node->string);
 		node->enable = true;
@@ -2462,8 +2545,8 @@ conf_aws_bridge_parse_ver2(conf *config, cJSON *jso)
 
 		node->sub_count = cvector_size(node->sub_list);
 
-		hocon_read_num_base(
-		    node, parallel, "max_parallel_processes", bridge_aws_node);
+		node->parallel = conf_count_parse_ver2(
+		    bridge_aws_node, "max_parallel_processes", node->parallel);
 		cvector_push_back(config->aws_bridge.nodes, node);
 	}
 
@@ -2480,8 +2563,6 @@ conf_rule_parse_ver2(conf *config, cJSON *jso)
 	cJSON     *jso_rule_sqlite = hocon_get_obj("rules.sqlite", jso);
 	cJSON     *jso_rules       = NULL;
 	cJSON     *jso_rule        = NULL;
-
-	nng_mtx_alloc(&(cr->rule_mutex));
 
 	if (jso_rule_sqlite) {
 #ifndef NNG_SUPP_SQLITE
@@ -3003,7 +3084,6 @@ conf_parse_ver2(conf *config)
 	if (NULL != jso) {
 		gvin = config->vin;
 		conf_basic_parse_ver2(config, jso);
-		conf_set_threads(config);
 		conf_sqlite_parse_ver2(config, jso);
 		conf_tls_parse_ver2(config, jso);
 #if defined(ENABLE_LOG)
@@ -3032,6 +3112,11 @@ conf_parse_ver2(conf *config)
 #endif
 
 		cJSON_Delete(jso);
+		// Legacy callers may parse additional resources after conf_init().
+		if (config->auth_http.acl_cache_mtx != NULL &&
+		    conf_init_late(config) != 0) {
+			log_error("Failed to initialize parsed configuration resources");
+		}
 	}
 
 	log_clear_callback();

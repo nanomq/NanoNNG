@@ -219,20 +219,20 @@ nni_mqtt_msg_decode(nni_msg *msg)
 	     i < sizeof(codec_handler) / sizeof(mqtt_msg_codec_handler); i++) {
 		if (codec_handler[i].packet_type ==
 		    mqtt->fixed_header.common.packet_type) {
+			if (mqtt->is_decoded) {
+				return MQTT_SUCCESS;
+			}
 			mqtt_msg_content_free(mqtt);
 			if (!mqtt->initialized) {
 				mqtt->initialized = true;
 				mqtt->is_copied   = false;
 			}
-			if (!mqtt->is_decoded) {
-				mqtt->is_decoded = true;
-				return codec_handler[i].decode(msg);
-			} else {
-				return MQTT_SUCCESS;
-			}
+			ret = codec_handler[i].decode(msg);
+			mqtt->is_decoded = (ret == MQTT_SUCCESS);
+			return ret;
 		}
 	}
-	log_warn("no matched packet type!");
+
 	return MQTT_ERR_PROTOCOL;
 }
 
@@ -250,17 +250,17 @@ nni_mqttv5_msg_decode(nni_msg *msg)
 	     i < sizeof(codec_v5_handler) / sizeof(mqtt_msg_codec_handler); i++) {
 		if (codec_v5_handler[i].packet_type ==
 		    mqtt->fixed_header.common.packet_type) {
+			if (mqtt->is_decoded) {
+				return MQTT_SUCCESS;
+			}
 			if (!mqtt->initialized) {
 				mqtt->initialized = true;
 				mqtt->is_copied   = false;
 			}
-			if (!mqtt->is_decoded) {
-				mqtt_msg_content_free(mqtt);
-				mqtt->is_decoded = true;
-				return codec_v5_handler[i].decode(msg);
-			} else {
-				return MQTT_SUCCESS;
-			}
+			mqtt_msg_content_free(mqtt);
+			ret = codec_v5_handler[i].decode(msg);
+			mqtt->is_decoded = (ret == MQTT_SUCCESS);
+			return ret;
 		}
 	}
 
@@ -340,14 +340,17 @@ mqtt_msg_content_free(nni_mqtt_proto_data *mqtt)
 		}
 		if (mqtt->var_header.connect.properties) {
 			property_free(mqtt->var_header.connect.properties);
+			mqtt->var_header.connect.properties = NULL;
 		}
 		if (mqtt->payload.connect.will_properties) {
 			property_free(mqtt->payload.connect.will_properties);
+			mqtt->payload.connect.will_properties = NULL;
 		}
 		break;
 	case NNG_MQTT_CONNACK:
 		if (mqtt->var_header.connack.properties) {
 			property_free(mqtt->var_header.connack.properties);
+			mqtt->var_header.connack.properties = NULL;
 		}
 		break;
 	case NNG_MQTT_PUBLISH:
@@ -356,6 +359,7 @@ mqtt_msg_content_free(nni_mqtt_proto_data *mqtt)
 		}
 		if (mqtt->var_header.publish.properties) {
 			property_free(mqtt->var_header.publish.properties);
+			mqtt->var_header.publish.properties = NULL;
 		}
 		break;
 	case NNG_MQTT_PUBACK:
@@ -394,12 +398,14 @@ mqtt_msg_content_free(nni_mqtt_proto_data *mqtt)
 		}
 		if (mqtt->var_header.subscribe.properties) {
 			property_free(mqtt->var_header.subscribe.properties);
+			mqtt->var_header.subscribe.properties = NULL;
 		}
 		break;
 	case NNG_MQTT_SUBACK:
 		destory_suback(mqtt);
 		if (mqtt->var_header.suback.properties) {
 			property_free(mqtt->var_header.suback.properties);
+			mqtt->var_header.suback.properties = NULL;
 		}
 		break;
 	case NNG_MQTT_UNSUBSCRIBE:
@@ -414,6 +420,7 @@ mqtt_msg_content_free(nni_mqtt_proto_data *mqtt)
 		}
 		if (mqtt->var_header.unsubscribe.properties) {
 			property_free(mqtt->var_header.unsubscribe.properties);
+			mqtt->var_header.unsubscribe.properties = NULL;
 		}
 		break;
 
@@ -421,18 +428,21 @@ mqtt_msg_content_free(nni_mqtt_proto_data *mqtt)
 		destory_unsuback(mqtt);
 		if (mqtt->var_header.unsuback.properties) {
 			property_free(mqtt->var_header.unsuback.properties);
+			mqtt->var_header.unsuback.properties = NULL;
 		}
 		break;
 		
 	case NNG_MQTT_DISCONNECT:
 		if (mqtt->var_header.disconnect.properties) {
 			property_free(mqtt->var_header.disconnect.properties);
+			mqtt->var_header.disconnect.properties = NULL;
 		}
 		break;
 
 	case NNG_MQTT_AUTH:
 		if (mqtt->var_header.auth.properties) {
 			property_free(mqtt->var_header.auth.properties);
+			mqtt->var_header.auth.properties = NULL;
 		}
 		break;
 
@@ -448,7 +458,7 @@ nni_mqtt_msg_free(void *self)
 	if (self) {
 		nni_mqtt_proto_data *mqtt = self;
 		mqtt_msg_content_free(mqtt);
-		free(mqtt);
+		NNI_FREE_STRUCT(mqtt);
 		mqtt = NULL;
 		return (0);
 	}
@@ -476,7 +486,8 @@ nni_mqtt_msg_dup(void **dest, const void *src)
 			    s->var_header.connect.properties);
 		}
 		if (s->payload.connect.will_properties) {
-			rv += property_dup(&mqtt->var_header.connect.properties,
+			rv += property_dup(
+			    &mqtt->payload.connect.will_properties,
 			    s->payload.connect.will_properties);
 		}
 		break;
@@ -881,7 +892,6 @@ nni_mqtt_msg_encode_connect(nni_msg *msg)
 	nni_mqtt_msg_encode_fixed_header(msg, mqtt);
 
 	nni_mqtt_msg_append_byte_str(msg, &var_header->protocol_name);
-
 	nni_mqtt_msg_append_u8(msg, var_header->protocol_version);
 
 	/* Connect Flags */
@@ -1832,12 +1842,14 @@ nni_mqttv5_msg_decode_connect(nni_msg *msg)
 	uint32_t prop_len = 0;
 	mqtt->var_header.connect.properties =
 	    decode_buf_properties(body, length, &pos, &prop_len, true);
+	if (prop_len == (uint32_t)-1)
+		return MQTT_ERR_PROTOCOL;
 	buf.curpos = &body[0] + pos;
 
 	// Check connect properties
 	property *prop = mqtt->var_header.connect.properties;
 	if (prop != NULL) {
-		if ((ret = check_properties(prop, msg)) != SUCCESS)
+		if ((ret = check_properties(prop, msg)) != NNG_MQTT_SUCCESS)
 			return ret;
 		// Check Invalid properties
 		for (property *p = prop->next; p != NULL; p = p->next) {
@@ -1875,15 +1887,17 @@ nni_mqttv5_msg_decode_connect(nni_msg *msg)
 		prop_len = 0;
 		mqtt->payload.connect.will_properties =
 		    decode_buf_properties(body, length, &pos, &prop_len, true);
+		if (prop_len == (uint32_t)-1)
+			return MQTT_ERR_PROTOCOL;
 		buf.curpos = &body[0] + pos;
 
 		property *will_prop = mqtt->payload.connect.will_properties;
 		if (will_prop != NULL) {
-			if ((ret = check_properties(will_prop, msg)) != SUCCESS)
+			if ((ret = check_properties(will_prop, msg)) != NNG_MQTT_SUCCESS)
 				return ret;
 			// Check Invalid properties
-			for (property *p = prop->next; p != NULL;
-			     p           = p->next) {
+			for (property *p = will_prop->next; p != NULL;
+			    p            = p->next) {
 				switch (p->id) {
 				case PAYLOAD_FORMAT_INDICATOR:
 					if (p->data.p_value.u8 > 1)
@@ -1943,9 +1957,20 @@ nni_mqttv5_msg_decode_disconnect(nni_msg *msg)
 	buf.curpos = &body[0];
 	buf.endpos = &body[length];
 
+	/* MQTT 5.0 3.14.2.1: Remaining Length 0 means Reason Code 0x00
+	 * (Normal disconnection); 3.14.2.2.1: below 2, no Properties. */
+	mqtt->var_header.disconnect.reason_code = 0;
+	mqtt->var_header.disconnect.properties  = NULL;
+	if (length == 0) {
+		return MQTT_SUCCESS;
+	}
+
 	ret = read_byte(&buf, &mqtt->var_header.disconnect.reason_code);
 	if (ret != MQTT_SUCCESS) {
 		return MQTT_ERR_PROTOCOL;
+	}
+	if (length == 1) {
+		return MQTT_SUCCESS;
 	}
 
 	/* Properties */
@@ -1953,6 +1978,8 @@ nni_mqttv5_msg_decode_disconnect(nni_msg *msg)
 	uint32_t prop_len = 0;
 	mqtt->var_header.disconnect.properties =
 	    decode_buf_properties(body, length, &pos, &prop_len, true);
+	if (prop_len == (uint32_t)-1)
+		return MQTT_ERR_PROTOCOL;
 	buf.curpos = &body[0] + pos;
 
 	return MQTT_SUCCESS;
@@ -1981,6 +2008,8 @@ nni_mqttv5_msg_decode_auth(nni_msg *msg)
 	uint32_t prop_len = 0;
 	mqtt->var_header.auth.properties =
 	    decode_buf_properties(body, length, &pos, &prop_len, true);
+	if (prop_len == (uint32_t)-1)
+		return MQTT_ERR_PROTOCOL;
 	buf.curpos = &body[0] + pos;
 
 	return MQTT_SUCCESS;
@@ -2040,11 +2069,13 @@ nni_mqttv5_msg_decode_connack(nni_msg *msg)
 	uint32_t prop_len = 0;
 	mqtt->var_header.connack.properties =
 	    decode_buf_properties(body, length, &pos, &prop_len, true);
+	if (prop_len == (uint32_t)-1)
+		return MQTT_ERR_PROTOCOL;
 	buf.curpos = &body[0] + pos;
 	// Check properties
 	property *prop = mqtt->var_header.connack.properties;
 	if (prop != NULL) {
-		if ((result = check_properties(prop, msg)) != SUCCESS)
+		if ((result = check_properties(prop, msg)) != NNG_MQTT_SUCCESS)
 			return result;
 		// Check Invalid properties
 		for (property *p = prop->next; p != NULL; p = p->next) {
@@ -2068,6 +2099,7 @@ nni_mqttv5_msg_decode_connack(nni_msg *msg)
 			case SERVER_REFERENCE:
 			case AUTHENTICATION_METHOD:
 			case AUTHENTICATION_DATA:
+			case SESSION_EXPIRY_INTERVAL:
 				break;
 			default:
 				return PROTOCOL_ERROR;
@@ -2145,6 +2177,7 @@ nni_mqtt_msg_decode_subscribe(nni_msg *msg)
 	return MQTT_SUCCESS;
 
 err:
+	// shall leave it to unified destroy API
 	nni_free(spld->topic_arr, sizeof(mqtt_topic_qos) * topic_count);
 	spld->topic_arr   = NULL;
 	spld->topic_count = 0;
@@ -2177,6 +2210,8 @@ nni_mqttv5_msg_decode_subscribe(nni_msg *msg)
 	uint32_t prop_len = 0;
 	mqtt->var_header.subscribe.properties =
 	    decode_buf_properties(body, length, &pos, &prop_len, true);
+	if (prop_len == (uint32_t)-1)
+		return MQTT_ERR_PROTOCOL;
 	buf.curpos = &body[0] + pos;
 
 	uint8_t *saved_current_pos = NULL;
@@ -2231,6 +2266,7 @@ nni_mqttv5_msg_decode_subscribe(nni_msg *msg)
 	return MQTT_SUCCESS;
 
 err:
+	// shall leave it to unified destroy API
 	nni_free(spld->topic_arr, sizeof(mqtt_topic_qos) * topic_count);
 	spld->topic_arr   = NULL;
 	spld->topic_count = 0;
@@ -2304,6 +2340,8 @@ nni_mqttv5_msg_decode_suback(nni_msg *msg)
 	uint32_t prop_len = 0;
 	mqtt->var_header.suback.properties =
 	    decode_buf_properties(body, length, &pos, &prop_len, true);
+	if (prop_len == (uint32_t)-1)
+		return MQTT_ERR_PROTOCOL;
 	buf.curpos = &body[0] + pos;
 
 	/* Suback Return Codes */
@@ -2345,20 +2383,18 @@ nni_mqtt_msg_decode_publish(nni_msg *msg)
 	struct pos_buf buf;
 	buf.curpos = &body[0];
 	buf.endpos = &body[length];
+
 	/* Topic Name */
 	ret = read_utf8_str(&buf, &mqtt->var_header.publish.topic_name);
 	if (ret != MQTT_SUCCESS) {
-		log_warn("topic is not utf8 str!");
-		return ret;
+		return MQTT_ERR_PROTOCOL;
 	}
 
 	if (mqtt->fixed_header.publish.qos > MQTT_QOS_0_AT_MOST_ONCE) {
 		/* Packet Identifier */
 		ret = read_uint16(&buf, &mqtt->var_header.publish.packet_id);
 		if (ret != MQTT_SUCCESS) {
-			log_warn("pid uint 16 : %02x %02x", buf.curpos[0], buf.curpos[1]);
-			log_warn("packet id is not valid uint16!");
-			return ret;
+			return MQTT_ERR_PROTOCOL;
 		}
 		packid_length = 2;
 	}
@@ -2374,8 +2410,10 @@ nni_mqtt_msg_decode_publish(nni_msg *msg)
 	        mqtt->var_header.publish.topic_name.length + packid_length);
 	mqtt->payload.publish.payload.buf =
 	    (mqtt->payload.publish.payload.length > 0) ? buf.curpos : NULL;
+
 	return MQTT_SUCCESS;
 }
+
 // also responsible for verifying MQTTV5 protocol
 static int
 nni_mqttv5_msg_decode_publish(nni_msg *msg)
@@ -2411,7 +2449,24 @@ nni_mqttv5_msg_decode_publish(nni_msg *msg)
 	uint32_t pos1 = pos;
 	mqtt->var_header.publish.properties =
 	    decode_buf_properties(body, length, &pos, &prop_len, true);
-	check_properties(mqtt->var_header.publish.properties, msg);
+	if (prop_len == (uint32_t)-1)
+		return MQTT_ERR_PROTOCOL;
+	uint8_t type = nni_msg_get_cmd_type(msg);
+	if (type == CMD_PUBLISH_V5_RECV) {
+		if (check_downstream_pub_properties(mqtt->var_header.publish.properties) != NNG_MQTT_SUCCESS) {
+			property_free(mqtt->var_header.publish.properties);
+			mqtt->var_header.publish.properties = NULL;
+			return MQTT_ERR_PROTOCOL;
+		}
+	} else {
+		if (check_properties(mqtt->var_header.publish.properties, msg) != NNG_MQTT_SUCCESS) {
+			property_free(mqtt->var_header.publish.properties);
+			mqtt->var_header.publish.properties = NULL;
+			return MQTT_ERR_PROTOCOL;
+		}
+	}
+
+
 	buf.curpos = &body[0] + pos;
 	prop_sz = pos - pos1;
 
@@ -2421,13 +2476,29 @@ nni_mqttv5_msg_decode_publish(nni_msg *msg)
 	   calculated by subtracting the length of the variable header from the
 	   Remaining Length field that is in the Fixed Header. It is valid for
 	   a PUBLISH Packet to contain a zero length payload.*/
+	uint32_t header_len = 2 /* Length bytes of Topic Name */ + prop_sz +
+	                      mqtt->var_header.publish.topic_name.length + packid_length;
+
+	if (mqtt->fixed_header.remaining_length < header_len) {
+		log_error("Malformed packet: headers length exceeds remaining length!");
+		return MQTT_ERR_PROTOCOL;
+	}
+
 	mqtt->payload.publish.payload.length =
-	    mqtt->fixed_header.remaining_length -
-	    (2 /* Length bytes of Topic Name */ + prop_sz +
-	        mqtt->var_header.publish.topic_name.length + packid_length);
+	    mqtt->fixed_header.remaining_length - header_len;
+
+	if (buf.curpos > buf.endpos || (buf.endpos - buf.curpos) < mqtt->payload.publish.payload.length) {
+		log_error("Malformed packet: current position exceeds buffer limit!");
+		return MQTT_ERR_PROTOCOL;
+	}
+
 	mqtt->payload.publish.payload.buf =
 	    (mqtt->payload.publish.payload.length > 0) ? buf.curpos : NULL;
 
+	// A retry after failure must apply the same downstream property rules.
+	if (type == CMD_PUBLISH_V5_RECV) {
+		nni_msg_set_cmd_type(msg, CMD_PUBLISH_V5);
+	}
 	return MQTT_SUCCESS;
 }
 
@@ -2482,7 +2553,7 @@ nni_mqttv5_msg_decode_puback(nni_msg *msg)
 		return rv;
 	}
 	if (length <= 2) {
-		mqtt->var_header.puback.code       = SUCCESS;
+		mqtt->var_header.puback.code       = NNG_MQTT_SUCCESS;
 		mqtt->var_header.puback.properties = NULL;
 		return MQTT_SUCCESS;
 	}
@@ -2501,8 +2572,13 @@ nni_mqttv5_msg_decode_puback(nni_msg *msg)
 
 	mqtt->var_header.puback.properties =
 	    decode_properties(msg, &pos, &prop_len, false);
-	if (check_properties(mqtt->var_header.puback.properties, msg) != SUCCESS) {
+	if (prop_len == (uint32_t) -1) {
+		log_warn("Malformed Property");
+		return PROTOCOL_ERROR;
+	}
+	if (check_properties(mqtt->var_header.puback.properties, msg) != NNG_MQTT_SUCCESS) {
 		property_free(mqtt->var_header.puback.properties);
+		mqtt->var_header.puback.properties = NULL;
 		return PROTOCOL_ERROR;
 	}
 
@@ -2532,7 +2608,7 @@ nni_mqttv5_msg_decode_pubrec(nni_msg *msg)
 		return rv;
 	}
 	if (length <= 2) {
-		mqtt->var_header.pubrec.code       = SUCCESS;
+		mqtt->var_header.pubrec.code       = NNG_MQTT_SUCCESS;
 		mqtt->var_header.pubrec.properties = NULL;
 		return MQTT_SUCCESS;
 	}
@@ -2551,8 +2627,13 @@ nni_mqttv5_msg_decode_pubrec(nni_msg *msg)
 
 	mqtt->var_header.pubrec.properties =
 	    decode_properties(msg, &pos, &prop_len, false);
-	if (check_properties(mqtt->var_header.pubrec.properties, msg) != SUCCESS) {
+	if (prop_len == (uint32_t) -1) {
+		log_warn("Malformed Property");
+		return PROTOCOL_ERROR;
+	}
+	if (check_properties(mqtt->var_header.pubrec.properties, msg) != NNG_MQTT_SUCCESS) {
 		property_free(mqtt->var_header.pubrec.properties);
+		mqtt->var_header.pubrec.properties = NULL;
 		return PROTOCOL_ERROR;
 	}
 
@@ -2589,7 +2670,7 @@ nni_mqttv5_msg_decode_pubrel(nni_msg *msg)
 		return rv;
 	}
 	if (length <= 2) {
-		mqtt->var_header.pubrel.code       = SUCCESS;
+		mqtt->var_header.pubrel.code       = NNG_MQTT_SUCCESS;
 		mqtt->var_header.pubrel.properties = NULL;
 		return MQTT_SUCCESS;
 	}
@@ -2608,8 +2689,13 @@ nni_mqttv5_msg_decode_pubrel(nni_msg *msg)
 
 	mqtt->var_header.pubrel.properties =
 	    decode_properties(msg, &pos, &prop_len, false);
-	if (check_properties(mqtt->var_header.pubrel.properties, msg) != SUCCESS) {
+	if (prop_len == (uint32_t) -1) {
+		log_warn("Malformed Property");
+		return PROTOCOL_ERROR;
+	}
+	if (check_properties(mqtt->var_header.pubrel.properties, msg) != NNG_MQTT_SUCCESS) {
 		property_free(mqtt->var_header.pubrel.properties);
+		mqtt->var_header.pubrel.properties = NULL;
 		return PROTOCOL_ERROR;
 	}
 
@@ -2639,7 +2725,7 @@ nni_mqttv5_msg_decode_pubcomp(nni_msg *msg)
 		return rv;
 	}
 	if (length <= 2) {
-		mqtt->var_header.pubcomp.code       = SUCCESS;
+		mqtt->var_header.pubcomp.code       = NNG_MQTT_SUCCESS;
 		mqtt->var_header.pubcomp.properties = NULL;
 		return MQTT_SUCCESS;
 	}
@@ -2658,8 +2744,13 @@ nni_mqttv5_msg_decode_pubcomp(nni_msg *msg)
 
 	mqtt->var_header.pubcomp.properties =
 	    decode_properties(msg, &pos, &prop_len, false);
-	if (check_properties(mqtt->var_header.pubcomp.properties, msg) != SUCCESS) {
+	if (prop_len == (uint32_t) -1) {
+		log_warn("Malformed Property");
+		return PROTOCOL_ERROR;
+	}
+	if (check_properties(mqtt->var_header.pubcomp.properties, msg) != NNG_MQTT_SUCCESS) {
 		property_free(mqtt->var_header.pubcomp.properties);
+		mqtt->var_header.pubcomp.properties = NULL;
 		return PROTOCOL_ERROR;
 	}
 
@@ -2763,6 +2854,8 @@ nni_mqttv5_msg_decode_unsubscribe(nni_msg *msg)
 	uint32_t prop_len = 0;
 	mqtt->var_header.unsubscribe.properties =
 	    decode_buf_properties(body, length, &pos, &prop_len, true);
+	if (prop_len == (uint32_t)-1)
+		return MQTT_ERR_PROTOCOL;
 	buf.curpos = &body[0] + pos;
 
 	uint8_t *saved_current_pos = NULL;
@@ -2789,8 +2882,7 @@ nni_mqttv5_msg_decode_unsubscribe(nni_msg *msg)
 	buf.curpos = saved_current_pos;
 	while (buf.curpos < buf.endpos) {
 		/* Topic Name */
-		ret =
-		    read_utf8_str(&buf, &uspld->topic_arr[uspld->topic_count]);
+		ret = read_utf8_str(&buf, &uspld->topic_arr[uspld->topic_count]);
 		if (ret != MQTT_SUCCESS) {
 			ret = MQTT_ERR_PROTOCOL;
 			goto err;
@@ -2838,6 +2930,8 @@ nni_mqttv5_msg_decode_unsuback(nni_msg *msg)
 	uint32_t prop_len = 0;
 	mqtt->var_header.unsuback.properties =
 	    decode_buf_properties(body, length, &pos, &prop_len, true);
+	if (prop_len == (uint32_t)-1)
+		return MQTT_ERR_PROTOCOL;
 	buf.curpos = &body[0] + pos;
 
 	mqtt->payload.unsuback.ret_code_count = length - pos;
@@ -3060,11 +3154,9 @@ read_utf8_str(struct pos_buf *buf, mqtt_buf *val)
 	uint16_t length = 0;
 	int      ret    = read_uint16(buf, &length);
 	if (ret != 0) {
-		log_warn("uint 16 : %02x %02x", buf->curpos[0], buf->curpos[1]);
 		return ret;
 	}
 	if ((buf->endpos - buf->curpos) < length) {
-		log_warn("%d %d", buf->endpos - buf->curpos, length);
 		return MQTT_ERR_INVAL;
 	}
 
@@ -3581,6 +3673,9 @@ property *
 property_alloc(void)
 {
 	property *p = nni_zalloc(sizeof(property));
+	if (p == NULL) {
+		return NULL;
+	}
 	p->next     = NULL;
 	return p;
 }
@@ -3731,7 +3826,6 @@ property_set_value_strpair(uint8_t prop_id, const char *key, uint32_t key_len,
 	prop->data.p_type = STR_PAIR;
 	return prop;
 }
-
 property *
 property_parse(struct pos_buf *buf, property *prop, uint8_t prop_id,
     property_type_enum type, bool copy_value)
@@ -3745,81 +3839,81 @@ property_parse(struct pos_buf *buf, property *prop, uint8_t prop_id,
 	prop->id           = prop_id;
 	switch (type) {
 	case U8:
-		read_byte(buf, &prop->data.p_value.u8);
-		log_trace(
-		    "id: %d, value: %d (U8)", prop_id, prop->data.p_value.u8);
+		if (read_byte(buf, &prop->data.p_value.u8) != 0) goto err;
+		log_trace("id: %d, value: %d (U8)", prop_id, prop->data.p_value.u8);
 		break;
 	case U16:
-		read_uint16(buf, &prop->data.p_value.u16);
-		log_trace("id: %d, value: %d (U16)", prop_id,
-		    prop->data.p_value.u16);
+		if (read_uint16(buf, &prop->data.p_value.u16) != 0) goto err;
+		log_trace("id: %d, value: %d (U16)", prop_id, prop->data.p_value.u16);
 		break;
 	case U32:
-		read_uint32(buf, &prop->data.p_value.u32);
-		log_trace("id: %d, value: %u (U32)", prop_id,
-		    prop->data.p_value.u32);
+		if (read_uint32(buf, &prop->data.p_value.u32) != 0) goto err;
+		log_trace("id: %d, value: %u (U32)", prop_id, prop->data.p_value.u32);
 		break;
 	case VARINT:
 		if (read_variable_integer(buf, &prop->data.p_value.varint) != MQTT_SUCCESS) {
 			log_warn("parse varint failed!");
-			// TODO expose error in a handler
-			prop->data.p_value.varint = 0xFFFFFFFF;
+			goto err;
 		}
-		log_trace("id: %d, value: %d (VARINT)", prop_id,
-		    prop->data.p_value.varint);
+		log_trace("id: %d, value: %d (VARINT)", prop_id, prop->data.p_value.varint);
 		break;
 	case BINARY:
 		if (copy_value) {
 			mqtt_buf binary = { 0 };
-			if (read_utf8_str(buf, &binary) != 0)
+			if (read_utf8_str(buf, &binary) != 0) {
 				log_warn("Property decode error: Not UTF-8!");
-			else
+				goto err;
+			} else {
 				mqtt_buf_dup(&prop->data.p_value.binary, &binary);
+			}
 		} else {
-			read_utf8_str(buf, &prop->data.p_value.binary);
+			if (read_utf8_str(buf, &prop->data.p_value.binary) != 0) goto err;
 		}
-		log_trace("id: %d, value pointer: %p (BINARY)", prop_id,
-		    prop->data.p_value.binary.buf);
+		log_trace("id: %d, value pointer: %p (BINARY)", prop_id, prop->data.p_value.binary.buf);
 		break;
 	case STR:
 		if (copy_value) {
 			mqtt_buf str = { 0 };
-			if (read_utf8_str(buf, &str) != 0)
+			if (read_utf8_str(buf, &str) != 0) {
 				log_warn("Property decode error: Not UTF-8!");
-			else
+				goto err;
+			} else {
 				mqtt_buf_dup(&prop->data.p_value.str, &str);
+			}
 		} else {
-			read_utf8_str(buf, &prop->data.p_value.str);
+			if (read_utf8_str(buf, &prop->data.p_value.str) != 0) goto err;
 		}
 		log_trace("id: %d, value: %.*s (STR)", prop_id,
-		    prop->data.p_value.str.length,
-		    (const char *) prop->data.p_value.str.buf);
+		    prop->data.p_value.str.length, (const char *) prop->data.p_value.str.buf);
 		break;
 	case STR_PAIR:
 		if (copy_value) {
 			mqtt_kv kv = { 0 };
-			if (read_utf8_str(buf, &kv.key) != 0 || read_utf8_str(buf, &kv.value) != 0)
+			if (read_utf8_str(buf, &kv.key) != 0 || read_utf8_str(buf, &kv.value) != 0) {
 				log_warn("Property decode error: Not UTF-8!");
-			else
+				goto err;
+			} else {
 				mqtt_kv_dup(&prop->data.p_value.strpair, &kv);
+			}
 		} else {
-			read_utf8_str(buf, &prop->data.p_value.strpair.key);
-			read_utf8_str(buf, &prop->data.p_value.strpair.value);
+			if (read_utf8_str(buf, &prop->data.p_value.strpair.key) != 0) goto err;
+			if (read_utf8_str(buf, &prop->data.p_value.strpair.value) != 0) goto err;
 		}
 		log_debug("id: %d, value: '%.*s -> %.*s' (STR_PAIR)", prop_id,
-		    prop->data.p_value.strpair.key.length,
-		    prop->data.p_value.strpair.key.buf,
-		    prop->data.p_value.strpair.value.length,
-		    prop->data.p_value.strpair.value.buf);
+		    prop->data.p_value.strpair.key.length, prop->data.p_value.strpair.key.buf,
+		    prop->data.p_value.strpair.value.length, prop->data.p_value.strpair.value.buf);
 		break;
 
 	default:
 		log_error("Unknown type %d", type);
-		free(prop);
-		return NULL;
+		goto err;
 	}
 
 	return prop;
+
+err:
+	NNI_FREE_STRUCT(prop);
+	return NULL;
 }
 
 void
@@ -3865,7 +3959,7 @@ property_remove(property *prop_list, uint8_t prop_id)
 				} else {
 					p->next = NULL;
 				}
-				free(p_temp);
+				NNI_FREE_STRUCT(p_temp);
 				break;
 			}
 		}
@@ -3880,7 +3974,7 @@ property_remove(property *prop_list, uint8_t prop_id)
  * @return property* Returns the property pointer if found, NULL otherwise
  */
 property *
-property_get(property *prop, uint8_t prop_id)
+mqtt_property_get(property *prop, uint8_t prop_id)
 {
 	if (prop != NULL) {
 		for (property *p = prop->next; p != NULL; p = p->next) {
@@ -3983,13 +4077,206 @@ property_free(property *prop)
 				break;
 			}
 		}
-		free(p);
+		NNI_FREE_STRUCT(p);
 		p = NULL;
 	}
 	return 0;
 }
 
-// Check if repeated properties exist, for broker use only.
+// Purge all invalid properties for broker-to-client PUBLISH messages only.
+reason_code
+sanitize_out_pub_properties(property *prop)
+{
+    if (prop == NULL) {
+        return NNG_MQTT_SUCCESS;
+    }
+
+    // MQTT 5.0 Property ID up to 0x2A (42)
+    bool seen_properties[256] = { false };
+
+    property *prev = prop;
+    property *curr = prop->next;
+
+    while (curr != NULL) {
+        uint8_t prop_id = curr->id;
+        bool is_valid = true;
+
+        // 1. Check for duplicates
+        // USER_PROPERTY and SUBSCRIPTION_IDENTIFIER can appear multiple times
+        if (prop_id != USER_PROPERTY && prop_id != SUBSCRIPTION_IDENTIFIER) {
+            if (seen_properties[prop_id]) {
+                log_warn("Duplicated property ID: 0x%02X found, marking for removal.", prop_id);
+                is_valid = false;
+            } else {
+                seen_properties[prop_id] = true;
+            }
+        }
+
+        // 2. Strict Whitelist & Value Validation for PUBLISH
+        if (is_valid) {
+            switch (prop_id) {
+            case PAYLOAD_FORMAT_INDICATOR: // 0x01
+                if (curr->data.p_value.u8 > 1) {
+                    log_warn("Invalid boolean value for property 0x%02X: %d", prop_id, curr->data.p_value.u8);
+                    is_valid = false;
+                }
+                break;
+
+            case RESPONSE_TOPIC: // 0x08
+                if (memchr((const char *) curr->data.p_value.str.buf, '+', curr->data.p_value.str.length) != NULL ||
+                    memchr((const char *) curr->data.p_value.str.buf, '#', curr->data.p_value.str.length) != NULL) {
+                    log_warn("RESPONSE_TOPIC contains wildcard!");
+                    is_valid = false;
+                }
+                break;
+
+            case SUBSCRIPTION_IDENTIFIER: // 0x0B
+                if (curr->data.p_value.varint == 0 || curr->data.p_value.varint > 268435455) {
+                    log_info("SUBSCRIPTION_IDENTIFIER invalid value: %d", curr->data.p_value.varint);
+                    is_valid = false;
+                }
+                break;
+
+            case TOPIC_ALIAS: // 0x23
+                if (curr->data.p_value.u16 == 0) {
+                    log_info("TOPIC_ALIAS cannot be 0!");
+                    is_valid = false;
+                }
+                break;
+
+            case MESSAGE_EXPIRY_INTERVAL: // 0x02
+            case CONTENT_TYPE:            // 0x03
+            case CORRELATION_DATA:        // 0x09
+            case USER_PROPERTY:           // 0x26
+                break;
+
+            case WILL_DELAY_INTERVAL:     // 0x18
+                log_info("Removing forbidden Will Delay Interval (0x18) from PUBLISH.");
+                is_valid = false;
+                break;
+
+            default:
+                // Any other property is strictly forbidden in a PUBLISH message
+                log_warn("found invalid property ID: 0x%02X from PUBLISH.", prop_id);
+                is_valid = false;
+                return PROTOCOL_ERROR;
+            }
+        }
+
+        // 3. Remove invalid properties from the linked list
+        if (!is_valid) {
+            prev->next = curr->next;
+
+            // Free the memory of the string/binary payload inside the property if necessary
+			if (curr->data.is_copy) {
+				switch (curr->data.p_type) {
+				case STR:
+					mqtt_buf_free(&curr->data.p_value.str);
+					break;
+				case BINARY:
+					mqtt_buf_free(&curr->data.p_value.binary);
+					break;
+				case STR_PAIR:
+					mqtt_kv_free(&curr->data.p_value.strpair);
+					break;
+				default:
+					break;
+				}
+			}
+
+            // Free the node itself
+            free(curr);
+
+            // Advance curr without moving prev
+            curr = prev->next;
+        } else {
+            prev = curr;
+            curr = curr->next;
+        }
+    }
+
+    return NNG_MQTT_SUCCESS;
+}
+
+// Check properties for broker-to-client PUBLISH messages only.
+// Strictly enforces MQTT v5.0 Section 3.3.2.3 (PUBLISH Properties).
+reason_code
+check_downstream_pub_properties(property *prop)
+{
+    if (prop == NULL) {
+        return NNG_MQTT_SUCCESS;
+    }
+
+    // MQTT 5.0 Property ID up to 0x2A (42)
+    bool seen_properties[256] = { false };
+
+    for (property *p1 = prop->next; p1 != NULL; p1 = p1->next) {
+        uint8_t prop_id = p1->id;
+
+        // Check if repeated properties exist
+        // USER_PROPERTY and SUBSCRIPTION_IDENTIFIER can appear multiple times
+        if (prop_id != USER_PROPERTY && prop_id != SUBSCRIPTION_IDENTIFIER) {
+            if (seen_properties[prop_id]) {
+                log_warn("Duplicated property ID: 0x%02X in downstream PUBLISH!", prop_id);
+                return PROTOCOL_ERROR;
+            }
+            seen_properties[prop_id] = true;
+        }
+
+        // Validate specific PUBLISH properties using a strict whitelist approach
+        switch (prop_id) {
+        case PAYLOAD_FORMAT_INDICATOR: // 0x01
+            if (p1->data.p_value.u8 > 1) {
+                log_warn("Invalid boolean value for property 0x%02X: %d", prop_id, p1->data.p_value.u8);
+                return PROTOCOL_ERROR;
+            }
+            break;
+
+        case RESPONSE_TOPIC: // 0x08
+            if (memchr((const char *) p1->data.p_value.str.buf, '+', p1->data.p_value.str.length) != NULL ||
+                memchr((const char *) p1->data.p_value.str.buf, '#', p1->data.p_value.str.length) != NULL) {
+                log_warn("RESPONSE_TOPIC contains wildcard!");
+                return PROTOCOL_ERROR;
+            }
+            break;
+
+        case SUBSCRIPTION_IDENTIFIER: // 0x0B
+            // Broker to Client PUBLISH can contain Sub ID. Must be > 0 and <= 268,435,455.
+            if (p1->data.p_value.varint == 0 || p1->data.p_value.varint > 268435455) {
+                log_warn("SUBSCRIPTION_IDENTIFIER invalid value: %d", p1->data.p_value.varint);
+                return PROTOCOL_ERROR;
+            }
+            break;
+
+        case TOPIC_ALIAS: // 0x23
+            if (p1->data.p_value.u16 == 0) {
+                log_warn("TOPIC_ALIAS cannot be 0!");
+                return TOPIC_ALIAS_INVALID;
+            }
+            break;
+
+        case MESSAGE_EXPIRY_INTERVAL: // 0x02
+        case CONTENT_TYPE:            // 0x03
+        case CORRELATION_DATA:        // 0x09
+        case USER_PROPERTY:           // 0x26
+            // Valid PUBLISH properties that require no specific value bound checks here
+            break;
+
+        case WILL_DELAY_INTERVAL:     // 0x18
+            // Explicitly catch the known bug scenario for clearer logging
+            log_warn("Will Delay Interval (0x18) is strictly forbidden in PUBLISH packets!");
+            return PROTOCOL_ERROR;
+
+        default:
+            // STRICT WHITELIST: Any other property falls here and is rejected
+            log_warn("Invalid property ID leaked into PUBLISH message: 0x%02X!", prop_id);
+            return PROTOCOL_ERROR;
+        }
+    }
+
+    return NNG_MQTT_SUCCESS;
+}
+
 // Check if repeated properties exist and validate property bounds, for broker use only.
 // msg as NULL indicates it is a CONNECT aciton
 reason_code
@@ -4004,7 +4291,7 @@ check_properties(property *prop, nni_msg *msg)
 		}
 	}
 	if (prop == NULL) {
-		return SUCCESS;
+		return NNG_MQTT_SUCCESS;
 	}
 
 	// MQTT 5.0 Property ID up to 0x2A (42)
@@ -4070,6 +4357,10 @@ check_properties(property *prop, nni_msg *msg)
 					return SERVER_UNAVAILABLE;
 				}
 			}
+			if (msg == NULL || type == CMD_CONNECT) {
+				log_error("Topic Alias is not allowed in CONNECT msg!");
+				return SERVER_UNAVAILABLE;
+			}
 			break;
 
 		case RESPONSE_TOPIC: // 0x08
@@ -4098,7 +4389,40 @@ check_properties(property *prop, nni_msg *msg)
 		}
 	}
 
-	return SUCCESS;
+	return NNG_MQTT_SUCCESS;
+}
+
+// Will properties live inside a CONNECT, so check_properties() cannot tell them
+// apart from the CONNECT's own properties, both reach it with a NULL msg.
+reason_code
+check_will_properties(property *prop)
+{
+	reason_code rc = check_properties(prop, NULL);
+
+	if (rc != NNG_MQTT_SUCCESS || prop == NULL) {
+		return rc;
+	}
+
+	for (property *p = prop->next; p != NULL; p = p->next) {
+		switch (p->id) {
+		case WILL_DELAY_INTERVAL:
+		case PAYLOAD_FORMAT_INDICATOR:
+		case MESSAGE_EXPIRY_INTERVAL:
+		case CONTENT_TYPE:
+		case RESPONSE_TOPIC:
+		case CORRELATION_DATA:
+		case USER_PROPERTY:
+			break;
+
+		default:
+			log_warn("Property 0x%02X not allowed in Will "
+			         "Properties!",
+			    p->id);
+			return MALFORMED_PACKET;
+		}
+	}
+
+	return NNG_MQTT_SUCCESS;
 }
 
 /**
@@ -4118,39 +4442,50 @@ decode_buf_properties(uint8_t *packet, uint32_t packet_len, uint32_t *pos,
 	property *list        = NULL;
 
 	if (current_pos >= msg_len) {
+		log_debug("msg len is not enough for decoding");
+		*len = (uint32_t)-1;
 		return NULL;
 	}
 
 	if ((rv = read_variable_int(msg_body + current_pos,
 	         msg_len - current_pos, &prop_len, &bytes)) != 0) {
-		*len = 0;
+		*len = (uint32_t)-1;
+		log_warn("reamining len is invalid");
 		return NULL;
 	}
 	current_pos += bytes;
+
 	if (prop_len == 0) {
-		goto out;
+		*pos = current_pos;
+		*len = 0;
+		return NULL;
+	}
+
+
+	if (msg_len - current_pos < prop_len) {
+		log_warn("Malformed packet: property len > remaining len!");
+		*len = (uint32_t)-1;
+		return NULL;
+	}
+
+	uint8_t prop_id = 0;
+	list            = property_alloc();
+	if (list == NULL) {
+		*len = (uint32_t) -1;
+		return NULL;
 	}
 	struct pos_buf buf = {
 		.curpos = &msg_body[current_pos],
 		.endpos = &msg_body[current_pos + prop_len],
 	};
-
 	log_debug("remain len %d prop len %d curpos %p endpos %p", msg_len, prop_len, buf.curpos, buf.endpos);
-	if (msg_len - current_pos < prop_len) {
-		log_warn("Malformed packet: property len > remaining len!");
-		goto out;
-	}
-	uint8_t prop_id = 0;
-	list            = property_alloc();
-	// for security sake
 	property *tail  = list;
-	/* Check properties appearance time */
-	// TODO
+
 	while (buf.curpos < buf.endpos) {
 		if (0 != read_byte(&buf, &prop_id)) {
 			property_free(list);
-			list = NULL;
-			break;
+			*len = (uint32_t)-1;
+			return NULL;
 		}
 		property *         cur_prop = NULL;
 		property_type_enum type     = property_get_value_type(prop_id);
@@ -4158,15 +4493,13 @@ decode_buf_properties(uint8_t *packet, uint32_t packet_len, uint32_t *pos,
 		    property_parse(&buf, cur_prop, prop_id, type, copy_value);
 		if (cur_prop == NULL) {
 			property_free(list);
-			list = NULL;
-			break;
+			*len = (uint32_t)-1;
+			return NULL;
 		}
-		// O(1) complexity
 		tail->next = cur_prop;
 		tail = cur_prop;
 	}
 
-out:
 	current_pos += (prop_len);
 	*pos = current_pos;
 	*len = prop_len;
@@ -4471,7 +4804,11 @@ nni_mqtt_pubres_decode(nng_msg *msg, uint16_t *packet_id, uint8_t *reason_code,
 	uint32_t prop_len = 0;
 
 	*prop = decode_properties(msg, &pos, &prop_len, false);
-	if (check_properties(*prop, msg) != SUCCESS) {
+	if (prop_len == (uint32_t) -1) {
+		log_warn("Malformed Property");
+		return PROTOCOL_ERROR;
+	}
+	if (check_properties(*prop, msg) != NNG_MQTT_SUCCESS) {
 		property_free(*prop);
 		*prop = NULL;
 		return PROTOCOL_ERROR;
@@ -4554,4 +4891,194 @@ mqtt_get_next_packet_id(nni_atomic_int *id)
 		nni_atomic_set(id, 1);
 	}
 	return (uint16_t)(packet_id & 0xFFFF);
+}
+
+static inline int
+fast_read_varint(const uint8_t *ptr, uint32_t max_len, uint32_t *value, uint32_t *used_bytes)
+{
+	uint32_t val = 0;
+	uint32_t mult = 1;
+	for (uint32_t i = 0; i < 4; i++) {
+		if (i >= max_len) return -1;
+		uint8_t b = ptr[i];
+		val += (b & 0x7F) * mult;
+		mult *= 128;
+		if ((b & 0x80) == 0) {
+			*value = val;
+			*used_bytes = i + 1;
+			return 0;
+		}
+	}
+	return -1;
+}
+
+bool
+nni_mqtt_msg_read_expiry(nng_msg *msg, uint32_t *expiry_val)
+{
+	if (msg == NULL) {
+		return false;
+	}
+
+	const uint8_t *body = (const uint8_t *) nng_msg_body(msg);
+	size_t len = nng_msg_len(msg);
+	uint32_t pos = 0;
+
+	if (pos + 2 > len) {
+		return false;
+	}
+	uint16_t tlen;
+	NNI_GET16(body + pos, tlen);
+	pos += 2 + tlen;
+
+	const uint8_t *header = (const uint8_t *) nni_msg_header(msg);
+	if (header == NULL) {
+		return false;
+	}
+	uint8_t qos = (header[0] & 0x06) >> 1;
+	if (qos > 0) {
+		pos += 2;
+	}
+
+	if (pos >= len) {
+		return false;
+	}
+
+	uint32_t prop_len = 0;
+	uint32_t used_bytes = 0;
+	if (fast_read_varint(body + pos, len - pos, &prop_len, &used_bytes) != 0) {
+		return false;
+	}
+	pos += used_bytes;
+
+	if (prop_len == 0 || pos + prop_len > len) {
+		return false;
+	}
+
+	uint32_t end_pos = pos + prop_len;
+
+	while (pos < end_pos) {
+		uint8_t prop_id = body[pos++];
+
+		if (prop_id == MESSAGE_EXPIRY_INTERVAL) {
+			if (pos + 4 > end_pos) {
+				return false;
+			}
+			NNI_GET32(body + pos, *expiry_val);
+			return true;
+		}
+
+		switch (prop_id) {
+		case PAYLOAD_FORMAT_INDICATOR:
+		case REQUEST_PROBLEM_INFORMATION:
+		case REQUEST_RESPONSE_INFORMATION:
+		case PUBLISH_MAXIMUM_QOS:
+		case RETAIN_AVAILABLE:
+		case WILDCARD_SUBSCRIPTION_AVAILABLE:
+		case SUBSCRIPTION_IDENTIFIER_AVAILABLE:
+		case SHARED_SUBSCRIPTION_AVAILABLE:
+			pos += 1;
+			break;
+
+		case SERVER_KEEP_ALIVE:
+		case RECEIVE_MAXIMUM:
+		case TOPIC_ALIAS_MAXIMUM:
+		case TOPIC_ALIAS:
+			pos += 2;
+			break;
+
+		case WILL_DELAY_INTERVAL:
+		case MAXIMUM_PACKET_SIZE:
+		case SESSION_EXPIRY_INTERVAL:
+			pos += 4;
+			break;
+
+		case SUBSCRIPTION_IDENTIFIER:
+			if (fast_read_varint(body + pos, end_pos - pos, &used_bytes, &used_bytes) != 0) {
+				return false;
+			}
+			pos += used_bytes;
+			break;
+
+		case CONTENT_TYPE:
+		case RESPONSE_TOPIC:
+		case ASSIGNED_CLIENT_IDENTIFIER:
+		case AUTHENTICATION_METHOD:
+		case AUTHENTICATION_DATA:
+		case RESPONSE_INFORMATION:
+		case SERVER_REFERENCE:
+		case REASON_STRING:
+		case CORRELATION_DATA:
+			if (pos + 2 > end_pos) {
+				return false;
+			}
+			uint16_t slen;
+			NNI_GET16(body + pos, slen);
+			pos += 2 + slen;
+			break;
+
+		case USER_PROPERTY:
+			if (pos + 2 > end_pos) {
+				return false;
+			}
+			uint16_t klen;
+			NNI_GET16(body + pos, klen);
+			pos += 2 + klen;
+			if (pos + 2 > end_pos) {
+				return false;
+			}
+			uint16_t vlen;
+			NNI_GET16(body + pos, vlen);
+			pos += 2 + vlen;
+			break;
+
+		default:
+			return false;
+		}
+	}
+
+	return false;
+}
+
+// Only used for decoding necessary V5 PUBLISH Porperty to be used at
+// Protocol & Transport (nmq_mqtt.c & broker_tcp.c) layer.
+// Will marks msg as decoded for performance, because only expiry prop is needed.
+void
+decode_pub_msg_expiry_property(nng_msg *msg)
+{
+    uint32_t expiry_val = 0;
+    if (!nni_mqtt_msg_read_expiry(msg, &expiry_val)) {
+        return;
+    }
+
+    nni_mqtt_proto_data *mqtt = nni_msg_get_proto_data(msg);
+    if (mqtt == NULL) {
+        if (nni_mqtt_msg_proto_data_alloc(msg) != 0) {
+            return;
+        }
+        mqtt = nni_msg_get_proto_data(msg);
+    }
+
+    property *prop_list = nni_mqtt_msg_get_publish_property(msg);
+    if (prop_list == NULL) {
+        prop_list = property_alloc();
+        if (prop_list == NULL) {
+            return;
+        }
+        nni_mqtt_msg_set_publish_property(msg, prop_list);
+    }
+
+    property_data *data = property_get_value(prop_list, MESSAGE_EXPIRY_INTERVAL);
+    if (data != NULL) {
+        data->p_value.u32 = expiry_val;
+    } else {
+        property *new_node = property_set_value_u32(MESSAGE_EXPIRY_INTERVAL, expiry_val);
+        if (new_node != NULL) {
+            property_append(prop_list, new_node);
+        } else {
+            return;
+        }
+    }
+
+    mqtt->fixed_header.common.packet_type = NNG_MQTT_PUBLISH;
+    mqtt->initialized = true;
 }

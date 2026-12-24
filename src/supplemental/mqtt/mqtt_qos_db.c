@@ -1,6 +1,8 @@
-#include "mqtt_qos_db.h"
-#include "core/nng_impl.h"
 #include "nng/nng.h"
+#include "mqtt_qos_db.h"
+#include "nng/supplemental/nanolib/log.h"
+#include "core/nng_impl.h"
+#include "nng/protocol/mqtt/mqtt_parser.h"
 #include "nng/supplemental/sqlite/sqlite3.h"
 #include "nng/supplemental/nanolib/cvector.h"
 #include "supplemental/mqtt/mqtt_msg.h"
@@ -107,7 +109,9 @@ create_pipe_client_table(sqlite3 *db)
 	char sql[] = "CREATE TABLE IF NOT EXISTS " table_pipe_client ""
 	             "(id INTEGER PRIMARY KEY  AUTOINCREMENT, "
 	             " pipe_id    INTEGER NOT NULL, "
-	             " client_id  TEXT NOT NULL)";
+	             " client_id  TEXT NOT NULL);"
+	             "CREATE INDEX IF NOT EXISTS idx_pipe_id ON "
+	             table_pipe_client "(pipe_id)";
 	return sqlite3_exec(db, sql, 0, 0, 0);
 }
 
@@ -121,7 +125,11 @@ create_main_table(sqlite3 *db)
 	             " qos  TINYINT NOT NULL , "
 	             " m_id INTEGER NOT NULL , "
 	             " ts DATETIME DEFAULT CURRENT_TIMESTAMP "
-	             " )";
+	             " );"
+	             "CREATE INDEX IF NOT EXISTS idx_main_pipe_packet ON "
+	             table_main "(p_id, packet_id);"
+	             "CREATE INDEX IF NOT EXISTS idx_main_message ON "
+	             table_main "(m_id)";
 
 	return sqlite3_exec(db, sql, 0, 0, 0);
 }
@@ -312,7 +320,7 @@ get_id_by_p_id(sqlite3 *db, int64_t p_id, uint16_t packet_id, uint8_t *out_qos,
 	sqlite3_reset(stmt);
 
 	sqlite3_bind_int64(stmt, 1, p_id);
-	sqlite3_bind_int(stmt, 2, packet_id);
+	sqlite3_bind_int64(stmt, 2, packet_id);
 	if (SQLITE_ROW == sqlite3_step(stmt)) {
 		id        = sqlite3_column_int64(stmt, 0);
 		*out_qos  = sqlite3_column_int(stmt, 1);
@@ -335,7 +343,7 @@ insert_main(
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
 	sqlite3_bind_int64(stmt, 1, p_id);
-	sqlite3_bind_int(stmt, 2, packet_id);
+	sqlite3_bind_int64(stmt, 2, packet_id);
 	sqlite3_bind_int(stmt, 3, qos);
 	sqlite3_bind_int64(stmt, 4, m_id);
 	sqlite3_step(stmt);
@@ -356,7 +364,7 @@ update_main(
 	sqlite3_bind_int(stmt, 1, qos);
 	sqlite3_bind_int64(stmt, 2, m_id);
 	sqlite3_bind_int64(stmt, 3, p_id);
-	sqlite3_bind_int(stmt, 4, packet_id);
+	sqlite3_bind_int64(stmt, 4, packet_id);
 	sqlite3_step(stmt);
 	sqlite3_finalize(stmt);
 	return sqlite3_exec(db, "COMMIT;", 0, 0, 0);
@@ -650,12 +658,14 @@ nni_mqtt_qos_db_get_one(sqlite3 *db, uint32_t pipe_id, uint16_t *packet_id)
 	    "" table_main " AS main ON  main.p_id = pipe.id JOIN " table_msg ""
 	    " AS msg ON "
 	    " main.m_id = msg.id WHERE pipe.pipe_id = ? AND main.m_id > 0 "
-	    "LIMIT 1";
+	    "ORDER BY main.id LIMIT 1";
 
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
-	sqlite3_bind_int(stmt, 1, pipe_id);
+	// pipe ids exceed INT32_MAX; a 32-bit bind turns them negative and
+	// misses the row written by the 64-bit binds in set_pipe
+	sqlite3_bind_int64(stmt, 1, pipe_id);
 
 	if (SQLITE_ROW == sqlite3_step(stmt)) {
 		*packet_id     = sqlite3_column_int64(stmt, 0);
@@ -674,19 +684,42 @@ nni_mqtt_qos_db_get_one(sqlite3 *db, uint32_t pipe_id, uint16_t *packet_id)
 	return msg;
 }
 
+int
+nni_mqtt_qos_db_foreach_id(
+    sqlite3 *db, uint32_t pipe_id, nni_qos_db_id_cb cb, void *arg)
+{
+	const char sql[] = "SELECT packet_id FROM " table_main
+	    " WHERE p_id = (SELECT id FROM " table_pipe_client
+	    " WHERE pipe_id = ?) AND m_id > 0 ORDER BY id";
+	sqlite3_stmt *stmt;
+	int           rc, rv = 0;
+
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+		return NNG_EINTERNAL;
+	}
+	sqlite3_bind_int64(stmt, 1, pipe_id);
+	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+		if ((rv = cb(arg, (uint16_t) sqlite3_column_int(stmt, 0))) != 0) {
+			break;
+		}
+	}
+	sqlite3_finalize(stmt);
+	return rv != 0 || rc == SQLITE_DONE ? rv : NNG_EINTERNAL;
+}
+
 void
 nni_mqtt_qos_db_remove(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id)
 {
 	sqlite3_stmt *stmt;
-	char *sql = "DELETE FROM " table_main " AS main WHERE main.p_id = "
-	            "(SELECT pipe.id FROM " table_pipe_client ""
-	            " AS pipe where  pipe.pipe_id = ? AND packet_id = ?)";
+	char *sql = "DELETE FROM " table_main " WHERE p_id = "
+	            "(SELECT id FROM " table_pipe_client " WHERE pipe_id = ?)"
+	            " AND packet_id = ?";
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
 
-	sqlite3_bind_int(stmt, 1, pipe_id);
-	sqlite3_bind_int(stmt, 2, packet_id);
+	sqlite3_bind_int64(stmt, 1, pipe_id);
+	sqlite3_bind_int64(stmt, 2, packet_id);
 	sqlite3_step(stmt);
 
 	sqlite3_finalize(stmt);
@@ -704,7 +737,7 @@ nni_mqtt_qos_db_remove_by_pipe(sqlite3 *db, uint32_t pipe_id)
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
 
-	sqlite3_bind_int(stmt, 1, pipe_id);
+	sqlite3_bind_int64(stmt, 1, pipe_id);
 	sqlite3_step(stmt);
 
 	sqlite3_finalize(stmt);
@@ -815,6 +848,7 @@ nni_mqtt_qos_db_find_retain(sqlite3 *db, const char *topic_pattern)
 {
 	nni_msg * msg     = NULL;
 	nni_msg **msg_vec = NULL;
+	char **   expired_topics = NULL;
 
 	char *topic_str = nng_strdup(topic_pattern);
 
@@ -824,40 +858,74 @@ nni_mqtt_qos_db_find_retain(sqlite3 *db, const char *topic_pattern)
 		}
 	}
 
-	char sql[] = "SELECT msg, proto_ver FROM " table_retain " WHERE topic GLOB ";
-
-	size_t full_sql_sz = strlen(sql) + strlen(topic_str) + 10;
-	char * full_sql    = nni_zalloc(full_sql_sz);
-	snprintf(full_sql, full_sql_sz, "%s '%s'", sql, topic_str);
+	char sql[] = "SELECT msg, proto_ver FROM " table_retain " WHERE topic GLOB ?";
 
 	sqlite3_stmt *stmt;
 
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, full_sql,
-	    strlen(full_sql), &stmt, 0);
-	sqlite3_reset(stmt);
 
+	int rc = sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
+	if (rc != SQLITE_OK) {
+		sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		nng_strfree(topic_str);
+		return NULL;
+	}
+
+	rc = sqlite3_bind_text(stmt, 1, topic_str, strlen(topic_str), SQLITE_TRANSIENT);
+	if (rc != SQLITE_OK) {
+		sqlite3_exec(db, "ROLLBACK;", 0, 0, 0);
+		sqlite3_finalize(stmt);
+		nng_strfree(topic_str);
+		return NULL;
+	}
 	while (SQLITE_ROW == sqlite3_step(stmt)) {
-		size_t   nbyte = (size_t) sqlite3_column_bytes16(stmt, 0);
-		uint8_t *bytes = sqlite3_malloc(nbyte);
-		memcpy(bytes, sqlite3_column_blob(stmt, 0), nbyte);
-		msg = nni_msg_deserialize(bytes, nbyte);
-		sqlite3_free(bytes);
+		size_t      nbyte = (size_t) sqlite3_column_bytes16(stmt, 0);
+		const void *blob  = sqlite3_column_blob(stmt, 0);
+		if (nbyte > 0 && blob == NULL) {
+			continue;
+		}
+		// uint8_t *bytes = sqlite3_malloc(nbyte);
+		// if (bytes == NULL) {
+		// 	continue;
+		// }
+		// memcpy(bytes, blob, nbyte);
+		// msg = nni_msg_deserialize(bytes, nbyte);
+		// sqlite3_free(bytes);
+		msg = nni_msg_deserialize((uint8_t *) blob, nbyte);
+        if (msg == NULL) {
+            continue;
+        }
+
 		uint8_t proto_ver = sqlite3_column_int(stmt, 1);
 		nni_mqtt_msg_proto_data_alloc(msg);
-		if(proto_ver == MQTT_PROTOCOL_VERSION_v5) {
+		if (proto_ver == MQTT_PROTOCOL_VERSION_v5) {
 			nni_mqttv5_msg_decode(msg);
-		}else {
+		} else {
 			nni_mqtt_msg_decode(msg);
 		}
-		nni_mqtt_msg_set_publish_proto_version(msg, proto_ver);
-		cvector_push_back(msg_vec, msg);
+		if (is_msg_expired(msg)) {
+			uint16_t tlen = 0;
+            const char *real_topic = nni_msg_get_pub_topic(msg, &tlen);
+            if (real_topic != NULL && tlen > 0) {
+                cvector_push_back(expired_topics, nng_strndup(real_topic, tlen));
+            }
+            nni_msg_free(msg);
+        } else {
+            nni_mqtt_msg_set_publish_proto_version(msg, proto_ver);
+            cvector_push_back(msg_vec, msg);
+        }
+
 	}
 
 	sqlite3_finalize(stmt);
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	for (size_t i = 0; i < cvector_size(expired_topics); i++) {
+        nni_mqtt_qos_db_remove_retain(db, expired_topics[i]);
+        nng_strfree(expired_topics[i]);
+    }
+    cvector_free(expired_topics);
+
 	nng_strfree(topic_str);
-	nng_free(full_sql, full_sql_sz);
 
 	return msg_vec;
 }
@@ -899,7 +967,8 @@ nni_mqtt_qos_db_set_client_msg(sqlite3 *db, uint32_t pipe_id,
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
-	sqlite3_bind_int(stmt, 1, pipe_id);
+	// 64-bit like the readers: pipe ids exceed INT32_MAX
+	sqlite3_bind_int64(stmt, 1, pipe_id);
 	sqlite3_bind_int64(stmt, 2, packet_id);
 	sqlite3_bind_blob64(stmt, 3, blob, len, SQLITE_TRANSIENT);
 	sqlite3_bind_int(stmt, 4, proto_ver);
@@ -928,7 +997,7 @@ nni_mqtt_qos_db_get_client_msg(
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
 	sqlite3_bind_int64(stmt, 1, pipe_id);
-	sqlite3_bind_int(stmt, 2, packet_id);
+	sqlite3_bind_int64(stmt, 2, packet_id);
 	sqlite3_bind_text(
 	    stmt, 3, config_name, strlen(config_name), SQLITE_TRANSIENT);
 
@@ -963,7 +1032,7 @@ nni_mqtt_qos_db_remove_client_msg(
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
 	sqlite3_bind_int64(stmt, 1, pipe_id);
-	sqlite3_bind_int(stmt, 2, packet_id);
+	sqlite3_bind_int64(stmt, 2, packet_id);
 	sqlite3_bind_text(
 	    stmt, 3, config_name, strlen(config_name), SQLITE_TRANSIENT);
 	sqlite3_step(stmt);

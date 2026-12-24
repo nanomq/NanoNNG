@@ -1,20 +1,11 @@
 #include "nng/supplemental/nanolib/conf.h"
+#include "nng/supplemental/nanolib/nanolib.h"
 
+#include "nng/supplemental/nanolib/cJSON.h"
 #include "nuts.h"
 
-#if defined(ENABLE_NANOMQ_TESTS)
-#define OLD_CONF_PATH                                            \
-	"../../../../../nng/src/supplemental/nanolib/test_conf/" \
-	"nmq_old_test.conf"
-#define CONF_PATH \
-	"../../../../../nng/src/supplemental/nanolib/test_conf/nmq_test.conf"
-#else
-#define OLD_CONF_PATH \
-	"../../../../src/supplemental/nanolib/test_conf/nmq_old_test.conf"
-#define CONF_PATH \
-	"../../../../src/supplemental/nanolib/test_conf/nmq_test.conf"
-#endif
-
+#define OLD_CONF_PATH NANOMQ_TEST_CONF_DIR "/nmq_old_test.conf"
+#define CONF_PATH NANOMQ_TEST_CONF_DIR "/nmq_test.conf"
 
 conf *
 get_test_conf(const char *conf_path)
@@ -80,6 +71,7 @@ test_conf_parse(void)
 	conf *conf = get_test_conf(OLD_CONF_PATH);
 	NUTS_TRUE(conf != NULL);
 	conf_parse(conf);
+	NUTS_ASSERT(conf->url != NULL);
 	NUTS_TRUE(strncmp(conf->url, "nmq-tcp://0.0.0.0:1883", 22) == 0);
 
 	print_conf(conf);
@@ -94,6 +86,7 @@ test_conf_parse_ver2(void)
 	conf *conf = get_test_conf(CONF_PATH);
 	NUTS_TRUE(conf != NULL);
 	conf_parse_ver2(conf);
+	NUTS_ASSERT(conf->url != NULL);
 	NUTS_TRUE(strncmp(conf->url, "nmq-tcp://0.0.0.0:1883", 22) == 0);
 
 	print_conf(conf);
@@ -117,7 +110,8 @@ test_get_size_edge_cases(void)
 	NUTS_TRUE(size == 10 * 1024 * 1024);
 
 	// Test number without unit
-	NUTS_FAIL(get_size(str_no_unit, &size), -1);
+	NUTS_PASS(get_size(str_no_unit, &size));
+	NUTS_TRUE(size == 100);
 }
 
 void
@@ -289,7 +283,90 @@ test_get_time_days(void)
 	// If not supported, should fail gracefully
 }
 
+/** Verifies bridge TLS policy, defaults, and ownership of the SNI string. */
+void
+test_bridge_tls_verification_config(void)
+{
+	const char *cases[] = {
+	    "{\"verify_peer\":true,\"sni\":\"server.test\","
+	    "\"fail_if_no_peer_cert\":true}",
+	    "{\"verify_peer\":false,\"fail_if_no_peer_cert\":false}",
+	    "{}"
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		conf_bridge_node node = { 0 };
+		conf_sqlite      sqlite = { 0 };
+		cJSON           *obj = cJSON_Parse(
+		    "{\"test\":{\"server\":\"tls+nmq-tcp://server.test:8883\"}}");
+		cJSON           *tls = cJSON_Parse(cases[i]);
+
+		NUTS_ASSERT(obj != NULL && tls != NULL);
+		cJSON_AddItemToObject(cJSON_GetObjectItem(obj, "test"), "ssl", tls);
+		conf_bridge_node_init(&node);
+		// Explicit false must overwrite a previously enabled policy.
+		if (i == 1) {
+			node.tls.verify_peer = true;
+			node.tls.set_fail = true;
+		}
+		conf_bridge_node_parse(&node, &sqlite,
+		    cJSON_GetObjectItem(obj, "test"));
+		cJSON_Delete(obj);
+		NUTS_TRUE(node.tls.enable);
+		NUTS_TRUE(node.tls.verify_peer == (i == 0));
+		NUTS_TRUE(node.tls.set_fail == (i == 0));
+		if (i == 0) {
+			NUTS_TRUE(node.tls.sni != NULL);
+			if (node.tls.sni != NULL) {
+				NUTS_TRUE(strcmp(node.tls.sni, "server.test") == 0);
+			}
+		} else {
+			NUTS_TRUE(node.tls.sni == NULL);
+		}
+		conf_bridge_node_destroy(&node);
+		NUTS_TRUE(node.tls.sni == NULL);
+	}
+}
+
+static void
+test_bridge_parallel_config(void)
+{
+	const struct {
+		const char *value;
+		uint64_t expected;
+	} cases[] = {
+		{ "0", 2 }, { "3", 3 }, { "-1", UINT64_MAX },
+		{ "1.5", UINT64_MAX }, { "2147483648", UINT64_MAX },
+		{ "\"3\"", UINT64_MAX },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		conf_bridge_node node = { 0 };
+		conf_sqlite defaults = { 0 };
+		cJSON *obj = cJSON_Parse(
+		    "{\"test\":{\"server\":\"mqtt-tcp://localhost:1883\"}}");
+		NUTS_ASSERT(obj != NULL);
+		cJSON *bridge = cJSON_GetObjectItem(obj, "test");
+		NUTS_ASSERT(cJSON_AddItemToObject(bridge, "max_parallel_processes",
+		    cJSON_Parse(cases[i].value)));
+		if (i < 2) {
+			NUTS_ASSERT(cJSON_AddNumberToObject(bridge,
+			    "max_send_queue_len", i == 0 ? 0 : 32) != NULL);
+		}
+		conf_bridge_node_init(&node);
+		conf_bridge_node_parse(&node, &defaults, bridge);
+		NUTS_ASSERT(node.ctx_msgs != NULL);
+		NUTS_TRUE(nng_lmq_cap(node.ctx_msgs) == (i == 0 ? 0 : i == 1 ? 32 : 24));
+		NUTS_TRUE(node.parallel == cases[i].expected);
+		NUTS_TRUE(node.bridge_aio_count == 0);
+		conf_bridge_node_destroy(&node);
+		cJSON_Delete(obj);
+	}
+}
+
 NUTS_TESTS = {
+   {"bridge parallel config", test_bridge_parallel_config},
+   {"bridge TLS verification config", test_bridge_tls_verification_config},
+
    {"get size", test_get_size},
    {"get time", test_get_time},
    {"conf parse v2", test_conf_parse_ver2},

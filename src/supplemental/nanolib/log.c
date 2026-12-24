@@ -3,14 +3,25 @@
 #include "nng/supplemental/nanolib/file.h"
 #include "core/nng_impl.h"
 #include "core/defs.h"
-#define INDEX_FILE_NAME ".idx"
 
+#define INDEX_FILE_NAME ".idx"
 #define MAX_CALLBACKS 10
 
 #if NNG_PLATFORM_WINDOWS
 #include <share.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#define ssize_t int  /* Windows doesn't have ssize_t */
 #define nano_localtime(t, pTm) localtime_s(pTm, t)
 #else
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/types.h>
+#if !defined(NNG_PLATFORM_QNX)
+#include <sys/syscall.h>
+#endif
+#include <errno.h>
 #if defined(SUPP_SYSLOG)
 #include <syslog.h>
 static int syslog_socket = -1;
@@ -19,12 +30,6 @@ static const char *log_ident = NULL;
 static int log_option = 0;
 static int log_facility = LOG_USER;
 #endif
-#include <sys/types.h>
-#include <unistd.h>
-#include <sys/syscall.h>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <errno.h>
 #define nano_localtime(t, pTm) localtime_r(t, pTm)
 #endif
 
@@ -69,7 +74,7 @@ static void
 stdout_callback(log_event *ev)
 {
 	char buf[64];
-#if (NNG_PLATFORM_WINDOWS || NNG_PLATFORM_DARWIN)
+#if (NNG_PLATFORM_WINDOWS || NNG_PLATFORM_DARWIN || NNG_PLATFORM_QNX)
 	int pid = nni_plat_getpid();
 #else
 	pid_t pid = syscall(__NR_gettid);
@@ -109,7 +114,7 @@ static void
 file_callback(log_event *ev)
 {
 	char buf[64];
-#if (NNG_PLATFORM_WINDOWS || NNG_PLATFORM_DARWIN)
+#if (NNG_PLATFORM_WINDOWS || NNG_PLATFORM_DARWIN || NNG_PLATFORM_QNX)
 	int pid = nni_plat_getpid();
 #else
 	pid_t pid = syscall(__NR_gettid);
@@ -170,31 +175,40 @@ convert_syslog_level(uint8_t level)
 }
 
 static void
-syslog_callback(log_event *ev)
+format_syslog_msg(log_event *ev, char *out, size_t out_sz)
 {
-
-#if (NNG_PLATFORM_WINDOWS || NNG_PLATFORM_DARWIN)
+#if (NNG_PLATFORM_WINDOWS || NNG_PLATFORM_DARWIN || NNG_PLATFORM_QNX)
 	int pid = nni_plat_getpid();
 #else
 	pid_t pid = syscall(__NR_gettid);
 #endif
+	char    prefix[256];
+	char    body[1024];
+	va_list ap;
 
-	// Create buffer for the log prefix
-	char buf[256];
-	snprintf(buf, sizeof(buf), "[%i] %-5s %s:%d %s: ", pid,
+	snprintf(prefix, sizeof(prefix), "[%i] %-5s %s:%d %s: ", pid,
 	    level_strings[ev->level], ev->file, ev->line, ev->func);
 
-	// Concatenate buf and ev->fmt
-	char final_fmt[512]; // Adjust size as needed
-	snprintf(final_fmt, sizeof(final_fmt), "%s%s", buf, ev->fmt);
+	va_copy(ap, ev->ap);
+	vsnprintf(body, sizeof(body), ev->fmt, ap);
+	va_end(ap);
 
-	vsyslog(ev->level, ev->fmt, ev->ap);
+	snprintf(out, out_sz, "%s%s", prefix, body);
+}
+
+static void
+syslog_callback(log_event *ev)
+{
+	char msg[1280];
+
+	format_syslog_msg(ev, msg, sizeof(msg));
+	syslog(convert_syslog_level(ev->level), "%s", msg);
 }
 
 void
 log_add_syslog(const char *log_name, uint8_t level, void *mtx)
 {
-	openlog(log_name, LOG_PID, LOG_DAEMON | convert_syslog_level(level));
+	openlog(log_name, LOG_PID, LOG_DAEMON);
 	log_add_callback(syslog_callback, NULL, level, mtx, NULL);
 }
 #ifndef NNG_PLATFORM_WINDOWS
@@ -280,30 +294,16 @@ void uds_closelog(void) {
 static void
 uds_syslog_callback(log_event *ev)
 {
+	char msg[1280];
 
-#if (NNG_PLATFORM_WINDOWS || NNG_PLATFORM_DARWIN)
-	int pid = nni_plat_getpid();
-#else
-	pid_t pid = syscall(__NR_gettid);
-#endif
-
-	// Create buffer for the log prefix
-	char buf[256];
-	snprintf(buf, sizeof(buf), "[%i] %-5s %s:%d %s: ", pid,
-	    level_strings[ev->level], ev->file, ev->line, ev->func);
-
-	// Concatenate buf and ev->fmt
-	char final_fmt[512]; // Adjust size as needed
-	snprintf(final_fmt, sizeof(final_fmt), "%s%s", buf, ev->fmt);
-
-	// Pass the modified format string to uds_vsyslog
-	uds_vsyslog(ev->level, final_fmt, ev->ap);
+	format_syslog_msg(ev, msg, sizeof(msg));
+	uds_syslog(convert_syslog_level(ev->level), "%s", msg);
 }
 
 void
 log_add_uds(const char *uds_path, const char *log_name, uint8_t level, void *mtx)
 {
-	uds_openlog(uds_path, log_name, LOG_PID, LOG_DAEMON | convert_syslog_level(level));
+	uds_openlog(uds_path, log_name, LOG_PID, LOG_DAEMON);
 	log_add_callback(uds_syslog_callback, NULL, level, mtx, NULL);
 }
 #endif
@@ -346,6 +346,17 @@ log_level_num(const char *level)
 		}
 	}
 	return -1;
+}
+// for log level hot update
+void
+log_update_level(int new_level)
+{
+    L.level = new_level;
+    for (int i = 0; i < MAX_CALLBACKS; i++) {
+		// let it race, modern CPU will take care of it.
+        if (L.callbacks[i].fn)
+			L.callbacks[i].level = new_level;
+    }
 }
 
 void
@@ -452,6 +463,7 @@ file_rotation(FILE *fp, conf_log *config)
 			fprintf(stderr, "open path %s failed\n",
 					config->dir);
 			config->fp = NULL;
+			nni_strfree(index_file);
 			return;
 		}
 #endif

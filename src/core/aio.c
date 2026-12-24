@@ -9,6 +9,8 @@
 //
 
 #include "core/nng_impl.h"
+
+#include <limits.h>
 #include <string.h>
 
 struct nni_aio_expire_q {
@@ -320,8 +322,8 @@ nni_aio_busy(nni_aio *aio)
 	return (nni_task_busy(&aio->a_task));
 }
 
-int
-nni_aio_begin(nni_aio *aio)
+static inline int
+aio_begin(nni_aio *aio, bool prepare_task)
 {
 	// If any of these triggers then the caller has a defect because
 	// it means that the aio is already in use.  This is always
@@ -356,9 +358,23 @@ nni_aio_begin(nni_aio *aio)
 
 		return (NNG_ECANCELED);
 	}
-	nni_task_prep(&aio->a_task);
+	if (prepare_task) {
+		nni_task_prep(&aio->a_task);
+	}
 	nni_mtx_unlock(&eq->eq_mtx);
 	return (0);
+}
+
+int
+nni_aio_begin(nni_aio *aio)
+{
+	return aio_begin(aio, true);
+}
+
+int
+nni_aio_begin_sync(nni_aio *aio)
+{
+	return aio_begin(aio, false);
 }
 
 int
@@ -708,6 +724,19 @@ nni_aio_iov_count(nni_aio *aio)
 	return (residual);
 }
 
+bool
+nni_aio_iov_clamp_len(size_t *len, size_t *count)
+{
+	NNI_ASSERT(*count <= (size_t) INT_MAX);
+	size_t headroom = (size_t) INT_MAX - *count;
+	bool   clamped  = *len > headroom;
+	if (clamped) {
+		*len = headroom;
+	}
+	*count += *len;
+	return clamped;
+}
+
 size_t
 nni_aio_iov_advance(nni_aio *aio, size_t n)
 {
@@ -753,7 +782,6 @@ nni_sleep_aio(nng_duration ms, nng_aio *aio)
 {
 	int rv;
 	if (nni_aio_begin(aio) != 0) {
-        log_warn("sleep aio canceled!");
 		return;
 	}
 	aio->a_expire_ok = true;

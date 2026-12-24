@@ -60,7 +60,7 @@ NNG_DECL void dbhash_destroy_alias_table(void);
 // not illegal.
 NNG_DECL void dbhash_insert_atpair(uint32_t pipe_id, uint32_t alias, const char *topic);
 
-NNG_DECL const char *dbhash_find_atpair(uint32_t pipe_id, uint32_t alias);
+NNG_DECL char *dbhash_find_atpair(uint32_t pipe_id, uint32_t alias);
 
 NNG_DECL void dbhash_del_atpair_queue(uint32_t pipe_id);
 
@@ -85,6 +85,11 @@ NNG_DECL struct topic_queue *dbhash_get_topic_queue(uint32_t id);
 NNG_DECL struct topic_queue *dbhash_copy_topic_queue(uint32_t id);
 
 NNG_DECL void dbhash_del_topic(uint32_t id, char *topic);
+
+// Remove matching subscriptions in place under the pipe-table write lock.
+// The predicate must not call back into the pipe-table API.
+NNG_DECL void dbhash_del_topic_if(
+    bool (*predicate)(uint32_t, char *, void *), void *arg);
 
 NNG_DECL void *dbhash_del_topic_queue(
      uint32_t id, void *(*cb)(void *, char *), void *args);
@@ -117,5 +122,9 @@ NNG_DECL struct topic_queue *dbhash_get_cached_topic(uint32_t cid);
 NNG_DECL void dbhash_del_cached_topic_all(uint32_t key);
 
 NNG_DECL bool dbhash_cached_check_id(uint32_t key);
+
+NNG_DECL void nanomq_init_hash_seed(void);
+
+NNG_DECL uint32_t nanomq_siphash_32(const void *src, size_t src_sz, const uint8_t *key);
 
 #endif

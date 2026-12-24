@@ -208,6 +208,7 @@ typedef enum {
 #define CMD_CONNACK 0x20
 #define CMD_PUBLISH 0x30	// indicates PUBLISH packet & MQTTV4 pub packet
 #define CMD_PUBLISH_V5 0x31 // this is the flag for differing MQTTV5 from V4 V3
+#define CMD_PUBLISH_V5_RECV 0x32 // Incoming bridge PUBLISH may contain subscription IDs.
 #define CMD_PUBACK 0x40
 #define CMD_PUBREC 0x50
 #define CMD_PUBREL 0x60
@@ -243,7 +244,8 @@ typedef enum {
 
 //TODO Enum is not fitting here
 typedef enum {
-	SUCCESS                                = 0,
+	NNG_MQTT_SUCCESS                       = 0,
+	SUCCESS                                = NNG_MQTT_SUCCESS,
 	NORMAL_DISCONNECTION                   = 0,
 	GRANTED_QOS_0                          = 0,
 	GRANTED_QOS_1                          = 1,

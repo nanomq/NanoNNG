@@ -138,6 +138,10 @@ extern void nni_aio_abort(nni_aio *, int rv);
 // nng_aio_finish family of functions.)
 extern int nni_aio_begin(nni_aio *);
 
+// For a synchronous handoff that never retains the AIO or schedules a
+// completion. The caller owns the AIO until the handoff returns.
+extern int nni_aio_begin_sync(nni_aio *);
+
 extern void *nni_aio_get_prov_data(nni_aio *);
 extern void  nni_aio_set_prov_data(nni_aio *, void *);
 // nni_aio_advance_iov moves up the iov, reflecting that some I/O as
@@ -147,6 +151,14 @@ extern void  nni_aio_set_prov_data(nni_aio *, void *);
 extern size_t nni_aio_iov_advance(nni_aio *, size_t);
 // nni_aio_iov_count returns the number of bytes referenced by the aio iov.
 extern size_t nni_aio_iov_count(nni_aio *);
+
+// nni_aio_iov_clamp_len clamps *len so *count + *len does not exceed
+// INT_MAX, adds *len to *count, and returns true if *len was reduced.
+// Used when building platform iov lists whose cumulative byte count must
+// not exceed INT_MAX (XNU sendmsg/readv, Windows WSABUF); callers should
+// stop appending entries on a true return.  Caller must seed *count to
+// a value <= INT_MAX (typically 0).
+extern bool nni_aio_iov_clamp_len(size_t *len, size_t *count);
 
 extern int nni_aio_set_iov(nni_aio *, unsigned, const nni_iov *);
 
@@ -224,6 +236,7 @@ struct nng_aio {
 	bool         a_expiring;   // Expiration in progress
 	bool         a_use_expire; // Use expire instead of timeout
 	bool         a_abort;      // Abort the operation.
+	bool         a_sendmsg;    // Blocking sendmsg cannot receive a reply.
 	nni_task     a_task;
 
 	// Read/write operations.
@@ -248,5 +261,19 @@ struct nng_aio {
 	nni_list_node     a_expire_node; // Expiration node
 	nni_reap_node     a_reap_node;
 };
+
+static inline void
+nni_aio_init_sendmsg(nni_aio *aio, nni_msg *msg)
+{
+	nni_aio_init(aio, NULL, NULL);
+	aio->a_sendmsg = true;
+	aio->a_msg     = msg;
+}
+
+static inline bool
+nni_aio_is_sendmsg(const nni_aio *aio)
+{
+	return (aio->a_sendmsg);
+}
 
 #endif // CORE_AIO_H
