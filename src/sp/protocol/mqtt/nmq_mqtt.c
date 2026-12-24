@@ -344,8 +344,8 @@ nano_ctx_send(void *arg, nni_aio *aio)
 
 	msg = nni_aio_get_msg(aio);
 
-	// Fanout reuses this AIO for every destination. Only the message
-	// passes to the pipe, and the caller completes the entire batch.
+	// Bound usage with broker.c fanout. It reuses this AIO for every destination.
+	// Only the message passes to the pipe, and the caller completes the entire batch.
 	if (nni_aio_begin_sync(aio) != 0) {
 		nni_aio_set_msg(aio, NULL);
 		nni_msg_free(msg);

@@ -927,15 +927,53 @@ mqtt_send_cb(void *arg)
 	return;
 }
 
+// PUBACK and PUBCOMP may omit the reason code. Subscription replies
+// carry one result per topic, except for MQTT 3.1.1 UNSUBACK.
+static int
+mqtt_ack_result(mqtt_sock_t *s, packet_type_t type, nni_msg *msg)
+{
+	const uint8_t *codes;
+	uint32_t       count;
+
+	if (type == NNG_MQTT_SUBACK) {
+		codes = nni_mqtt_msg_get_suback_return_codes(msg, &count);
+	} else if (s->mqtt_ver != MQTT_PROTOCOL_VERSION_v5) {
+		return (0);
+	} else if (type == NNG_MQTT_UNSUBACK) {
+		codes = nni_mqtt_msg_get_unsuback_return_codes(msg, &count);
+	} else {
+		const uint8_t *body = nni_msg_body(msg);
+		return (nni_msg_len(msg) > 2 && body[2] >= UNSPECIFIED_ERROR
+		        ? NNG_EPROTO : 0);
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		if (codes[i] >= UNSPECIFIED_ERROR) {
+			return (NNG_EPROTO);
+		}
+	}
+	return (0);
+}
+
 // The socket lock serializes acknowledgments with send cancellation.
 static void
-mqtt_finish_ack(mqtt_sock_t *s, uint16_t id, nni_aio *aio, nni_msg *reply)
+mqtt_finish_ack(mqtt_sock_t *s, uint16_t id, nni_aio *aio, nni_msg *reply,
+    int rv)
 {
 	nni_id_remove(&s->sent_unack, id);
 	nni_aio_set_prov_data(aio, NULL);
+	if (nni_aio_is_sendmsg(aio)) {
+		// sendmsg callers retain their request on error and cannot
+		// collect a SUBACK or UNSUBACK from the internal AIO.
+		nni_msg_free(reply);
+		reply = NULL;
+		if (rv != 0) {
+			nni_aio_finish_error(aio, rv);
+			return;
+		}
+	}
 	nni_msg_free(nni_aio_get_msg(aio));
 	nni_aio_set_msg(aio, reply);
-	nni_aio_finish(aio, 0, 0);
+	nni_aio_finish(aio, rv, 0);
 }
 
 // A complete PUBACK can reach us after pipe_close. The transport already
@@ -961,7 +999,8 @@ mqtt_finish_closed_puback(mqtt_sock_t *s, nni_msg *msg)
 	    nni_mqtt_msg_get_publish_qos(sent) != 1) {
 		return (false);
 	}
-	mqtt_finish_ack(s, id, aio, NULL);
+	mqtt_finish_ack(s, id, aio, NULL,
+	    mqtt_ack_result(s, NNG_MQTT_PUBACK, msg));
 	return (true);
 }
 
@@ -1181,29 +1220,23 @@ mqtt_recv_cb(void *arg)
 		nni_mtx_unlock(&s->mtx);
 		return;
 	case NNG_MQTT_PUBACK:
-		// we have received a PUBACK, successful delivery of a QoS 1
-		// FALLTHROUGH
 	case NNG_MQTT_PUBCOMP:
-		// we have received a PUBCOMP, successful delivery of a QoS 2
-		// FALLTHROUGH
 	case NNG_MQTT_SUBACK:
-		// we have received a SUBACK, successful subscription
-		// FALLTHROUGH
 	case NNG_MQTT_UNSUBACK:
 		p->pingcnt = 0;
 		s->timeleft = s->keepalive;
-		// we have received a UNSUBACK, successful unsubscription
 		packet_id  = nni_mqtt_msg_get_packet_id(msg);
 		p->rid ++;
 		user_aio = nni_id_get(&s->sent_unack, packet_id);
 		if (user_aio != NULL) {
 			nni_msg *reply = NULL;
+			rv = mqtt_ack_result(s, packet_type, msg);
 			if (packet_type == NNG_MQTT_SUBACK ||
 			    packet_type == NNG_MQTT_UNSUBACK) {
 				reply = msg;
 				msg   = NULL;
 			}
-			mqtt_finish_ack(s, packet_id, user_aio, reply);
+			mqtt_finish_ack(s, packet_id, user_aio, reply, rv);
 			user_aio = NULL;
 		} else
 			log_warn("QoS msg ack failed %d", packet_id);
@@ -1488,7 +1521,11 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 		// fall through
 	case NNG_MQTT_SUBSCRIBE:
 	case NNG_MQTT_UNSUBSCRIBE:
-		packet_id = mqtt_get_next_packet_id(&s->next_packet_id);
+		// Skip in-flight IDs on wrap while a free ID exists.
+		do {
+			packet_id = mqtt_get_next_packet_id(&s->next_packet_id);
+		} while (nni_id_get(&s->sent_unack, packet_id) != NULL &&
+		    nni_id_count(&s->sent_unack) < UINT16_MAX);
 		nni_mqtt_msg_set_packet_id(msg, packet_id);
 		break;
 	default:

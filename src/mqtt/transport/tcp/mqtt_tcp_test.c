@@ -230,6 +230,100 @@ read_connect(connack_server *server, nng_aio *wire)
 }
 
 static void
+test_ack_results(uint8_t version)
+{
+	enum { V311 = MQTT_PROTOCOL_VERSION_v311, V5 = MQTT_PROTOCOL_VERSION_v5 };
+	static const struct {
+		uint8_t version;
+		uint8_t ack[8];
+		int     result;
+	} cases[] = {
+		{ V311, { CMD_PUBACK, 2 }, 0 },
+		{ V311, { CMD_PUBCOMP, 2 }, 0 },
+		{ V311, { CMD_SUBACK, 4, 0, 0, 1, 0x80 }, NNG_EPROTO },
+		{ V311, { CMD_UNSUBACK, 2 }, 0 },
+		{ V5, { CMD_PUBACK, 2 }, 0 },
+		{ V5, { CMD_PUBACK, 3, 0, 0, NO_MATCHING_SUBSCRIBERS }, 0 },
+		{ V5, { CMD_PUBACK, 3, 0, 0, NOT_AUTHORIZED }, NNG_EPROTO },
+		{ V5, { CMD_PUBCOMP, 4, 0, 0, PACKET_IDENTIFIER_NOT_FOUND, 0 }, NNG_EPROTO },
+		{ V5, { CMD_SUBACK, 5, 0, 0, 0, 1, 2 }, 0 },
+		{ V5, { CMD_SUBACK, 5, 0, 0, 0, 1, NOT_AUTHORIZED }, NNG_EPROTO },
+		{ V5, { CMD_UNSUBACK, 5, 0, 0, 0, 0, NO_SUBSCRIPTION_EXISTED }, 0 },
+		{ V5, { CMD_UNSUBACK, 5, 0, 0, 0, 0, NOT_AUTHORIZED }, NNG_EPROTO },
+	};
+	connack_server server = {
+		.connack = { CMD_CONNACK, version == V5 ? 3 : 2, 0, 0, 0 },
+		.connack_len = version == V5 ? 5 : 4,
+	};
+	nng_mqtt_topic topics[] = {
+		{ 1, (uint8_t *) "a" }, { 1, (uint8_t *) "b" },
+	};
+	nng_mqtt_topic_qos subs[] = {
+		{ .topic = topics[0], .qos = 1 }, { .topic = topics[1], .qos = 2 },
+	};
+	nng_aio *aio, *wire;
+	connack_server_open(&server, version, false);
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(aio, 3000);
+	nng_aio_set_timeout(wire, 3000);
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	nng_aio_wait(server.accept_aio);
+	NUTS_ASSERT(nng_aio_result(server.accept_aio) == 0 && server.stream != NULL);
+	read_connect(&server, wire);
+	for (size_t i = 0; i < NNI_NUM_ELEMENTS(cases); i++) {
+		if (cases[i].version != version) {
+			continue;
+		}
+		nng_msg *msg;
+		uint8_t  ack[8], buf[64];
+		memcpy(ack, cases[i].ack, sizeof(ack));
+		bool sub = ack[0] == CMD_SUBACK || ack[0] == CMD_UNSUBACK;
+		if (!sub) {
+			msg = qos1_publish('A');
+			if (ack[0] == CMD_PUBCOMP) {
+				nng_mqtt_msg_set_publish_qos(msg, 2);
+			}
+		} else {
+			NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+			if (ack[0] == CMD_SUBACK) {
+				nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
+				nng_mqtt_msg_set_subscribe_topics(msg, subs, 2);
+			} else {
+				nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_UNSUBSCRIBE);
+				nng_mqtt_msg_set_unsubscribe_topics(msg, topics, 2);
+			}
+		}
+		nng_aio_set_msg(aio, msg);
+		nng_send_aio(server.socket, aio);
+		NUTS_ASSERT(nng_aio_busy(aio));
+		uint16_t id = nni_mqtt_msg_get_packet_id(msg);
+		read_exact(server.stream, wire, buf, 2);
+		NUTS_ASSERT(buf[1] <= sizeof(buf));
+		read_exact(server.stream, wire, buf, buf[1]);
+		NNI_PUT16(ack + 2, id);
+		NUTS_PASS(nuts_stream_wait(
+		    nuts_stream_send_start(server.stream, ack, ack[1] + 2)));
+		nng_aio_wait(aio);
+		NUTS_TRUE(nng_aio_result(aio) == cases[i].result);
+		msg = nng_aio_get_msg(aio);
+		NUTS_TRUE(sub ? msg != NULL && nng_msg_get_type(msg) == ack[0]
+		              : msg == NULL);
+		nng_msg_free(msg);
+	}
+	nng_aio_free(aio);
+	nng_aio_free(wire);
+	connack_server_close(&server);
+}
+
+static void
+test_client_ack_results(void)
+{
+	test_ack_results(MQTT_PROTOCOL_VERSION_v311);
+	test_ack_results(MQTT_PROTOCOL_VERSION_v5);
+}
+
+static void
 wake_on_disconnect(nng_pipe pipe, nng_pipe_ev ev, void *arg)
 {
 	(void) pipe;
@@ -363,6 +457,7 @@ NUTS_TESTS = {
 #endif
 	{ "QoS 1 timeout preserves an offline queued send",
 	    test_qos1_timeout_preserves_queued_send },
+	{ "client ACK results", test_client_ack_results },
 	{ "close during I/O completion", test_close_during_io },
 	{ "close while receiving", test_close_while_receiving },
 	{ "close while negotiating", test_close_while_negotiating },
