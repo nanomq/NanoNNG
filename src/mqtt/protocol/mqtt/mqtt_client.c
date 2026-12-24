@@ -927,6 +927,44 @@ mqtt_send_cb(void *arg)
 	return;
 }
 
+// The socket lock serializes acknowledgments with send cancellation.
+static void
+mqtt_finish_ack(mqtt_sock_t *s, uint16_t id, nni_aio *aio, nni_msg *reply)
+{
+	nni_id_remove(&s->sent_unack, id);
+	nni_aio_set_prov_data(aio, NULL);
+	nni_msg_free(nni_aio_get_msg(aio));
+	nni_aio_set_msg(aio, reply);
+	nni_aio_finish(aio, 0, 0);
+}
+
+// A complete PUBACK can reach us after pipe_close. The transport already
+// validated the body. Resolve only the matching QoS 1 send, without
+// restarting I/O or changing the state of a replacement pipe.
+static bool
+mqtt_finish_closed_puback(mqtt_sock_t *s, nni_msg *msg)
+{
+	uint16_t id;
+	nni_aio *aio;
+	nni_msg *sent;
+
+	if (s->mqtt_pipe != NULL || nni_msg_header_len(msg) < 2 ||
+	    *(uint8_t *) nni_msg_header(msg) != CMD_PUBACK ||
+	    nni_msg_len(msg) < 2 ||
+	    (s->mqtt_ver == MQTT_PROTOCOL_VERSION_v311 && nni_msg_len(msg) != 2)) {
+		return (false);
+	}
+	NNI_GET16((uint8_t *) nni_msg_body(msg), id);
+	if ((aio = nni_id_get(&s->sent_unack, id)) == NULL ||
+	    (sent = nni_aio_get_msg(aio)) == NULL ||
+	    nni_mqtt_msg_get_packet_type(sent) != NNG_MQTT_PUBLISH ||
+	    nni_mqtt_msg_get_publish_qos(sent) != 1) {
+		return (false);
+	}
+	mqtt_finish_ack(s, id, aio, NULL);
+	return (true);
+}
+
 static void
 mqtt_recv_cb(void *arg)
 {
@@ -952,9 +990,14 @@ mqtt_recv_cb(void *arg)
 	nni_aio_set_msg(&p->recv_aio, NULL);
 	nni_aio_set_prov_data(&p->recv_aio, NULL);
 
-	if (nni_atomic_get_bool(&s->closed) ||
-	    nni_atomic_get_bool(&p->closed)) {
-		// free msg and dont return data when pipe is closed.
+	bool sock_closed = nni_atomic_get_bool(&s->closed);
+	if (sock_closed || nni_atomic_get_bool(&p->closed)) {
+		if (!sock_closed && msg != NULL && ack_msg == NULL &&
+		    mqtt_finish_closed_puback(s, msg)) {
+			nni_msg_free(msg);
+			nni_mtx_unlock(&s->mtx);
+			return;
+		}
 		if (msg) {
 			nni_msg_free(msg);
 #ifdef NNG_ENABLE_STATS
@@ -1154,17 +1197,13 @@ mqtt_recv_cb(void *arg)
 		p->rid ++;
 		user_aio = nni_id_get(&s->sent_unack, packet_id);
 		if (user_aio != NULL) {
-			nni_id_remove(&s->sent_unack, packet_id);
-			// in case data race in cancel
-			nni_aio_set_prov_data(user_aio, NULL);
-			nni_msg_free(nni_aio_get_msg(user_aio));
-			nni_aio_set_msg(user_aio, NULL);
+			nni_msg *reply = NULL;
 			if (packet_type == NNG_MQTT_SUBACK ||
 			    packet_type == NNG_MQTT_UNSUBACK) {
-				nni_msg_clone(msg);
-				nni_aio_set_msg(user_aio, msg);
+				reply = msg;
+				msg   = NULL;
 			}
-			nni_aio_finish(user_aio, 0, 0);
+			mqtt_finish_ack(s, packet_id, user_aio, reply);
 			user_aio = NULL;
 		} else
 			log_warn("QoS msg ack failed %d", packet_id);

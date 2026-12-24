@@ -20,369 +20,66 @@
 
 #include <nuts.h>
 
-extern bool nni_mqtts_tcptran_test_has_waiting_pipe(void *);
+#include "mqtt/transport/mqtt_close_test.h"
+#include "mqtt/transport/mqtt_io_test.h"
+
+extern bool  nni_mqtts_tcptran_test_has_pipe(void *, bool);
+extern void *nni_mqtts_tcptran_test_pipe(void *, nng_stream *, uint8_t);
 
 static void
 tls_configs(nng_tls_config **server, nng_tls_config **client)
 {
-	NUTS_PASS(nng_tls_config_alloc(server, NNG_TLS_MODE_SERVER));
-	NUTS_PASS(nng_tls_config_own_cert(
-	    *server, nuts_server_crt, nuts_server_key, NULL));
-	NUTS_PASS(nng_tls_config_alloc(client, NNG_TLS_MODE_CLIENT));
-	NUTS_PASS(nng_tls_config_ca_chain(*client, nuts_server_crt, NULL));
-	NUTS_PASS(nng_tls_config_server_name(*client, "localhost"));
-}
-
-// The test below closes a client while it receives. Closing the pipe while
-// a packet is half received used to strand the protocol's receive: the
-// transport asked for the rest of the packet on an aio that the close had
-// already shut, which never calls back, and nng_close() waited forever.
-
-// Each round needs a fresh TLS handshake. Exercise each delay five times
-// within the test timeout even on sanitizer builds.
-#define CLOSE_ROUNDS 20
-
-static const uint8_t peer_connack[] = { 0x20, 0x02, 0x00, 0x00 };
-// PUBLISH, QoS 0, topic "t", payload "abc"
-static const uint8_t peer_publish[] = { 0x30, 0x06, 0x00, 0x01, 't', 'a',
-	'b', 'c' };
-
-// A stand-in for a broker. It answers the CONNECT with a CONNACK and then
-// sends QoS 0 PUBLISH packets without pause, so that the client always has
-// a receive in progress.
-typedef struct {
-	nng_stream_listener *listener;
-	nng_aio             *accept_aio;
-	nng_aio             *send_aio;
-	nng_stream          *stream;
-	nng_mtx             *mtx;
-	const uint8_t       *cur;
-	size_t               left;
-	bool                 publishing; // the CONNACK is out
-	size_t               sent; // bytes sent after the CONNACK
-	uint8_t              out[4096];
-} peer;
-
-static void
-peer_send(peer *p)
-{
-	nng_iov iov;
-
-	iov.iov_buf = (void *) p->cur;
-	iov.iov_len = p->left;
-	if (nng_aio_set_iov(p->send_aio, 1, &iov) != 0) {
-		return;
-	}
-	nng_stream_send(p->stream, p->send_aio);
+	NUTS_ASSERT(nng_tls_config_alloc(server, NNG_TLS_MODE_SERVER) == 0);
+	NUTS_ASSERT(nng_tls_config_own_cert(
+	                *server, nuts_server_crt, nuts_server_key, NULL) == 0);
+	NUTS_ASSERT(nng_tls_config_alloc(client, NNG_TLS_MODE_CLIENT) == 0);
+	NUTS_ASSERT(
+	    nng_tls_config_ca_chain(*client, nuts_server_crt, NULL) == 0);
+	NUTS_ASSERT(nng_tls_config_server_name(*client, "localhost") == 0);
 }
 
 static void
-peer_send_cb(void *arg)
+test_close_during_io(void)
 {
-	peer  *p = arg;
-	size_t n;
-
-	// An error ends the traffic; the test notices through the counters.
-	if (nng_aio_result(p->send_aio) != 0) {
-		return;
-	}
-	// A short write must not break the packet framing.
-	n = nng_aio_count(p->send_aio);
-	p->cur += n;
-	p->left -= n;
-	if (p->publishing) {
-		nng_mtx_lock(p->mtx);
-		p->sent += n;
-		nng_mtx_unlock(p->mtx);
-	}
-	if (p->left == 0) {
-		// The CONNACK or a whole buffer of publishes is out.
-		p->publishing = true;
-		p->cur        = p->out;
-		p->left       = sizeof(p->out);
-	}
-	peer_send(p);
+	mqtt_test_close_io("tls+mqtt-tcp://127.0.0.1:1883",
+	    nni_mqtts_tcptran_test_pipe);
 }
 
+// Each round requires a fresh TLS handshake. Exercise each delay five times.
 static void
-peer_accept_cb(void *arg)
-{
-	peer *p = arg;
-
-	if (nng_aio_result(p->accept_aio) != 0) {
-		return;
-	}
-	p->stream = nng_aio_get_output(p->accept_aio, 0);
-	p->cur    = peer_connack;
-	p->left   = sizeof(peer_connack);
-	peer_send(p);
-}
-
-static peer *
-peer_start(char *url, size_t url_size, nng_tls_config *cfg)
-{
-	peer *p;
-	int   port;
-
-	NUTS_TRUE((p = nng_alloc(sizeof(*p))) != NULL);
-	memset(p, 0, sizeof(*p));
-	for (size_t n = 0; n < sizeof(p->out); n += sizeof(peer_publish)) {
-		memcpy(p->out + n, peer_publish, sizeof(peer_publish));
-	}
-	NUTS_PASS(nng_mtx_alloc(&p->mtx));
-	NUTS_PASS(nng_aio_alloc(&p->accept_aio, peer_accept_cb, p));
-	NUTS_PASS(nng_aio_alloc(&p->send_aio, peer_send_cb, p));
-	NUTS_PASS(nng_stream_listener_alloc(&p->listener, "tls+tcp://127.0.0.1"));
-	NUTS_PASS(nng_stream_listener_set_ptr(
-	    p->listener, NNG_OPT_TLS_CONFIG, cfg));
-	NUTS_PASS(nng_stream_listener_listen(p->listener));
-	NUTS_PASS(nng_stream_listener_get_int(
-	    p->listener, NNG_OPT_TCP_BOUND_PORT, &port));
-	snprintf(url, url_size, "tls+mqtt-tcp://127.0.0.1:%d", port);
-	nng_stream_listener_accept(p->listener, p->accept_aio);
-	return (p);
-}
-
-// Wait until the peer has sent at least want bytes of publishes.
-static bool
-peer_wait_sent(peer *p, size_t want)
-{
-	for (int i = 0; i < 5000; i++) {
-		size_t have;
-		nng_mtx_lock(p->mtx);
-		have = p->sent;
-		nng_mtx_unlock(p->mtx);
-		if (have >= want) {
-			return (true);
-		}
-		nng_msleep(1);
-	}
-	return (false);
-}
-
-static void
-peer_stop(peer *p)
-{
-	nng_stream_listener_close(p->listener);
-	nng_aio_stop(p->accept_aio);
-	if (p->stream != NULL) {
-		nng_stream_close(p->stream);
-	}
-	nng_aio_stop(p->send_aio);
-	if (p->stream != NULL) {
-		nng_stream_free(p->stream);
-	}
-	nng_stream_listener_free(p->listener);
-	nng_aio_free(p->send_aio);
-	nng_aio_free(p->accept_aio);
-	nng_mtx_free(p->mtx);
-	nng_free(p, sizeof(*p));
-}
-
-static nng_dialer
-client_connect(
-    nng_socket *socket, const char *url, nng_tls_config *cfg, int flags)
-{
-	nng_dialer dialer;
-	nng_msg   *connmsg = NULL;
-
-	NUTS_PASS(nng_mqtt_client_open(socket));
-	NUTS_PASS(nng_dialer_create(&dialer, *socket, url));
-	NUTS_PASS(nng_dialer_set_ptr(dialer, NNG_OPT_TLS_CONFIG, cfg));
-	NUTS_PASS(nng_mqtt_msg_alloc(&connmsg, 0));
-	nng_mqtt_msg_set_packet_type(connmsg, NNG_MQTT_CONNECT);
-	nng_mqtt_msg_set_connect_proto_version(
-	    connmsg, MQTT_PROTOCOL_VERSION_v311);
-	nng_mqtt_msg_set_connect_clean_session(connmsg, true);
-	NUTS_PASS(nng_dialer_set_ptr(dialer, NNG_OPT_MQTT_CONNMSG, connmsg));
-	NUTS_PASS(nng_dialer_start(dialer, flags));
-	return (dialer);
-}
-
-typedef struct {
-	nng_socket socket;
-	nng_mtx   *mtx;
-	nng_cv    *cv;
-	bool       done;
-	int        rv;
-} closer;
-
-static void
-closer_thread(void *arg)
-{
-	closer *c = arg;
-	int     rv;
-
-	rv = nng_close(c->socket);
-	nng_mtx_lock(c->mtx);
-	c->rv   = rv;
-	c->done = true;
-	nng_cv_wake(c->cv);
-	nng_mtx_unlock(c->mtx);
-}
-
-// Close the socket on another thread and give up when it does not return.
-static void
-close_or_abort(nng_socket socket)
-{
-	closer      c = { .socket = socket };
-	nng_thread *thr;
-	nng_time    deadline;
-
-	NUTS_PASS(nng_mtx_alloc(&c.mtx));
-	NUTS_PASS(nng_cv_alloc(&c.cv, c.mtx));
-	NUTS_PASS(nng_thread_create(&thr, closer_thread, &c));
-	deadline = nng_clock() + 10000;
-	nng_mtx_lock(c.mtx);
-	while (!c.done) {
-		if (nng_cv_until(c.cv, deadline) == NNG_ETIMEDOUT) {
-			break;
-		}
-	}
-	if (!c.done) {
-		// The closing thread cannot be joined, so there is no way
-		// to carry on.
-		fprintf(stderr,
-		    "nng_close() did not return within 10 seconds\n");
-		abort();
-	}
-	nng_mtx_unlock(c.mtx);
-	nng_thread_destroy(thr);
-	NUTS_PASS(c.rv);
-	nng_cv_free(c.cv);
-	nng_mtx_free(c.mtx);
-}
-
-void
 test_close_while_receiving(void)
 {
-	nng_tls_config *server_cfg;
-	nng_tls_config *client_cfg;
-
-	tls_configs(&server_cfg, &client_cfg);
-	for (int i = 0; i < CLOSE_ROUNDS; i++) {
-		peer      *p;
-		nng_socket socket;
-		char       url[64];
-
-		p = peer_start(url, sizeof(url), server_cfg);
-		client_connect(&socket, url, client_cfg, 0);
-		// The publishes are flowing ...
-		NUTS_TRUE(peer_wait_sent(p, sizeof(p->out)));
-		// ... and the close lands somewhere in them.
-		nng_msleep(i % 4);
-		close_or_abort(socket);
-		peer_stop(p);
-	}
-	nng_tls_config_free(client_cfg);
-	nng_tls_config_free(server_cfg);
+	mqtt_close_config cfg = { .has_pipe = nni_mqtts_tcptran_test_has_pipe };
+	tls_configs(&cfg.server, &cfg.client);
+	close_while_receiving(&cfg, 20);
+	nng_tls_config_free(cfg.client);
+	nng_tls_config_free(cfg.server);
 }
 
 static void
-close_while_negotiating(bool cancel)
+tls_close_while_negotiating(bool cancel)
 {
-	nng_tls_config *server_cfg;
-	nng_tls_config *client_cfg;
-
-	tls_configs(&server_cfg, &client_cfg);
-	for (size_t len = cancel ? sizeof(peer_connack) : 0;
-	     len <= sizeof(peer_connack); len++) {
-		nng_stream_listener *listener;
-		nng_stream          *stream;
-		nng_socket           socket;
-		nng_dialer           dialer;
-		nni_dialer          *d = NULL;
-		nng_aio             *accept_aio;
-		nng_aio             *aio;
-		nng_iov              iov;
-		uint8_t              header[2];
-		char                 url[64];
-		int                  port;
-
-		NUTS_PASS(nng_aio_alloc(&accept_aio, NULL, NULL));
-		NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
-		nng_aio_set_timeout(accept_aio, 5000);
-		nng_aio_set_timeout(aio, 5000);
-		NUTS_PASS(nng_stream_listener_alloc(
-		    &listener, "tls+tcp://127.0.0.1"));
-		NUTS_PASS(nng_stream_listener_set_ptr(
-		    listener, NNG_OPT_TLS_CONFIG, server_cfg));
-		NUTS_PASS(nng_stream_listener_listen(listener));
-		NUTS_PASS(nng_stream_listener_get_int(
-		    listener, NNG_OPT_TCP_BOUND_PORT, &port));
-		snprintf(
-		    url, sizeof(url), "tls+mqtt-tcp://127.0.0.1:%d", port);
-		nng_stream_listener_accept(listener, accept_aio);
-		dialer = client_connect(
-		    &socket, url, client_cfg, NNG_FLAG_NONBLOCK);
-		nng_aio_wait(accept_aio);
-		NUTS_PASS(nng_aio_result(accept_aio));
-		stream = nng_aio_get_output(accept_aio, 0);
-
-		// Wait for CONNECT, then stop at each boundary of CONNACK.
-		iov.iov_buf = header;
-		iov.iov_len = sizeof(header);
-		NUTS_PASS(nng_aio_set_iov(aio, 1, &iov));
-		nng_stream_recv(stream, aio);
-		nng_aio_wait(aio);
-		NUTS_PASS(nng_aio_result(aio));
-		NUTS_TRUE(nng_aio_count(aio) > 0);
-		if (cancel) {
-			// Stop the consumer before CONNACK, as dialer_stop does
-			// just before closing the transport endpoint.
-			NUTS_PASS(nni_dialer_find(&d, nng_dialer_id(dialer)));
-			nni_aio_stop(&d->d_con_aio);
-		}
-		for (size_t sent = 0; sent < len;) {
-			iov.iov_buf = (void *) (peer_connack + sent);
-			iov.iov_len = len - sent;
-			NUTS_PASS(nng_aio_set_iov(aio, 1, &iov));
-			nng_stream_send(stream, aio);
-			nng_aio_wait(aio);
-			NUTS_PASS(nng_aio_result(aio));
-			TEST_ASSERT(nng_aio_count(aio) > 0);
-			sent += nng_aio_count(aio);
-		}
-		if (cancel) {
-			bool waiting = false;
-			for (int i = 0; i < 5000; i++) {
-				waiting = nni_mqtts_tcptran_test_has_waiting_pipe(
-				    d->d_data);
-				if (waiting) {
-					break;
-				}
-				nng_msleep(1);
-			}
-			NUTS_TRUE(waiting);
-			nni_dialer_stop(d);
-			nni_reap_drain();
-			NUTS_TRUE(!nni_mqtts_tcptran_test_has_waiting_pipe(
-			    d->d_data));
-			nni_dialer_rele(d);
-		}
-		close_or_abort(socket);
-		nng_stream_free(stream);
-		nng_stream_listener_free(listener);
-		nng_aio_free(aio);
-		nng_aio_free(accept_aio);
-	}
-	nng_tls_config_free(client_cfg);
-	nng_tls_config_free(server_cfg);
+	mqtt_close_config cfg = { .has_pipe = nni_mqtts_tcptran_test_has_pipe };
+	tls_configs(&cfg.server, &cfg.client);
+	close_while_negotiating(&cfg, cancel);
+	nng_tls_config_free(cfg.client);
+	nng_tls_config_free(cfg.server);
 }
 
-void
+static void
 test_close_while_negotiating(void)
 {
-	close_while_negotiating(false);
+	tls_close_while_negotiating(false);
 }
 
-void
+static void
 test_close_unmatched_pipe(void)
 {
-	close_while_negotiating(true);
+	tls_close_while_negotiating(true);
 }
 
 NUTS_TESTS = {
+	{ "close during I/O completion", test_close_during_io },
 	{ "close while receiving", test_close_while_receiving },
 	{ "close while negotiating", test_close_while_negotiating },
 	{ "close unmatched pipe", test_close_unmatched_pipe },
