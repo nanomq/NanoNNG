@@ -58,8 +58,9 @@ struct tcptran_pipe {
 	nni_atomic_bool closed;
 	nni_reap_node   reap;
 	// MQTT V5
-	uint16_t qrecv_quota;
-	uint32_t qsend_quota;
+	uint16_t   qrecv_quota;
+	uint32_t   qsend_quota;
+	nni_id_map inflight;
 };
 
 struct tcptran_ep {
@@ -219,6 +220,7 @@ tcptran_pipe_fini(void *arg)
 	nni_aio_free(p->rxaio);
 	nni_aio_free(p->txaio);
 	nni_aio_free(p->negoaio);
+	nni_id_map_fini(&p->inflight);
 	nni_mtx_fini(&p->mtx);
 	NNI_FREE_STRUCT(p);
 }
@@ -244,6 +246,7 @@ tcptran_pipe_alloc(tcptran_pipe **pipep)
 		return (NNG_ENOMEM);
 	}
 	nni_mtx_init(&p->mtx);
+	nni_id_map_init(&p->inflight, 1, UINT16_MAX, false);
 	if (((rv = nni_aio_alloc(&p->txaio, nmq_tcptran_pipe_send_cb, p)) != 0) ||
 	    ((rv = nni_aio_alloc(&p->rxaio, tcptran_pipe_recv_cb, p)) != 0) ||
 	    ((rv = nni_aio_alloc(&p->negoaio, tcptran_pipe_nego_cb, p)) != 0)) {
@@ -772,7 +775,12 @@ tcptran_pipe_recv_cb(void *arg)
 		if (p->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
 			log_debug("free property & reduce send quota");
 			property_free(prop);
-			p->qsend_quota++;
+			if (nni_id_get(&p->inflight, packet_id) != NULL) {
+				nni_id_remove(&p->inflight, packet_id);
+				if (p->qsend_quota < p->tcp_cparam->rx_max) {
+					p->qsend_quota++;
+				}
+			}
 		}
 		uint8_t *ptr = nni_msg_body(msg);
 		uint16_t    ackid;
@@ -1111,6 +1119,26 @@ send:
 	return;
 }
 
+static inline void
+tcptran_qos_save_once(tcptran_pipe *p, nni_pipe *pipe, uint16_t pid,
+    nni_msg *msg, bool is_sqlite)
+{
+	if (p->saved) {
+		return;
+	}
+	nni_msg *old;
+	nni_msg_clone(msg);
+	if ((old = nni_qos_db_get(is_sqlite, pipe->nano_qos_db,
+	         pipe->p_id, pid)) != NULL) {
+		log_error("packet id duplicates in nano_qos_db");
+		nni_qos_db_remove_msg(is_sqlite, pipe->nano_qos_db, old);
+	}
+	nni_qos_db_set(is_sqlite, pipe->nano_qos_db, pipe->p_id, pid, msg);
+	nni_qos_db_remove_oldest(is_sqlite, pipe->nano_qos_db,
+	    p->conf->sqlite.disk_cache_size);
+	p->saved = true;
+}
+
 /**
  * @brief send msg to V5 client while keeping zero-copy feature
  *        and optimal IOV layout.
@@ -1245,10 +1273,15 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 
 			qos = qos_pac > qos ? qos : qos_pac;
 
+			uint16_t retry_pid = (uint16_t) (size_t) nni_aio_get_prov_data(aio);
+			bool     in_flight =
+			    (qos > 0 && retry_pid != 0 &&
+			        nni_id_get(&p->inflight, retry_pid) != NULL);
+
 			// DUP belongs to this delivery, not the incoming PUBLISH.
 			// A nonzero provider packet ID marks a broker retransmission.
 			fixheader &= ~0x08;
-			if (qos > 0 && nni_aio_get_prov_data(aio) != NULL) {
+			if (qos > 0 && retry_pid != 0) {
 				fixheader |= 0x08;
 			}
 
@@ -1261,12 +1294,27 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 					len_offset = len_offset - 2;
 				}
 			}
-			// Skip this round if exceed the quota
+			// MQTT 5.0 §4.9: retries of in-flight packet IDs must not
+			// consume quota; when quota is exhausted on initial send,
+			// persist the QoS 1/2 message for deferred delivery.
 			if (qos > 0) {
-				if (p->qsend_quota == 0) {
-					continue;
+				pid = retry_pid;
+				if (!in_flight) {
+					if (p->qsend_quota == 0) {
+						if (pid == 0 && !p->saved) {
+							pid = nni_pipe_inc_packetid(pipe);
+							tcptran_qos_save_once(p, pipe, pid, msg, is_sqlite);
+						}
+						continue;
+					}
+					if (pid == 0) {
+						pid = nni_pipe_inc_packetid(pipe);
+					}
+					if (nni_id_set(&p->inflight, pid,
+					        (void *) (uintptr_t) 1) == 0) {
+						p->qsend_quota--;
+					}
 				}
-				p->qsend_quota--;
 			}
 			// === 3. Remaining Length ===
 			pos  = 1;
@@ -1291,26 +1339,8 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 			plength    = 0;
 			if (qos > 0) {
 				len_offset = 2;
-				nni_msg *old;
-				pid = (uint16_t) (size_t) nni_aio_get_prov_data(aio);
-				if (pid == 0) {
-					pid = nni_pipe_inc_packetid(pipe);
-					if (!p->saved) {
-						nni_msg_clone(msg);
-						if ((old = nni_qos_db_get(is_sqlite, pipe->nano_qos_db,
-						        pipe->p_id, pid)) != NULL) {
-							log_error("packet id duplicates in nano_qos_db");
-							nni_qos_db_remove_msg(
-							    is_sqlite, pipe->nano_qos_db, old);
-						}
-						old = msg;
-						nni_qos_db_set(is_sqlite,
-						    pipe->nano_qos_db, pipe->p_id, pid, old);
-						nni_qos_db_remove_oldest(is_sqlite,
-						    pipe->nano_qos_db,
-						    p->conf->sqlite.disk_cache_size);
-						p->saved = true;
-					}
+				if (retry_pid == 0) {
+					tcptran_qos_save_once(p, pipe, pid, msg, is_sqlite);
 				}
 				NNI_PUT16(var_extra, pid);
 				memcpy(p->qos_buf + qlength, var_extra, 2);
@@ -1611,6 +1641,13 @@ tcptran_pipe_getopt(
 				    pid, p->npipe->p_id);
 				nni_qos_db_remove_delivery(is_sqlite,
 				    p->npipe->nano_qos_db, p->npipe->p_id, pid, msg);
+				if (p->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
+				    nni_id_get(&p->inflight, pid) != NULL) {
+					nni_id_remove(&p->inflight, pid);
+					if (p->qsend_quota < p->tcp_cparam->rx_max) {
+						p->qsend_quota++;
+					}
+				}
 				continue;
 			} else if ((ntime - mtime) >= (long unsigned) qos_duration * 1250) {
 				if (!is_sqlite) {
