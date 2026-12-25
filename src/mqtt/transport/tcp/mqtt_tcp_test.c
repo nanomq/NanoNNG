@@ -13,6 +13,9 @@
 
 #include <nng/mqtt/mqtt_client.h>
 #include <nng/nng.h>
+#ifdef NNG_HAVE_MQTT_BROKER
+#include <nng/protocol/mqtt/mqtt_parser.h>
+#endif
 
 #include "core/nng_impl.h"
 #include "core/sockimpl.h"
@@ -419,6 +422,64 @@ test_offline_subscriptions(void)
 	nng_aio_free(wire);
 }
 
+#ifdef NNG_HAVE_MQTT_BROKER
+typedef struct {
+	nng_ctx ctx;
+	nni_aio next;
+} bridge_receiver;
+
+static void
+recv_on_disconnect(void *arg)
+{
+	bridge_receiver *receiver = arg;
+	nng_ctx_recv(receiver->ctx, &receiver->next);
+}
+
+static void
+test_recv_on_disconnect(void)
+{
+	connack_server server = {
+		.connack     = { CMD_CONNACK, 2, 0, 0 },
+		.connack_len = 4,
+	};
+	bridge_receiver receiver;
+	nni_aio         notify;
+	nng_msg        *msg;
+
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
+	NUTS_PASS(nng_ctx_open(&receiver.ctx, server.socket));
+	NUTS_ASSERT(nng_dialer_start(server.dialer, 0) == 0);
+	nng_aio_wait(server.accept_aio);
+	NUTS_ASSERT(nng_ctx_recvmsg(receiver.ctx, &msg, 0) == 0);
+	NUTS_TRUE(nni_msg_get_cmd_type(msg) == CMD_CONNACK);
+	conn_param_free(nni_msg_get_conn_param(msg));
+	nng_msg_free(msg);
+
+	nni_aio_init(&receiver.next, NULL, NULL);
+	nni_aio_init(&notify, recv_on_disconnect, &receiver);
+	nng_ctx_recv(receiver.ctx, &notify);
+	nng_stream_close(server.stream);
+	// The notification callback must be able to rearm the same context.
+	uint64_t deadline = nuts_clock() + 3000;
+	while (nng_aio_busy(&notify) && nuts_clock() < deadline) {
+		NUTS_SLEEP(1);
+	}
+	NUTS_ASSERT(!nng_aio_busy(&notify));
+	NUTS_FAIL(nng_aio_result(&notify), NNG_ECONNSHUT);
+	msg = nng_aio_get_msg(&notify);
+	NUTS_ASSERT(msg != NULL &&
+	    nni_msg_get_cmd_type(msg) == CMD_DISCONNECT_EV);
+	conn_param_free(nni_msg_get_conn_param(msg));
+	nng_msg_free(msg);
+	NUTS_ASSERT(nng_aio_busy(&receiver.next));
+	NUTS_PASS(nng_ctx_close(receiver.ctx));
+	NUTS_FAIL(nng_aio_result(&receiver.next), NNG_ECLOSED);
+	nni_aio_fini(&notify);
+	nni_aio_fini(&receiver.next);
+	connack_server_close(&server);
+}
+#endif
+
 static void
 wake_on_disconnect(nng_pipe pipe, nng_pipe_ev ev, void *arg)
 {
@@ -710,6 +771,9 @@ NUTS_TESTS = {
 #endif
 	{ "offline subscription timeout, cancel and reconnect",
 	    test_offline_subscriptions },
+#ifdef NNG_HAVE_MQTT_BROKER
+	{ "bridge receive from disconnect callback", test_recv_on_disconnect },
+#endif
 	{ "QoS 1 timeout preserves an offline queued send",
 	    test_qos1_timeout_preserves_queued_send },
 	{ "client ACK results", test_client_ack_results },

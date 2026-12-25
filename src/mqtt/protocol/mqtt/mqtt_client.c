@@ -758,8 +758,8 @@ mqtt_pipe_close(void *arg)
 		if (!notified && tmsg != NULL) {
 			notified = true;
 			nni_aio_set_msg(user_aio, tmsg);
-			// Only one receiver owns the disconnect notification.
-			nni_aio_finish_sync(user_aio, NNG_ECONNSHUT, 0);
+			// The receiver may rearm its context and take s->mtx.
+			nni_aio_finish(user_aio, NNG_ECONNSHUT, 0);
 		} else {
 			// Error-only receivers must never borrow that message.
 			nni_aio_set_msg(user_aio, NULL);
