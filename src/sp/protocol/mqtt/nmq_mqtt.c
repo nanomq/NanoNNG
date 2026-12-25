@@ -897,6 +897,21 @@ close_pipe(nano_pipe *p)
 	// only remove matched pipe, could have been overwritten
 	t = nni_id_get(&s->pipes, nni_pipe_id(p->pipe));
 	if (t == p) {
+#ifdef NNG_SUPP_SQLITE
+		// A clean session has no offline recipient. Drop its deliveries
+		// and mapping before the same client ID can be admitted again.
+		// Cached sessions return before close_pipe. A configured preset
+		// or a nonzero MQTT 5 expiry still owns the persistent rows.
+		if (s->conf->sqlite.enable && p->conn_param->clean_start &&
+		    (p->conn_param->pro_ver != MQTT_PROTOCOL_VERSION_v5 ||
+		        p->conn_param->session_expiry_interval == 0) &&
+		    (s->conf->ext_qos_db == NULL ||
+		        nng_id_get(s->conf->ext_qos_db, p->id) == NULL)) {
+			nni_qos_db_remove_by_pipe(true, p->nano_qos_db, p->id);
+			nni_qos_db_remove_pipe(true, p->nano_qos_db, p->id);
+			nni_qos_db_remove_unused_msg(true, p->nano_qos_db);
+		}
+#endif
 		nni_id_remove(&s->pipes, nni_pipe_id(p->pipe));
 		nng_atomic_set(s->conf->lc, nni_id_count(&s->pipes));
 	}

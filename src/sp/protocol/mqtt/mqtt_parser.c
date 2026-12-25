@@ -2167,7 +2167,6 @@ typedef struct {
 	const uint8_t * body;
 	size_t          remote_len;
 	size_t          topic_len;
-	bool            strict_mode;
 	char *          dynamic_topic;
 	size_t          dynamic_topic_len;
 } nng_sub0_dest_topic_ctx;
@@ -2178,26 +2177,23 @@ typedef struct {
 	size_t         remote_len;
 	const char *   delimiter;
 	size_t         delimiter_len;
-	bool           strict_mode;
 	size_t         topic_len;
 	size_t         payload_off;
 } nng_sub0_payload_ctx;
 
 /**
  * @brief Extract payload offset and final topic_len from NNG message body.
- * 
- * Handles two modes of topic extraction:
- * - strict_mode (delimiter == "/"): requires "/" after remote_topic prefix, 
- *   topic does not extend beyond remote_len.
- * - non-strict (delimiter != "/"): searches for delimiter in message body after 
- *   remote_topic prefix; topic can extend to delimiter position.
- * 
- * Optimization: single-char delimiters use memchr() for O(n) linear search,
- * multi-char delimiters fall back to byte-by-byte memcmp().
+ *
+ * Exact-topic matching: the message topic must be identical to remote_topic,
+ * i.e. the configured delimiter must immediately follow the remote_topic
+ * prefix in the message body and be followed by a non-empty payload. A body
+ * extending the topic beyond remote_topic (e.g. "topic_can1234:payload"
+ * against remote_topic "topic_can"), a bare topic (no delimiter), or a body
+ * too short to hold topic + delimiter + payload is rejected.
  *
  * @param ctx payload context with body, body_len, remote_len, delimiter info
  * @return true if payload extraction succeeded, false if validation failed
- *         (e.g., missing "/" in strict mode or delimiter not found in non-strict).
+ *         (body too short, or delimiter not immediately after remote_topic).
  *         On success, ctx->payload_off and ctx->topic_len are updated.
  */
 static bool
@@ -2206,60 +2202,35 @@ nng_sub0_extract_payload(nng_sub0_payload_ctx *ctx)
 	ctx->topic_len   = ctx->remote_len;
 	ctx->payload_off = ctx->remote_len;
 
-	if (ctx->strict_mode) {
-		if (ctx->body_len > ctx->remote_len) {
-			if (ctx->body[ctx->remote_len] != '/') {
-				return false;
-			}
-			ctx->payload_off = ctx->remote_len + 1;
-		}
-		return true;
+	if (ctx->body_len - ctx->remote_len <= ctx->delimiter_len ||
+	    memcmp(ctx->body + ctx->remote_len, ctx->delimiter,
+	        ctx->delimiter_len) != 0) {
+		return false;
 	}
-
-	if (ctx->body_len > ctx->remote_len) {
-		const uint8_t *delim_pos = NULL;
-		if (ctx->delimiter_len == 1) {
-			delim_pos = memchr(ctx->body + ctx->remote_len,
-			    (unsigned char) ctx->delimiter[0],
-			    ctx->body_len - ctx->remote_len);
-		} else {
-			for (size_t off = ctx->remote_len;
-			     off + ctx->delimiter_len <= ctx->body_len; off++) {
-				if (memcmp(ctx->body + off, ctx->delimiter,
-				        ctx->delimiter_len) == 0) {
-					delim_pos = ctx->body + off;
-					break;
-				}
-			}
-		}
-		if (delim_pos == NULL) {
-			return false;
-		}
-		ctx->topic_len   = (size_t) (delim_pos - ctx->body);
-		ctx->payload_off = ctx->topic_len + ctx->delimiter_len;
-	}
+	ctx->payload_off = ctx->remote_len + ctx->delimiter_len;
 
 	return true;
 }
 
 /**
  * @brief Resolve destination MQTT topic for NNG->MQTT conversion.
- * 
+ *
  * Topic resolution priority:
  * 1. If local_topic is configured in rule, use it directly (no allocation).
- * 2. If strict_mode AND topic did not extend (topic_len == remote_len) AND 
- *    remote_topic is complete (remote_topic_len == remote_len), 
- *    reuse remote_topic as-is (optimization: avoids heap allocation).
- * 3. Otherwise, allocate a new string from message body[0..topic_len] 
+ * 2. If remote_topic does not carry a trailing delimiter (remote_topic_len ==
+ *    remote_len), reuse remote_topic as-is (optimization: avoids heap
+ *    allocation).
+ * 3. Otherwise, allocate a new string from message body[0..topic_len]
  *    and store in ctx->dynamic_topic.
  *
- * Optimization: Avoids dynamic allocation when remote_topic can be safely reused
- * in strict mode (no topic extension occurred).
+ * With exact-topic matching, topic_len always equals remote_len; the dynamic
+ * allocation path only remains for rules whose remote_topic ends with the
+ * delimiter itself (e.g. remote_topic "topic_can:").
  *
- * @param ctx dest_topic context with topic rule, body, topic_len, strict_mode
+ * @param ctx dest_topic context with topic rule, body, topic_len
  * @return pointer to destination MQTT topic string:
  *         - ctx->topic->local_topic if set
- *         - ctx->topic->remote_topic if reusable (strict + no extension)
+ *         - ctx->topic->remote_topic if reusable (no trailing delimiter)
  *         - dynamically allocated string from body otherwise
  *         - NULL if memory allocation fails
  *         Caller must free dynamic_topic via ctx->dynamic_topic after use.
@@ -2271,8 +2242,7 @@ nng_sub0_resolve_dest_topic(nng_sub0_dest_topic_ctx *ctx)
 		return ctx->topic->local_topic;
 	}
 
-	if (ctx->strict_mode && ctx->topic_len == ctx->remote_len &&
-	    ctx->topic->remote_topic_len == ctx->remote_len) {
+	if (ctx->topic->remote_topic_len == ctx->remote_len) {
 		return ctx->topic->remote_topic;
 	}
 
@@ -2293,8 +2263,9 @@ nng_sub0_resolve_dest_topic(nng_sub0_dest_topic_ctx *ctx)
  *
  * @param origin original NNG sub msg
  * @param snode  NNG subscription node config, used for topic mapping
- * @param default_topic  Default topic of NNG sub msg
- * @return nng_msg
+ * @param default_topic Optional topic for the entire unmatched message.
+ *        Pass NULL to discard an unmatched message.
+ * @return A new MQTT message or NULL. The caller retains origin.
  */
 nng_msg *
 nng_sub0_msg_adapter(
@@ -2313,7 +2284,6 @@ nng_sub0_msg_adapter(
 
 	const uint8_t *payload_data   = body;
 	size_t         payload_len    = body_len;
-	const char    *matched_remote = NULL;
 	char          *dest_topic     = default_topic;
 	uint8_t        qos            = 0;
 
@@ -2327,13 +2297,11 @@ nng_sub0_msg_adapter(
 
 			const char *delimiter     = "/";
 			size_t      delimiter_len = 1;
-			bool        strict_mode   = true;
 
 			if (topic->nng_delimiter != NULL &&
 			    topic->nng_delimiter_len > 0) {
 				delimiter     = topic->nng_delimiter;
 				delimiter_len = topic->nng_delimiter_len;
-				strict_mode   = (delimiter_len == 1 && delimiter[0] == '/');
 			}
 
 			size_t remote_len = topic->remote_topic_len;
@@ -2345,7 +2313,7 @@ nng_sub0_msg_adapter(
 			if (remote_len == 0) {
 				continue;
 			}
-			if (body_len < remote_len || body[0] != topic->remote_topic[0] ||
+			if (body_len < remote_len ||
 			    memcmp(body, topic->remote_topic, remote_len) != 0) {
 				continue;
 			}
@@ -2356,7 +2324,6 @@ nng_sub0_msg_adapter(
 				.remote_len    = remote_len,
 				.delimiter     = delimiter,
 				.delimiter_len = delimiter_len,
-				.strict_mode   = strict_mode,
 				.topic_len     = remote_len,
 				.payload_off   = remote_len,
 			};
@@ -2364,13 +2331,11 @@ nng_sub0_msg_adapter(
 				continue;
 			}
 
-			matched_remote = topic->remote_topic;
 			nng_sub0_dest_topic_ctx dest_ctx = {
 				.topic             = topic,
 				.body              = body,
 				.remote_len        = remote_len,
 				.topic_len         = payload_ctx.topic_len,
-				.strict_mode       = strict_mode,
 				.dynamic_topic     = NULL,
 				.dynamic_topic_len = 0,
 			};
@@ -2389,22 +2354,10 @@ nng_sub0_msg_adapter(
 		}
 	}
 
-	if (matched_remote == NULL) {
-		log_warn("No matched remote_topic in NNG sub0 msg, use "
-		         "default topic");
-	}
-
 	if (dest_topic == NULL) {
-		log_error("No destination topic configured for NNG sub0 msg");
-		if (dynamic_topic != NULL) {
-			nng_free(dynamic_topic, dynamic_topic_len + 1);
-		}
+		log_debug("Discarding unmatched NNG sub0 message");
 		return NULL;
 	}
-
-	log_debug("nng sub0 msg matched remote_topic %s, mapped to %s",
-	    matched_remote ? matched_remote : "NULL",
-	    dest_topic ? dest_topic : "NULL");
 
 	mqtt_msg = nano_encode_publish_msg(MQTT_PROTOCOL_VERSION_v311, qos,
 	    false, false, payload_data, payload_len, NULL, dest_topic, NULL);

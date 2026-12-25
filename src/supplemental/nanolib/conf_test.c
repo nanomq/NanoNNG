@@ -2,6 +2,7 @@
 #include "nng/supplemental/nanolib/nanolib.h"
 
 #include "nng/supplemental/nanolib/cJSON.h"
+#include "nng/supplemental/nanolib/log.h"
 #include "nuts.h"
 
 #define OLD_CONF_PATH NANOMQ_TEST_CONF_DIR "/nmq_old_test.conf"
@@ -363,7 +364,45 @@ test_bridge_parallel_config(void)
 	}
 }
 
+static void
+count_reload_log(log_event *ev)
+{
+	if (strcmp(ev->fmt, "reload marker") == 0) {
+		(*(int *) ev->udata)++;
+	}
+}
+
+static void
+test_conf_reload(void)
+{
+	conf *cfg = get_test_conf(NANOMQ_TEST_CONF_DIR "/nmq_http_accounts_test.conf");
+	NUTS_ASSERT(cfg != NULL);
+	conf_http_server *http = &cfg->http_server;
+	int logged = 0;
+	NUTS_PASS(log_add_callback(count_reload_log, &logged, NNG_LOG_WARN, NULL, NULL));
+	NUTS_PASS(conf_parse_reload(cfg, true));
+	NUTS_TRUE(conf_http_server_cred_check(http, "first:one", 9));
+	NUTS_TRUE(conf_http_server_cred_check(http, "paired:two", 10));
+	NUTS_TRUE(cfg->websocket.tls_enable && cfg->websocket.tls_url != NULL);
+	log_log(NNG_LOG_INFO, __FILE__, __LINE__, __func__, "reload marker");
+	NUTS_TRUE(logged == 0);
+
+	nng_strfree(cfg->conf_file);
+	cfg->conf_file = nng_strdup(NANOMQ_TEST_CONF_DIR "/nmq_http_replace_test.conf");
+	NUTS_PASS(conf_parse_reload(cfg, true));
+	NUTS_TRUE(conf_http_server_cred_check(http, "next:three", 10));
+	NUTS_TRUE(!conf_http_server_cred_check(http, "first:one", 9));
+	NUTS_TRUE(!conf_http_server_cred_check(http, "paired:two", 10));
+	NUTS_TRUE(!cfg->websocket.tls_enable && cfg->websocket.tls_url == NULL);
+	log_update_level(NNG_LOG_INFO);
+	log_log(NNG_LOG_INFO, __FILE__, __LINE__, __func__, "reload marker");
+	NUTS_TRUE(logged == 1);
+	log_clear_callback();
+	conf_fini(cfg);
+}
+
 NUTS_TESTS = {
+   {"reload accounts, WSS and logging", test_conf_reload},
    {"bridge parallel config", test_bridge_parallel_config},
    {"bridge TLS verification config", test_bridge_tls_verification_config},
 

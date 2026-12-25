@@ -104,9 +104,9 @@ set_log_uds_addr(conf_log *log)
 	char *uds_addr = NULL;
 	set_string_var(&uds_addr, NANOMQ_LOG_UDS_ADDR);
 	if (uds_addr != NULL) {
-		log->uds_addr = nng_strdup(uds_addr);
+		nng_strfree(log->uds_addr);
+		log->uds_addr = uds_addr;
 	}
-	nng_strfree(uds_addr);
 }
 
 static void

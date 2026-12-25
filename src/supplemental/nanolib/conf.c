@@ -10,6 +10,7 @@
 
 #include "nng/supplemental/nanolib/conf.h"
 #include "core/nng_impl.h"
+#include "conf_impl.h"
 #include "nng/nng.h"
 #include "nng/supplemental/nanolib/cJSON.h"
 #include "nng/supplemental/nanolib/cvector.h"
@@ -703,9 +704,16 @@ conf_set_threads(conf *nanomq_conf)
 }
 
 void
-conf_parse(conf *nanomq_conf)
+conf_parse(conf *config)
 {
 	log_add_console(NNG_LOG_INFO, NULL);
+	(void) nni_conf_parse_legacy(config);
+	log_clear_callback();
+}
+
+int
+nni_conf_parse_legacy(conf *nanomq_conf)
+{
 	const char *conf_path = nanomq_conf->conf_file;
 
 	if (conf_path == NULL || !nano_file_exists(conf_path)) {
@@ -713,7 +721,7 @@ conf_parse(conf *nanomq_conf)
 			log_warn("Configure file [%s] or [%s] not found or "
 			          "unreadable",
 			    conf_path, CONF_PATH_NAME);
-			return;
+			return NNG_ENOENT;
 		} else {
 			conf_path = CONF_PATH_NAME;
 		}
@@ -742,12 +750,13 @@ conf_parse(conf *nanomq_conf)
 	conf_auth_http_parse(&config->auth_http, conf_path);
 
 	// Legacy callers may parse additional resources after conf_init().
+	int rv;
 	if (config->auth_http.acl_cache_mtx != NULL &&
-	    conf_init_late(config) != 0) {
+	    (rv = conf_init_late(config)) != 0) {
 		log_error("Failed to initialize parsed configuration resources");
+		return rv;
 	}
-	log_clear_callback();
-
+	return 0;
 }
 
 #if defined(ENABLE_LOG)
@@ -771,6 +780,7 @@ static void
 conf_log_destroy(conf_log *log)
 {
 	log->level = NNG_LOG_WARN;
+	nng_strfree(log->uds_addr);
 	if (log->fp) {
 		fclose(log->fp);
 		log->fp = NULL;
@@ -1007,10 +1017,8 @@ conf_http_server_init(conf_http_server *http, uint16_t port)
 
 
 void
-conf_http_server_destroy(conf_http_server *http)
+nni_conf_http_credentials_free(conf_http_server *http)
 {
-	nng_strfree(http->ip_addr);
-	nng_strfree(http->uds_url);
 	nng_strfree(http->username);
 	nng_strfree(http->password);
 	if (http->usernames) {
@@ -1027,6 +1035,16 @@ conf_http_server_destroy(conf_http_server *http)
 		}
 		cvector_free(http->passwords);
 	}
+	http->username = http->password = NULL;
+	http->usernames = http->passwords = NULL;
+}
+
+void
+conf_http_server_destroy(conf_http_server *http)
+{
+	nng_strfree(http->ip_addr);
+	nng_strfree(http->uds_url);
+	nni_conf_http_credentials_free(http);
 
 	nng_strfree(http->jwt.private_key);
 	nng_strfree(http->jwt.public_key);

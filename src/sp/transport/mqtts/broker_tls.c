@@ -797,12 +797,10 @@ tlstran_pipe_recv_cb(void *arg)
 		uint16_t    ackid;
 		NNI_GET16(ptr, ackid);
 		nni_msg *qos_msg;
-		if ((qos_msg = nni_qos_db_get(p->conf->sqlite.enable, p->npipe->nano_qos_db,
-		         p->npipe->p_id, ackid)) != NULL) {
-			nni_qos_db_remove_msg(
-			    p->conf->sqlite.enable, p->npipe->nano_qos_db, qos_msg);
-			nni_qos_db_remove(
-			    p->conf->sqlite.enable, p->npipe->nano_qos_db, p->npipe->p_id, ackid);
+		if ((qos_msg = nni_qos_db_get(p->conf->sqlite.enable,
+		         p->npipe->nano_qos_db, p->npipe->p_id, ackid)) != NULL) {
+			nni_qos_db_remove_delivery(p->conf->sqlite.enable,
+			    p->npipe->nano_qos_db, p->npipe->p_id, ackid, qos_msg);
 		} else {
 			log_warn("ACK failed! qos msg %d not found!", ackid);
 			nni_msg_free(msg);
@@ -1639,36 +1637,19 @@ tlstran_pipe_getopt(
 			// but the invariant should not depend on that)
 			msg = MQTT_DB_GET_MSG_POINTER(msg);
 
-			nni_msg       *rmsg = msg;
-			property      *prop = NULL;
-			property_data *data = NULL;
-
-			// p->ws_param->pro_ver
-			if (p->tcp_cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
-				if (nni_msg_get_proto_data(rmsg) != NULL)
-					prop = nni_mqtt_msg_get_publish_property(rmsg);
-			}
-			if (prop) {
-				data = property_get_value(prop, MESSAGE_EXPIRY_INTERVAL);
-			}
+			// SQLite restores the wire bytes without decoded properties.
+			// Inspect the source PUBLISH, regardless of subscriber version.
+			uint32_t seconds;
 			nni_time ntime = nni_clock();
-			nni_time mtime = nni_msg_get_timestamp(rmsg);
-
-			if (data && ntime > mtime + (nni_time) ((uint64_t) data->p_value.u32 * 1000)) {
+			nni_time mtime = nni_msg_get_timestamp(msg);
+			if (nni_msg_cmd_type(msg) == CMD_PUBLISH_V5 &&
+			    nni_mqtt_msg_read_expiry(msg, &seconds) &&
+			    ntime > mtime + (nni_time) seconds * 1000) {
 				log_info("QoS msg id %u of pipe %u expired!",
 				    pid, p->npipe->p_id);
-				nni_qos_db_remove_msg(
-				    is_sqlite, p->npipe->nano_qos_db, rmsg);
-				nni_qos_db_remove(is_sqlite,
-				    p->npipe->nano_qos_db, p->npipe->p_id, pid);
-				// sqlite get_one returns a solely-owned deserialized
-				// msg; free it on the expired path like the sibling
-				// branch below does, otherwise it leaks
-				if (is_sqlite) {
-					nni_msg_free(rmsg);
-				}
+				nni_qos_db_remove_delivery(is_sqlite,
+				    p->npipe->nano_qos_db, p->npipe->p_id, pid, msg);
 				continue;
-
 			} else if ((ntime - mtime) >= (long unsigned) qos_duration * 1250) {
 				if (!is_sqlite) {
 					nni_msg_clone(msg);

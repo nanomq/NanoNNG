@@ -37,7 +37,7 @@ static int log_facility = LOG_USER;
 typedef struct {
 	log_func  fn;
 	void *    udata;
-	uint8_t   level;
+	nni_atomic_int level;
 	nng_mtx * mtx;
 	conf_log *config;
 } log_callback;
@@ -351,12 +351,10 @@ log_level_num(const char *level)
 void
 log_update_level(int new_level)
 {
-    L.level = new_level;
-    for (int i = 0; i < MAX_CALLBACKS; i++) {
-		// let it race, modern CPU will take care of it.
-        if (L.callbacks[i].fn)
-			L.callbacks[i].level = new_level;
-    }
+	L.level = new_level;
+	for (int i = 0; i < MAX_CALLBACKS && L.callbacks[i].fn; i++) {
+		nni_atomic_set(&L.callbacks[i].level, new_level);
+	}
 }
 
 void
@@ -371,13 +369,13 @@ log_add_callback(
 {
 	for (int i = 0; i < MAX_CALLBACKS; i++) {
 		if (!L.callbacks[i].fn) {
-			L.callbacks[i] = (log_callback) {
-				.fn     = fn,
-				.udata  = udata,
-				.level  = level,
-				.mtx    = (nng_mtx *) mtx,
-				.config = config,
-			};
+			log_callback *cb = &L.callbacks[i];
+			nni_atomic_init(&cb->level);
+			nni_atomic_set(&cb->level, level);
+			cb->udata  = udata;
+			cb->mtx    = (nng_mtx *) mtx;
+			cb->config = config;
+			cb->fn     = fn;
 			return 0;
 		}
 	}
@@ -525,7 +523,7 @@ log_log(int level, const char *file, int line, const char *func,
 
 	for (int i = 0; i < MAX_CALLBACKS && L.callbacks[i].fn; i++) {
 		log_callback *cb = &L.callbacks[i];
-		if (level <= cb->level) {
+		if (level <= nni_atomic_get(&cb->level)) {
 			init_event(&ev, cb->udata, cb->config);
 			va_start(ev.ap, fmt);
 			if (cb->mtx == NULL) {
