@@ -359,6 +359,14 @@ dbtree_test(void)
 
 	dbtree_create(&db_ret);
 	test_insert_retain();
+	// Plain messages have no MQTT protocol data for topic deduplication.
+	nng_msg **matches = NULL;
+	dbtree_find_retain(db_ret, topic5, &matches);
+	NUTS_TRUE(cvector_size(matches) == 3);
+	for (size_t i = 0; i < cvector_size(matches); i++) {
+		nng_msg_free(matches[i]);
+	}
+	cvector_free(matches);
 	puts("=======================================");
 	nng_msg **r = NULL;
 	dbtree_find_retain(db_ret, topic6, &r);
