@@ -274,6 +274,52 @@ wstran_pipe_submit_ack(ws_pipe *p, nni_msg *ack)
 	}
 }
 
+static int
+wstran_append_fragment(nni_msg **bufp, const void *data, size_t len)
+{
+	nni_msg *buf = *bufp;
+	nni_msg *joined;
+	size_t   buffered = nni_msg_len(buf);
+	size_t   cap;
+	int      rv;
+
+	if (len > SIZE_MAX - buffered || buffered + len > PTRDIFF_MAX) {
+		return NNG_EMSGSIZE;
+	}
+	// Growing a trimmed message would retain every consumed packet as
+	// headroom. Only append in place when there is enough tail space.
+	cap = buffered + len;
+	if (cap <= nni_msg_capacity(buf)) {
+		return nni_msg_append(buf, data, len);
+	}
+
+	// Copy only live bytes. Grow geometrically for a single packet
+	// split over many small WebSocket messages.
+	if (len < buffered && buffered <= PTRDIFF_MAX / 2) {
+		cap = 2 * buffered;
+	}
+	if ((rv = nni_msg_alloc(&joined, cap)) != 0) {
+		return rv;
+	}
+	uint8_t *body = nni_msg_body(joined);
+	memcpy(body, nni_msg_body(buf), buffered);
+	memcpy(body + buffered, data, len);
+	nni_msg_chop(joined, cap - buffered - len);
+	// wantrxhead can already be set for a fragmented CONNECT.
+	nni_msg_set_cmd_type(joined, nni_msg_cmd_type(buf));
+	nni_msg_free(buf);
+	*bufp = joined;
+	return 0;
+}
+
+#ifdef NNG_TEST_LIB
+int
+nni_mqttws_test_append(nni_msg **bufp, const void *data, size_t len)
+{
+	return wstran_append_fragment(bufp, data, len);
+}
+#endif
+
 static void
 wstran_pipe_recv_cb(void *arg)
 {
@@ -324,9 +370,10 @@ wstran_pipe_recv_cb(void *arg)
 		if (p->tmp_msg == NULL) {
 			p->tmp_msg = msg;
 			msg = NULL;
-		} else if ((rv = nni_msg_append(p->tmp_msg,
+		} else if ((rv = wstran_append_fragment(&p->tmp_msg,
 		                nni_msg_body(msg), nni_msg_len(msg))) != 0) {
-			p->err_code = SERVER_UNAVAILABLE;
+			p->err_code = rv == NNG_EMSGSIZE
+			    ? PACKET_TOO_LARGE : SERVER_UNAVAILABLE;
 			goto reset;
 		}
 	}
@@ -509,7 +556,7 @@ wstran_pipe_recv_cb(void *arg)
 		index += pkt_len;
 	}
 
-	// Retain the original buffer; trimming only advances its body pointer.
+	// Keep unread bytes in place until the next fragment needs space.
 	(void) nni_msg_trim(p->tmp_msg, index);
 	p->gotrxhead = nni_msg_len(p->tmp_msg);
 	p->wantrxhead = 0;
