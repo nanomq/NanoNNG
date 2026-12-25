@@ -520,15 +520,6 @@ nni_msg_capacity(nni_msg *m)
 	    m->m_body.ch_ptr));
 }
 
-#ifdef NNG_TEST_LIB
-// Include headroom, which is invisible to nni_msg_capacity after a trim.
-size_t
-nni_msg_body_alloc_size(const nni_msg *m)
-{
-	return m->m_body.ch_cap;
-}
-#endif
-
 void *
 nni_msg_header(nni_msg *m)
 {

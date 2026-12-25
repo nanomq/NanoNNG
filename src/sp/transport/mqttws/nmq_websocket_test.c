@@ -114,9 +114,19 @@ check_split_publishes(nng_socket sock, nng_stream *ws, size_t prefix)
 		NUTS_PASS(nng_recvmsg(sock, &msg, 0));
 		NUTS_ASSERT(nng_msg_cmd_type(msg) == CMD_PUBLISH);
 		NUTS_ASSERT(nng_msg_len(msg) == sizeof(packet) - 2);
-		// The final delivery reuses the reassembly buffer. Its allocation
-		// must stay bounded even when every frame leaves a partial packet.
-		NUTS_TRUE(nni_msg_body_alloc_size(msg) <= 4 * sizeof(packet));
+		if (i == 16) {
+			// The last delivery reuses the reassembly buffer. Capacity
+			// excludes headroom. Prepending one byte beyond the total
+			// budget must therefore move the payload.
+			size_t    limit = 4 * sizeof(packet);
+			size_t    cap   = nng_msg_capacity(msg);
+			uintptr_t body  = (uintptr_t) nng_msg_body(msg);
+			NUTS_ASSERT(cap <= limit);
+			size_t probe = limit - cap + 1;
+			NUTS_PASS(nng_msg_insert(msg, NULL, probe));
+			NUTS_PASS(nng_msg_trim(msg, probe));
+			NUTS_TRUE((uintptr_t) nng_msg_body(msg) != body);
+		}
 		NUTS_TRUE(memcmp(nng_msg_body(msg), packet + 2,
 		              sizeof(packet) - 2) == 0);
 		conn_param_free(nng_msg_get_conn_param(msg));
