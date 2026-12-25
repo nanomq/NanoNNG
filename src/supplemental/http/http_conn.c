@@ -26,14 +26,7 @@
 #define HTTP_BUFSIZE 8192
 
 #ifdef NNG_TEST_LIB
-static nng_duration   http_conn_test_fe_timeout = NNG_DURATION_INFINITE;
 static nni_atomic_int http_conn_test_fini_count;
-
-void
-nni_http_conn_test_set_fe_timeout(nng_duration timeout)
-{
-	http_conn_test_fe_timeout = timeout;
-}
 
 void
 nni_http_conn_test_reset_fini_count(void)
@@ -68,15 +61,14 @@ struct nng_http_conn {
 	nng_stream *sock;
 	void       *ctx;
 	bool        closed, free;
-	bool        rd_close, wr_close;
 	nni_list    rdq; // high level http read requests
 	nni_list    wrq; // high level http write requests
 
-	nni_aio *rd_uaio; // user aio for read
-	nni_aio *wr_uaio; // user aio for write
-	nni_aio *rd_aio;  // bottom half read operations
-	nni_aio *wr_aio;  // bottom half write operations
-	nni_aio *fe_aio;  // bottom half write operations
+	nni_aio      *rd_uaio; // user aio for read
+	nni_aio      *wr_uaio; // user aio for write
+	nni_aio      *rd_aio;  // bottom half read operations
+	nni_aio      *wr_aio;  // bottom half write operations
+	nni_reap_node reap;
 
 	nni_mtx mtx;
 
@@ -305,48 +297,19 @@ http_rd_start(nni_http_conn *conn)
 	}
 }
 
-void
-nng_wr_fr_cb(nng_aio *aio, void *arg, int rv)
+static void
+http_conn_reap(void *arg)
 {
-	NNI_ARG_UNUSED(aio);
-	NNI_ARG_UNUSED(rv);
 	nni_http_conn *conn = arg;
-	nni_mtx_lock(&conn->mtx);
-	conn->wr_close = true;
-	if (conn->rd_close) {
-		nni_aio_reap(conn->fe_aio);
-		conn->fe_aio = NULL;
-	}
-	nni_mtx_unlock(&conn->mtx);
-}
 
-void
-nng_rd_fr_cb(nng_aio *aio, void *arg, int rv)
-{
-	NNI_ARG_UNUSED(aio);
-	NNI_ARG_UNUSED(rv);
-	nni_http_conn *conn = arg;
-	nni_mtx_lock(&conn->mtx);
-	conn->rd_close = true;
-	if (conn->wr_close) {
-		nni_aio_reap(conn->fe_aio);
-		conn->fe_aio = NULL;
-	}
-	nni_mtx_unlock(&conn->mtx);
-}
-
-void
-nng_http_fr_cb(nng_aio *aio, void *arg, int rv)
-{
-	NNI_ARG_UNUSED(aio);
-	NNI_ARG_UNUSED(rv);
-	nni_http_conn *conn = arg;
-	nni_mtx_lock(&conn->mtx);
+	nni_aio_stop(conn->wr_aio);
+	nni_aio_stop(conn->rd_aio);
+	nni_aio_free(conn->wr_aio);
+	nni_aio_free(conn->rd_aio);
 	if (conn->sock != NULL) {
 		nng_stream_free(conn->sock);
 		conn->sock = NULL;
 	}
-	nni_mtx_unlock(&conn->mtx);
 	nni_free(conn->rd_buf, conn->rd_bufsz);
 	nni_mtx_fini(&conn->mtx);
 	NNI_FREE_STRUCT(conn);
@@ -354,6 +317,11 @@ nng_http_fr_cb(nng_aio *aio, void *arg, int rv)
 	nni_atomic_inc(&http_conn_test_fini_count);
 #endif
 }
+
+static nni_reap_list http_conn_reap_list = {
+	.rl_offset = offsetof(nni_http_conn, reap),
+	.rl_func   = http_conn_reap,
+};
 
 static void
 http_rd_cb(void *arg)
@@ -747,40 +715,16 @@ nni_http_conn_setopt(nni_http_conn *conn, const char *name, const void *buf,
 void
 nni_http_conn_fini(nni_http_conn *conn)
 {
-	nni_aio *fe_aio = NULL;
-	nni_aio *rd_aio = conn->rd_aio;
-	nni_aio *wr_aio = conn->wr_aio;
-
 	nni_mtx_lock(&conn->mtx);
-	// A stopped AIO cannot install the cancellation callback that marks
-	// its direction closed, so account for it here before freeing it
-	// below.
-	if ((nni_aio_schedule(wr_aio, nng_wr_fr_cb, conn)) != 0) {
-		log_warn("wr_aio schedule failed during http conn fini");
-		conn->wr_close = true;
-	}
-	if ((nni_aio_schedule(rd_aio, nng_rd_fr_cb, conn)) != 0) {
-		log_warn("rd_aio schedule failed during http conn fini");
-		conn->rd_close = true;
-	}
-	if (conn->wr_close && conn->rd_close && (conn->fe_aio != NULL)) {
-		fe_aio       = conn->fe_aio;
-		conn->fe_aio = NULL;
+	if (conn->free) {
+		nni_mtx_unlock(&conn->mtx);
+		return;
 	}
 	conn->free = true;
 	http_close(conn);
 	nni_mtx_unlock(&conn->mtx);
 
-	if (!nni_aio_busy(rd_aio) && !nni_aio_busy(wr_aio)) {
-		nni_aio_free(wr_aio);
-		nni_aio_free(rd_aio);
-	} else {
-		nni_aio_reap(wr_aio);
-		nni_aio_reap(rd_aio);
-	}
-	if (fe_aio != NULL) {
-		nni_aio_reap(fe_aio);
-	}
+	nni_reap(&http_conn_reap_list, conn);
 }
 
 static void
@@ -788,7 +732,6 @@ http_init_fini(nni_http_conn *conn)
 {
 	nni_aio_free(conn->wr_aio);
 	nni_aio_free(conn->rd_aio);
-	nni_aio_free(conn->fe_aio);
 	nni_free(conn->rd_buf, conn->rd_bufsz);
 	nni_mtx_fini(&conn->mtx);
 	NNI_FREE_STRUCT(conn);
@@ -814,25 +757,13 @@ http_init(nni_http_conn **connp, nng_stream *data)
 	conn->rd_bufsz = HTTP_BUFSIZE;
 
 	if (((rv = nni_aio_alloc(&conn->wr_aio, http_wr_cb, conn)) != 0) ||
-		((rv = nni_aio_alloc(&conn->fe_aio, NULL, conn)) != 0) ||
 	    ((rv = nni_aio_alloc(&conn->rd_aio, http_rd_cb, conn)) != 0)) {
 		http_init_fini(conn);
 		return (rv);
 	}
-#ifdef NNG_TEST_LIB
-	nni_aio_set_timeout(conn->fe_aio, http_conn_test_fe_timeout);
-#endif
-	if ((rv = nni_aio_schedule(conn->fe_aio, nng_http_fr_cb, conn)) != 0) {
-		log_error("HTTP conn free AIO schedule failed: %s",
-		    nng_strerror(rv));
-		http_init_fini(conn);
-		return (rv);
-	}
-	conn->sock = data;
+	conn->sock   = data;
 	conn->closed = false;
-	conn->wr_close = false;
-	conn->rd_close = false;
-	conn->free = false;
+	conn->free   = false;
 
 	*connp = conn;
 
