@@ -242,22 +242,31 @@ test_hash(void)
 static void
 test_topic_filter(void)
 {
-	char *orgin = "test/topic";
-	char *input = "test/topic";
-	NUTS_ASSERT(topic_filter(orgin, input) == true);
-
-	char *orgin2 = "test/#";
-	NUTS_ASSERT(topic_filter(orgin2, input) == true);
+	NUTS_ASSERT(topic_filter("test/topic", "test/topic"));
+	NUTS_ASSERT(topic_filter("test/#", "test/topic"));
+	NUTS_ASSERT(topic_filter("test/#", "test"));
+	NUTS_ASSERT(topic_filter("test/+", "test/"));
+	NUTS_ASSERT(topic_filter("+/+/x", "//x"));
+	NUTS_ASSERT(!topic_filter("test/+", "test"));
+	NUTS_ASSERT(!topic_filter("test/+", "test/x/"));
+	NUTS_ASSERT(!topic_filter("test/x#", "test/xy"));
+	NUTS_ASSERT(!topic_filter(NULL, "test"));
+	NUTS_ASSERT(!topic_filter("test", NULL));
 }
 
 static void
 test_topic_filtern(void)
 {
-	char *orgin = "test/topic";
-	char *input = "test/topic/test";
-	NUTS_ASSERT(topic_filtern(orgin, input, 10) == true);
+	const char input[] = { 'a', '/', 'b', '/', 'c' };
 
-	NUTS_ASSERT(topic_filtern(orgin, input, 11) == false);
+	NUTS_ASSERT(topic_filtern("a/b", input, 3));
+	NUTS_ASSERT(!topic_filtern("a/b", input, 4));
+	NUTS_ASSERT(topic_filtern("a/+", input, 3));
+	NUTS_ASSERT(!topic_filtern("a/+", input, sizeof(input)));
+	NUTS_ASSERT(topic_filtern("a/+/c", input, sizeof(input)));
+	NUTS_ASSERT(topic_filtern("a/#", input, 1));
+	NUTS_ASSERT(topic_filtern("+", input, 0));
+	NUTS_ASSERT(topic_filtern("a/+", "a/b\0/c", 5));
 }
 
 static void
