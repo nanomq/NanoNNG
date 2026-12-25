@@ -337,12 +337,13 @@ nng_sock_replace(nng_socket s, nng_socket d)
 		return (rv);
 	}
 	if ((rv = nni_sock_find(&news, d.id)) != 0) {
+		nni_sock_rele(olds);
 		return (rv);
 	}
-	nni_sock_replace(olds, news);
+	rv = nni_sock_replace(olds, news);
 	nni_sock_rele(olds);
 	nni_sock_rele(news);
-	return (0);
+	return (rv);
 }
 
 int
