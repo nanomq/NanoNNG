@@ -93,6 +93,38 @@ check_disconnect(nng_msg *event, const char *id, reason_code code)
 }
 
 static void
+check_split_publishes(nng_socket sock, nng_stream *ws, size_t prefix)
+{
+	// Each intermediate frame finishes one packet and starts the next.
+	uint8_t packet[72] = { CMD_PUBLISH, 70, 0, 1, 't', 0 };
+	uint8_t frame[sizeof(packet)];
+	size_t  tail = sizeof(packet) - prefix;
+
+	for (size_t i = 6; i < sizeof(packet); i++) {
+		packet[i] = (uint8_t) i;
+	}
+	NUTS_PASS(nuts_stream_wait(nuts_stream_send_start(ws, packet, prefix)));
+	for (uint8_t i = 1; i <= 16; i++) {
+		packet[sizeof(packet) - 1] = i;
+		memcpy(frame, packet + prefix, tail);
+		memcpy(frame + tail, packet, prefix);
+		NUTS_PASS(nuts_stream_wait(nuts_stream_send_start(
+		    ws, frame, i == 16 ? tail : sizeof(frame))));
+		nng_msg *msg;
+		NUTS_PASS(nng_recvmsg(sock, &msg, 0));
+		NUTS_ASSERT(nng_msg_cmd_type(msg) == CMD_PUBLISH);
+		NUTS_ASSERT(nng_msg_len(msg) == sizeof(packet) - 2);
+		// The final delivery reuses the reassembly buffer. Its allocation
+		// must stay bounded even when every frame leaves a partial packet.
+		NUTS_TRUE(nni_msg_body_alloc_size(msg) <= 4 * sizeof(packet));
+		NUTS_TRUE(memcmp(nng_msg_body(msg), packet + 2,
+		              sizeof(packet) - 2) == 0);
+		conn_param_free(nng_msg_get_conn_param(msg));
+		nng_msg_free(msg);
+	}
+}
+
+static void
 test_single_connect(void)
 {
 	conf              *cfg = nng_zalloc(sizeof(*cfg));
@@ -176,6 +208,10 @@ test_single_connect(void)
 	nng_msg *event;
 	ws = dial_client(dialer, aio);
 	accept_client(sock, ws, aio, v5);
+	// Carry a single header byte, then more than the default headroom.
+	check_split_publishes(sock, ws, 1);
+	check_split_publishes(sock, ws, 40);
+	check_split_publishes(sock, ws, 71);
 	NUTS_PASS(nuts_stream_wait(
 	    nuts_stream_send_start(ws, filters, sizeof(filters))));
 	for (uint8_t i = '1'; i <= '2'; ++i) {

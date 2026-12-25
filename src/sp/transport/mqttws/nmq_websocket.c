@@ -737,17 +737,43 @@ wstran_pipe_recv_cb(void *arg)
 	}
 	// CONNECT must be the only packet during negotiation.
 	size_t buffered = p->tmp_msg == NULL ? 0 : nni_msg_len(p->tmp_msg);
-	if (p->ep_aio != NULL &&
-	    nni_msg_len(msg) > p->conf->max_packet_size - buffered) {
+	size_t len      = nni_msg_len(msg);
+	if (len > SIZE_MAX - buffered ||
+	    (p->ep_aio != NULL && len + buffered > p->conf->max_packet_size)) {
 		rv = PACKET_TOO_LARGE;
 		goto done;
 	}
 	if (p->tmp_msg == NULL) {
 		p->tmp_msg = msg;
 		msg = NULL;
-	} else if (nni_msg_append(p->tmp_msg, nni_msg_body(msg),
-	               nni_msg_len(msg)) != 0) {
-		rv = SERVER_UNAVAILABLE;
+	} else if (buffered + len <= nni_msg_capacity(p->tmp_msg)) {
+		// Reuse tail space only. Growing a trimmed message would keep
+		// all previously consumed packets as headroom.
+		if (nni_msg_append(p->tmp_msg, nni_msg_body(msg), len) != 0) {
+			rv = SERVER_UNAVAILABLE;
+		}
+	} else {
+		// Copy only live bytes. Grow geometrically for a single packet
+		// split over many small WebSocket messages.
+		nni_msg *joined;
+		size_t   cap = buffered + len;
+		if (cap > PTRDIFF_MAX) {
+			rv = PACKET_TOO_LARGE;
+			goto done;
+		}
+		if (len < buffered && buffered <= PTRDIFF_MAX / 2) {
+			cap = 2 * buffered;
+		}
+		if (nni_msg_alloc(&joined, cap) != 0) {
+			rv = SERVER_UNAVAILABLE;
+			goto done;
+		}
+		uint8_t *body = nni_msg_body(joined);
+		memcpy(body, nni_msg_body(p->tmp_msg), buffered);
+		memcpy(body + buffered, nni_msg_body(msg), len);
+		nni_msg_chop(joined, cap - buffered - len);
+		nni_msg_free(p->tmp_msg);
+		p->tmp_msg = joined;
 	}
 done:
 	if (p->ep_aio != NULL) {
