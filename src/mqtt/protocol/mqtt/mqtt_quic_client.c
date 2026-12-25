@@ -1462,6 +1462,16 @@ mqtt_quic_ctx_send(void *arg, nni_aio *aio)
 		return;
 	}
 	nni_mqtt_packet_type ptype = nni_mqtt_msg_get_packet_type(msg);
+	p = s->pipe;
+	bool offline = p == NULL || nni_atomic_get_bool(&p->closed) || !p->ready;
+	// Reject a disconnected bridge request before assigning a packet ID
+	// or encoding it. The temporary context still owns the message.
+	if (offline && ctx != &s->master && s->bridge_conf != NULL &&
+	    (ptype == NNG_MQTT_SUBSCRIBE || ptype == NNG_MQTT_UNSUBSCRIBE)) {
+		nni_mtx_unlock(&s->mtx);
+		nni_aio_finish_error(aio, NNG_ECLOSED);
+		return;
+	}
 	switch (ptype)
 	{
 	case NNG_MQTT_PUBLISH:
@@ -1498,9 +1508,7 @@ mqtt_quic_ctx_send(void *arg, nni_aio *aio)
 		nni_aio_finish_error(aio, NNG_EPROTO);
 		return;
 	}
-	p = s->pipe;
-	if (p == NULL || nni_atomic_get_bool(&p->closed) || p->ready == false) {
-		// connection is lost or not established yet
+	if (offline) {
 #if defined(NNG_SUPP_SQLITE)
 		if (ptype == NNG_MQTT_PUBLISH) {
 			nni_mqtt_sqlite_option *sqlite =
