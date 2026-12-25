@@ -722,8 +722,18 @@ auth_verify:
 	// nni_listener_add_pipe emits NNG_PIPE_EV_ADD_PRE before
 	// pipe_start and NNG_PIPE_EV_ADD_POST afterward.
 	// pipe id cannot be used in connected_cb
+#if defined(SUPP_LICENSE_DK) || defined(SUPP_LICENSE_STD)
 	if (rv == 0) {
-		// Must set pid after ACL/Auth & before s->lock!
+		nni_mtx_lock(&s->lk);
+		if (nni_id_count(&s->pipes) + 1 > s->lc || !s->lic_valid) {
+			rv = QUOTA_EXCEEDED;
+			log_warn("Client quota exceeded or license expired");
+		}
+		nni_mtx_unlock(&s->lk);
+	}
+#endif
+	if (rv == 0) {
+		// Must set pid after ACL/Auth & quota check, before s->lock!
 		clientid_key = nanomq_siphash_32(
 			clientid, conn_param_get_clientid_len(p->conn_param), NULL);
 		int err = nni_pipe_set_pid(npipe, clientid_key);
@@ -755,18 +765,31 @@ auth_verify:
 		return NNG_ECLOSED;
 	}
 #if defined(SUPP_LICENSE_DK) || defined(SUPP_LICENSE_STD)
-	if (nni_id_count(&s->pipes) + 1 > s->lc || !s->lic_valid) {
+	if (rv == 0 && (nni_id_count(&s->pipes) + 1 > s->lc || !s->lic_valid)) {
 		rv = QUOTA_EXCEEDED;
 		log_warn("Client quota exceeded or license expired");
 	}
 #endif
 	nmq_connack_encode(msg, s->conf, p->conn_param, rv);
 	if (rv != 0) {
-		// send connack with reason code 0x05
+		// Send rejection CONNACK directly on the transport without
+		// registering p in s->pipes or emitting an online event.
+		// Return 0 so the listener keeps the pipe open until aio_send
+		// completes (or times out) and nano_pipe_send_cb closes it.
 		log_warn("Invalid auth info or authentication denied");
-		p->conn_param->will_flag = 0;
+		p->conn_param->will_flag   = 0;
 		p->conn_param->clean_start = 1;
-		goto end;
+		p->event                   = false;
+		nni_msg_set_cmd_type(msg, CMD_CONNACK);
+		conn_param_free(p->conn_param);
+		nni_mtx_lock(&p->lk);
+		p->busy = true;
+		nni_mtx_unlock(&p->lk);
+		nni_mtx_unlock(&s->lk);
+		nni_aio_set_timeout(&p->aio_send, 5000);
+		nni_aio_set_msg(&p->aio_send, msg);
+		nni_pipe_send(p->pipe, &p->aio_send);
+		return (0);
 	}
 
 	log_debug("change p_id by hashing %d rv %d", clientid_key, rv);
@@ -850,10 +873,7 @@ auth_verify:
 		// Try aio abort to close old pipe due to data racing in reaper.
 		nni_aio_abort(&old->aio_timer, NNG_ECONNABORTED);
 	}
-end:
-	if (rv == 0) {
-		nni_sleep_aio(s->conf->qos_duration * 1500, &p->aio_timer);
-	}
+	nni_sleep_aio(s->conf->qos_duration * 1500, &p->aio_timer);
 	nni_msg_set_cmd_type(msg, CMD_CONNACK);
 	if (p->event == false) {
 		// set session present in connack
@@ -868,7 +888,7 @@ end:
 	// connection rate is not fast enough in this way.
 	nni_aio_finish_sync(&p->aio_recv, 0, nni_msg_len(msg));
 	nni_atomic_set_bool(&p->closed, false);
-	return (rv);
+	return (0);
 }
 
 // please use it within a pipe+sock lock
@@ -1059,6 +1079,12 @@ nano_pipe_send_cb(void *arg)
 		return;
 	}
 	nni_mtx_lock(&p->lk);
+	if (!p->admitted) {
+		p->busy = false;
+		nni_mtx_unlock(&p->lk);
+		nni_pipe_close(p->pipe);
+		return;
+	}
 
 	nni_aio_set_prov_data(&p->aio_send, 0);
 	if (p->connacked)
