@@ -256,21 +256,23 @@ nni_mqtt_msg_get_sub_retain_bool(nni_msg *msg)
 		return false;
 }
 
+static nni_mqtt_proto_data *
+mqtt_publish_data(nni_msg *msg)
+{
+	if (msg == NULL || nni_msg_get_proto_ops(msg) != &proto_msg_ops) {
+		return NULL;
+	}
+	return nni_msg_get_proto_data(msg);
+}
+
 const char *
 nni_mqtt_msg_get_publish_topic(nni_msg *msg, uint32_t *topic_len)
 {
-	nni_mqtt_proto_data *proto_data;
+	nni_mqtt_proto_data *mqtt = mqtt_publish_data(msg);
 	if (topic_len != NULL) {
-		*topic_len = 0;
+		*topic_len = mqtt ? mqtt->var_header.publish.topic_name.length : 0;
 	}
-	if (msg == NULL || nni_msg_get_proto_ops(msg) != &proto_msg_ops ||
-	    (proto_data = nni_msg_get_proto_data(msg)) == NULL) {
-		return NULL;
-	}
-	if (topic_len != NULL) {
-		*topic_len = proto_data->var_header.publish.topic_name.length;
-	}
-	return (const char *) proto_data->var_header.publish.topic_name.buf;
+	return mqtt ? (const char *) mqtt->var_header.publish.topic_name.buf : NULL;
 }
 
 int
@@ -300,6 +302,9 @@ nni_mqtt_msg_get_publish_payload(nni_msg *msg, uint32_t *outlen)
 	const nni_proto_msg_ops *ops = nni_msg_get_proto_ops(msg);
 	if (ops == &proto_msg_ops) {
 		nni_mqtt_proto_data *mqtt = nni_msg_get_proto_data(msg);
+		if (mqtt == NULL) {
+			return NULL;
+		}
 		*outlen = mqtt->payload.publish.payload.length;
 		return mqtt->payload.publish.payload.buf;
 	}
@@ -759,11 +764,8 @@ nni_mqtt_msg_get_connect_proto_version(nni_msg *msg)
 uint8_t
 nni_mqtt_msg_get_publish_proto_version(nni_msg *msg)
 {
-	if (msg == NULL || nni_msg_get_proto_ops(msg) != &proto_msg_ops) {
-		return 0;
-	}
-	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	return proto_data->var_header.publish.proto_ver;
+	nni_mqtt_proto_data *mqtt = mqtt_publish_data(msg);
+	return mqtt ? mqtt->var_header.publish.proto_ver : 0;
 }
 
 uint16_t
@@ -1071,17 +1073,27 @@ mqtt_close_unack_aio_cb(void *key, void *val)
 			nni_aio_set_msg(aio, NULL);
 		}
 		nni_aio_set_prov_data(aio, NULL);
-		nni_aio_finish_sync(aio, NNG_ECLOSED, 0);
+		// Socket shutdown holds the core socket lock. Defer user callbacks.
+		nni_aio_finish_error(aio, NNG_ECLOSED);
 	}
 }
 
-// Omitted CONNECT fields can have a NULL buffer. Preserve the owned
-// empty string expected by the bridge without passing NULL to strndup.
+// CONNECT fields can contain binary data. Keep the trailing NUL expected
+// by the bridge even for an omitted field with no backing buffer.
 static char *
 mqtt_dup_connect_field(const mqtt_buf *field)
 {
-	return nng_strndup(field->length == 0 ? "" : (const char *) field->buf,
-	    field->length);
+	size_t len = field->length;
+	char  *copy;
+
+	if (len == SIZE_MAX || (copy = nni_alloc(len + 1)) == NULL) {
+		return NULL;
+	}
+	if (len != 0) {
+		memcpy(copy, field->buf, len);
+	}
+	copy[len] = '\0';
+	return copy;
 }
 
 /**

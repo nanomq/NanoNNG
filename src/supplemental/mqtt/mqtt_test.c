@@ -202,6 +202,10 @@ test_publish_topic_representations(void)
 	len = 1;
 	NUTS_NULL(nng_mqtt_msg_get_publish_topic(msg, &len));
 	NUTS_TRUE(len == 0);
+	len = 1;
+	NUTS_NULL(nng_mqtt_msg_get_publish_payload(msg, &len));
+	NUTS_TRUE(len == 0);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_proto_version(msg) == 0);
 	nng_msg_free(msg);
 }
 
@@ -240,6 +244,29 @@ test_publish_payload_representations(void)
 	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, &len) == NULL && len == 0);
 	nng_msg_free(msg);
 }
+
+#ifdef NNG_HAVE_MQTT_BROKER
+static void
+test_connect_fields(void)
+{
+	nng_msg *msg;
+	uint8_t  will[] = { 'a', 0, 'b' };
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_CONNECT);
+	nng_mqtt_msg_set_connect_will_topic(msg, "will");
+	nng_mqtt_msg_set_connect_will_msg(msg, will, sizeof(will));
+	NUTS_PASS(nng_mqtt_msg_encode(msg));
+	conn_param *cp = nng_get_conn_param_from_msg(msg);
+	nng_msg_free(msg);
+	NUTS_ASSERT(cp != NULL);
+	NUTS_TRUE(cp->username.len == 0 && cp->username.body != NULL &&
+	    cp->username.body[0] == '\0');
+	NUTS_TRUE(cp->will_msg.len == sizeof(will) &&
+	    memcmp(cp->will_msg.body, will, sizeof(will)) == 0);
+	conn_param_free(cp);
+}
+#endif
 
 void
 test_encode_connect(void)
@@ -1774,6 +1801,9 @@ TEST_LIST = {
 	{ "dup publish message", test_dup_publish },
 	{ "publish topic representations", test_publish_topic_representations },
 	{ "publish payload representations", test_publish_payload_representations },
+#ifdef NNG_HAVE_MQTT_BROKER
+	{ "CONNECT field copies", test_connect_fields },
+#endif
 	{ "decode retry", test_decode_retry },
 	{ "encode connect", test_encode_connect },
 	{ "encode connect v5", test_encode_connect_v5 },
