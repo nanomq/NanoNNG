@@ -11,6 +11,9 @@
 #include "nng/mqtt/mqtt_client.h"
 #include "nng/mqtt/mqtt_quic_client.h"
 #include "nng/protocol/mqtt/mqtt_parser.h"
+#ifdef NNG_HAVE_MQTT_BROKER
+#include "nng/supplemental/nanolib/conf.h"
+#endif
 
 //static const char *quic_test_url  = "mqtt-quic://us.432121.xyz:14567";
 static const char *quic_test_url  = "mqtt-quic://13.49.223.253:14567";
@@ -320,7 +323,57 @@ test_msquic_app_sub(void)
 	*/
 }
 
+#ifdef NNG_HAVE_MQTT_BROKER
+// Match the REST bridge's temporary context without opening a connection.
+static void
+test_msquic_offline_bridge_subscription(void)
+{
+	conf_bridge_node   node  = { 0 };
+	nng_mqtt_topic_qos topic = {
+		.topic = { .buf = (uint8_t *) "a", .length = 1 }, .qos = 1
+	};
+	nng_socket sock;
+	nng_aio   *aio;
+
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	for (int v = 4; v <= 5; v++) {
+		NUTS_PASS(v == 4 ? nng_mqtt_quic_client_open(&sock)
+		                 : nng_mqttv5_quic_client_open(&sock));
+		NUTS_PASS(nng_socket_set_ptr(
+		    sock, NNG_OPT_MQTT_BRIDGE_CONF, &node));
+		for (int i = 0; i < 2; i++) {
+			nng_ctx  ctx;
+			nng_msg *msg;
+			NUTS_PASS(nng_ctx_open(&ctx, sock));
+			NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+			if (i == 0) {
+				nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
+				nng_mqtt_msg_set_subscribe_topics(msg, &topic, 1);
+			} else {
+				nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_UNSUBSCRIBE);
+				nng_mqtt_msg_set_unsubscribe_topics(msg, &topic.topic, 1);
+			}
+			nng_aio_set_msg(aio, msg);
+			nng_ctx_send(ctx, aio);
+			NUTS_PASS(nng_ctx_close(ctx));
+			NUTS_ASSERT(!nng_aio_busy(aio));
+			NUTS_FAIL(nng_aio_result(aio), NNG_ECLOSED);
+			NUTS_ASSERT(nng_aio_get_msg(aio) == msg);
+			NUTS_TRUE(nng_msg_len(msg) == 0);
+			NUTS_TRUE(nng_msg_header_len(msg) == 0);
+			nng_aio_set_msg(aio, NULL);
+			nng_msg_free(msg);
+		}
+		NUTS_CLOSE(sock);
+	}
+	nng_aio_free(aio);
+}
+#endif
+
 TEST_LIST = {
+#ifdef NNG_HAVE_MQTT_BROKER
+	{ "offline QUIC bridge SUB and UNSUB", test_msquic_offline_bridge_subscription },
+#endif
 	{ "msquic stream layer connect refused", test_msquic_stream_conn_refused },
 	{ "msquic stream layer connection", test_msquic_stream_connect},
 	{ "msquic stream layer multi-stream", test_msquic_stream_multi_stream },
