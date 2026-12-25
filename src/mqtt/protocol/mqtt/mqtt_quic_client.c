@@ -1585,7 +1585,15 @@ mqtt_quic_ctx_send(void *arg, nni_aio *aio)
 	}
 	p = s->pipe;
 	if (p == NULL || nni_atomic_get_bool(&p->closed) || p->ready == false) {
-		// connection is lost or not established yet
+		// A dynamic bridge subscription belongs to the current pipe.
+		// QUIC queues AIOs directly, so closing its context cannot
+		// withdraw a request after a concurrent disconnect.
+		if (ctx != &s->master && s->bridge_conf != NULL &&
+		    (ptype == NNG_MQTT_SUBSCRIBE || ptype == NNG_MQTT_UNSUBSCRIBE)) {
+			nni_mtx_unlock(&s->mtx);
+			nni_aio_finish_error(aio, NNG_ECLOSED);
+			return;
+		}
 #if defined(NNG_SUPP_SQLITE)
 		if (ptype == NNG_MQTT_PUBLISH) {
 			nni_mqtt_sqlite_option *sqlite =

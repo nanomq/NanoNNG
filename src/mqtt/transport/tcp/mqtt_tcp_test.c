@@ -343,6 +343,97 @@ test_client_ack_results(void)
 }
 
 static void
+test_offline_subscriptions(void)
+{
+	static const struct {
+		nng_mqtt_packet_type type;
+		int                  result;
+	} cases[] = {
+		{ NNG_MQTT_SUBSCRIBE, NNG_ETIMEDOUT },
+		{ NNG_MQTT_UNSUBSCRIBE, NNG_ETIMEDOUT },
+		{ NNG_MQTT_SUBSCRIBE, NNG_ECANCELED },
+		{ NNG_MQTT_UNSUBSCRIBE, NNG_ECANCELED },
+		{ NNG_MQTT_SUBSCRIBE, 0 },
+	};
+	connack_server server = {
+		.connack     = { CMD_CONNACK, 2, 0, 0 },
+		.connack_len = 4,
+	};
+	nng_mqtt_topic_qos sub = {
+		.topic = { .buf = (uint8_t *) "a", .length = 1 }, .qos = 1
+	};
+	nng_aio *aio, *wire;
+	nng_ctx  ctx;
+	nng_msg *msg;
+
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(wire, 3000);
+
+	NUTS_CASE("closing an offline context releases both operations");
+	NUTS_PASS(nng_ctx_open(&ctx, server.socket));
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
+	nng_mqtt_msg_set_subscribe_topics(msg, &sub, 1);
+	nng_aio_set_msg(aio, msg);
+	nng_ctx_recv(ctx, wire);
+	nng_ctx_send(ctx, aio);
+	NUTS_PASS(nng_ctx_close(ctx));
+	NUTS_ASSERT(!nng_aio_busy(aio) && !nng_aio_busy(wire));
+	NUTS_FAIL(nng_aio_result(aio), NNG_ECLOSED);
+	NUTS_FAIL(nng_aio_result(wire), NNG_ECLOSED);
+	nng_msg_free(nng_aio_get_msg(aio));
+
+	// Each request must release the same offline queue slot and AIO.
+	for (size_t i = 0; i < NNI_NUM_ELEMENTS(cases); i++) {
+		int result = cases[i].result;
+
+		NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+		nng_mqtt_msg_set_packet_type(msg, cases[i].type);
+		if (cases[i].type == NNG_MQTT_SUBSCRIBE) {
+			nng_mqtt_msg_set_subscribe_topics(msg, &sub, 1);
+		} else {
+			nng_mqtt_msg_set_unsubscribe_topics(msg, &sub.topic, 1);
+		}
+		nng_aio_set_msg(aio, msg);
+		nng_aio_set_timeout(aio, result == NNG_ETIMEDOUT ? 20 : 3000);
+		nng_send_aio(server.socket, aio);
+		if (result == NNG_ECANCELED) {
+			nng_aio_cancel(aio);
+		} else if (result == 0) {
+			uint8_t packet[8];
+			uint8_t ack[] = { CMD_SUBACK, 3, 0, 0, 1 };
+			NUTS_CASE("queued SUBSCRIBE completes after connecting");
+			NUTS_ASSERT(nng_aio_busy(aio));
+			NUTS_PASS(nng_dialer_start(server.dialer, 0));
+			nng_aio_wait(server.accept_aio);
+			NUTS_ASSERT(server.stream != NULL);
+			read_connect(&server, wire);
+			read_exact(server.stream, wire, packet, sizeof(packet));
+			NUTS_ASSERT(packet[0] == 0x82 && packet[6] == 'a');
+			memcpy(ack + 2, packet + 2, 2);
+			NUTS_PASS(nuts_stream_wait(nuts_stream_send_start(
+			    server.stream, ack, sizeof(ack))));
+		}
+		// A missing cancel callback must fail the test instead of hanging.
+		uint64_t deadline = nuts_clock() + 3000;
+		while (nng_aio_busy(aio) && nuts_clock() < deadline) {
+			NUTS_SLEEP(1);
+		}
+		NUTS_ASSERT(!nng_aio_busy(aio));
+		NUTS_TRUE(nng_aio_result(aio) == result);
+		msg = nng_aio_get_msg(aio);
+		NUTS_TRUE(result != 0 ? msg == NULL
+		                      : msg != NULL && nng_msg_get_type(msg) == CMD_SUBACK);
+		nng_msg_free(msg);
+	}
+	connack_server_close(&server);
+	nng_aio_free(aio);
+	nng_aio_free(wire);
+}
+
+static void
 wake_on_disconnect(nng_pipe pipe, nng_pipe_ev ev, void *arg)
 {
 	(void) pipe;
@@ -729,6 +820,8 @@ NUTS_TESTS = {
 	{ "v5 SCRAM CONNACK without properties",
 	    test_v5_scram_connack_without_properties },
 #endif
+	{ "offline subscription timeout, cancel and reconnect",
+	    test_offline_subscriptions },
 	{ "QoS 1 timeout preserves an offline queued send",
 	    test_qos1_timeout_preserves_queued_send },
 	{ "client ACK results", test_client_ack_results },
