@@ -440,7 +440,7 @@ mqtt_finish_send_error(nni_aio *aio, int rv)
 	nni_aio_finish_error(aio, rv);
 }
 
-#if defined(NNG_SUPP_SQLITE) || defined(NNG_HAVE_MQTT_BROKER)
+#ifdef NNG_HAVE_MQTT_BROKER
 // The cache can outlive the failed send. Leave the AIO's reference alone.
 static int
 mqtt_cache_msg(nni_lmq *queue, nni_msg *msg)
@@ -692,28 +692,7 @@ mqtt_send_msg(nni_aio *aio, mqtt_sock_t *s, bool from_queue)
 		goto out;
 	}
 	msg = nni_aio_get_msg(aio);
-	if (msg == NULL) {
-		// start sending cached msg
-#if defined(NNG_SUPP_SQLITE)
-		nni_mqtt_sqlite_option *sqlite =
-		    mqtt_sock_get_sqlite_option(s);
-		if (sqlite_is_enabled(sqlite)) {
-			if (!nni_lmq_empty(&sqlite->offline_cache)) {
-				sqlite_flush_offline_cache(sqlite);
-			}
-			msg = sqlite_get_cache_msg(sqlite);
-#ifdef NNG_ENABLE_STATS
-			nni_stat_inc(&s->msg_resend, 1);
-			nni_stat_set_value(&s->msg_sqlite_cached,
-				sqlite_get_cache_msg_count(s->sqlite_opt));
-#endif
-		}
-#endif
-		if (msg == NULL) {
-			goto out;
-		}
-		nni_aio_set_msg(aio, msg);
-	}
+	NNI_ASSERT(msg != NULL);
 
 	nni_msg_set_timestamp(msg, nni_clock());
 	ptype = nni_mqtt_msg_get_packet_type(msg);
@@ -1612,18 +1591,25 @@ mqtt_ctx_fini(void *arg)
 
 // Called with s->mtx held. Subscription requests must never be replayed as data.
 static void
-mqtt_cache_or_drop_locked(mqtt_sock_t *s, nni_msg *msg, bool cache)
+mqtt_cache_or_drop_locked(mqtt_sock_t *s, nni_aio *aio, bool cache)
 {
 #ifdef NNG_SUPP_SQLITE
 	nni_mqtt_sqlite_option *sqlite = s->sqlite_opt;
+	nni_msg                *msg    = nni_aio_get_msg(aio);
 
 	if (!cache || !sqlite_is_enabled(sqlite) || msg == NULL ||
 	    nni_mqtt_msg_get_packet_type(msg) != NNG_MQTT_PUBLISH) {
 		goto drop;
 	}
-	if (mqtt_cache_msg(&sqlite->offline_cache, msg) != 0) {
+	if (nni_lmq_put(&sqlite->offline_cache, msg) != 0) {
 		log_warn("MQTT offline cache full, dropping publish");
 		goto drop;
+	}
+	// Only sendmsg needs a separate reference after a successful enqueue.
+	if (nni_aio_is_sendmsg(aio)) {
+		nni_msg_clone(msg);
+	} else {
+		nni_aio_set_msg(aio, NULL);
 	}
 	if (nni_lmq_full(&sqlite->offline_cache)) {
 		sqlite_flush_offline_cache(sqlite);
@@ -1635,7 +1621,7 @@ mqtt_cache_or_drop_locked(mqtt_sock_t *s, nni_msg *msg, bool cache)
 	return;
 drop:
 #else
-	NNI_ARG_UNUSED(msg);
+	NNI_ARG_UNUSED(aio);
 	NNI_ARG_UNUSED(cache);
 #endif
 #ifdef NNG_ENABLE_STATS
@@ -1696,7 +1682,7 @@ mqtt_cancel_send(nni_aio *aio, void *arg, int rv)
 	if (rv == NNG_ETIMEDOUT) {
 		log_warn("MQTT acknowledgment timed out for packet %u", packet_id);
 	}
-	mqtt_cache_or_drop_locked(s, nni_aio_get_msg(aio), rv == NNG_ETIMEDOUT);
+	mqtt_cache_or_drop_locked(s, aio, rv == NNG_ETIMEDOUT);
 	mqtt_finish_send_error(aio, NNG_ECANCELED);
 out:
 	nni_mtx_unlock(&s->mtx);
@@ -1776,12 +1762,19 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 		// Connection is lost or not established yet.
 #ifdef NNG_SUPP_SQLITE
 		if (sqlite_is_enabled(s->sqlite_opt) && (qos > 0 || s->retry_qos_0)) {
-			mqtt_cache_or_drop_locked(s, msg, true);
+			mqtt_cache_or_drop_locked(s, aio, true);
 			nni_mtx_unlock(&s->mtx);
 			mqtt_finish_send_error(aio, NNG_ECLOSED);
 			return;
 		}
 #endif
+		// A nonblocking sendmsg cannot wait for a pipe to reconnect.
+		if (nni_aio_is_sendmsg(aio) &&
+		    nni_aio_get_timeout(aio) == NNG_DURATION_ZERO) {
+			nni_mtx_unlock(&s->mtx);
+			nni_aio_finish_error(aio, NNG_ETIMEDOUT);
+			return;
+		}
 		if (!nni_atomic_get_bool(&s->closed) &&
 		    !nni_list_active(&s->send_queue, ctx)) {
 			if (mqtt_is_subscription(ptype) &&
@@ -1860,14 +1853,14 @@ mqtt_ctx_recv(void *arg, nni_aio *aio)
 
 	nni_mtx_lock(&s->mtx);
 	p = s->mqtt_pipe;
-	if (p == NULL) {
-		goto wait;
-	}
 	if (nni_atomic_get_bool(&s->closed) ||
-	    nni_atomic_get_bool(&p->closed)) {
+	    (p != NULL && nni_atomic_get_bool(&p->closed))) {
 		nni_mtx_unlock(&s->mtx);
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 		return;
+	}
+	if (p == NULL) {
+		goto wait;
 	}
 
 	if (nni_lmq_get(&p->recv_messages, &msg) == 0) {

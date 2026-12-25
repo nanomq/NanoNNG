@@ -300,6 +300,9 @@ nni_mqtt_msg_get_publish_payload(nni_msg *msg, uint32_t *outlen)
 	const nni_proto_msg_ops *ops = nni_msg_get_proto_ops(msg);
 	if (ops == &proto_msg_ops) {
 		nni_mqtt_proto_data *mqtt = nni_msg_get_proto_data(msg);
+		if (mqtt == NULL) {
+			return NULL;
+		}
 		*outlen = mqtt->payload.publish.payload.length;
 		return mqtt->payload.publish.payload.buf;
 	}
@@ -763,7 +766,7 @@ nni_mqtt_msg_get_publish_proto_version(nni_msg *msg)
 		return 0;
 	}
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	return proto_data->var_header.publish.proto_ver;
+	return proto_data ? proto_data->var_header.publish.proto_ver : 0;
 }
 
 uint16_t
@@ -1073,13 +1076,22 @@ mqtt_close_unack_aio_cb(void *key, void *val)
 	}
 }
 
-// Omitted CONNECT fields can have a NULL buffer. Preserve the owned
-// empty string expected by the bridge without passing NULL to strndup.
+// CONNECT fields can contain binary data. Keep the trailing NUL expected
+// by the bridge even for an omitted field with no backing buffer.
 static char *
 mqtt_dup_connect_field(const mqtt_buf *field)
 {
-	return nng_strndup(field->length == 0 ? "" : (const char *) field->buf,
-	    field->length);
+	size_t len = field->length;
+	char  *copy;
+
+	if (len == SIZE_MAX || (copy = nni_alloc(len + 1)) == NULL) {
+		return NULL;
+	}
+	if (len != 0) {
+		memcpy(copy, field->buf, len);
+	}
+	copy[len] = '\0';
+	return copy;
 }
 
 /**
