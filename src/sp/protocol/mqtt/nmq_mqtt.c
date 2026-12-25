@@ -1205,6 +1205,18 @@ again:
 	nni_mtx_unlock(&s->lk);
 }
 
+static inline void
+nano_pipe_recv_rearm(nano_pipe *p)
+{
+	nni_mtx_lock(&p->lk);
+	if (!nni_pipe_is_closed(p->pipe) &&
+	    !nni_atomic_get_bool(&p->closed) &&
+	    !nni_atomic_get_bool(&p->pipe->cache)) {
+		nni_pipe_recv(p->pipe, &p->aio_recv);
+	}
+	nni_mtx_unlock(&p->lk);
+}
+
 static void
 nano_pipe_recv_cb(void *arg)
 {
@@ -1235,7 +1247,8 @@ nano_pipe_recv_cb(void *arg)
 	nni_aio_set_prov_data(&p->aio_recv, NULL);
 	// Do not set aio_recv msg NULL here, breaks CI.
 	// nng_ctx_recv could get msg from aio_recv directly
-	if (nni_atomic_get_bool(&p->closed)) {
+	if (nni_atomic_get_bool(&p->closed) ||
+	    nni_atomic_get_bool(&p->pipe->cache)) {
 		// If we are closed, then we can't return data.
 		// This drops DISCONNECT packet.
 		if (msg) {
@@ -1388,6 +1401,18 @@ nano_pipe_recv_cb(void *arg)
 	}
 	nni_mtx_unlock(&p->lk);
 	nni_mtx_lock(&s->lk);
+	if (nni_atomic_get_bool(&p->closed) ||
+	    nni_atomic_get_bool(&p->pipe->cache)) {
+		nni_aio_set_msg(&p->aio_recv, NULL);
+		nni_msg_free(msg);
+		if (type == CMD_SUBSCRIBE || type == CMD_UNSUBSCRIBE ||
+		    type == CMD_CONNACK || type == CMD_PUBLISH) {
+			conn_param_free(cparam);
+		}
+		log_trace("pipe is closed abruptly!");
+		nni_mtx_unlock(&s->lk);
+		return;
+	}
 
 	if ((ctx = nni_list_first(&s->recvq)) == NULL) {
 		// No one waiting to receive yet, holding pattern.
@@ -1422,7 +1447,7 @@ nano_pipe_recv_cb(void *arg)
 	nni_mtx_unlock(&s->lk);
 	if (type != CMD_PUBLISH) {
 		// schedule another receive
-		nni_pipe_recv(p->pipe, &p->aio_recv);
+		nano_pipe_recv_rearm(p);
 	}
 	// The broker must fan out PUBLISH synchronously before this returns.
 	// Starting the next receive before completion would let another worker
@@ -1433,7 +1458,7 @@ nano_pipe_recv_cb(void *arg)
 	if (type == CMD_PUBLISH) {
 		// The active receive callback protects p until we return. Rearm
 		// outside the socket lock, so independent publishers stay parallel.
-		nni_pipe_recv(p->pipe, &p->aio_recv);
+		nano_pipe_recv_rearm(p);
 	}
 	log_trace("end of nano_pipe_recv_cb %p", ctx);
 	return;
@@ -1442,7 +1467,7 @@ drop:
 	nni_msg_free(msg);
 end:
 	nni_aio_set_msg(&p->aio_recv, NULL);
-	nni_pipe_recv(p->pipe, &p->aio_recv);
+	nano_pipe_recv_rearm(p);
 	return;
 }
 
