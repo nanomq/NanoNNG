@@ -35,6 +35,38 @@ test_alloc(void)
 	nng_msg_free(msg);
 }
 
+// A disconnected bridge can return the request before it is encoded.
+static void
+test_unencoded_subscription_topics(void)
+{
+	nng_mqtt_topic_qos topic = {
+		.topic = { .buf = (uint8_t *) "a", .length = 1 }
+	};
+	nng_msg *msg, *copy;
+	uint32_t count;
+	uint8_t *buf, *dup;
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
+	nng_mqtt_msg_set_subscribe_topics(msg, &topic, 1);
+	NUTS_PASS(nng_msg_dup(&copy, msg));
+	buf = nng_mqtt_msg_get_subscribe_topics(msg, &count)->topic.buf;
+	dup = nng_mqtt_msg_get_subscribe_topics(copy, &count)->topic.buf;
+	NUTS_TRUE(dup != buf && dup[0] == 'a');
+	nng_msg_free(msg);
+	nng_msg_free(copy);
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_UNSUBSCRIBE);
+	nng_mqtt_msg_set_unsubscribe_topics(msg, &topic.topic, 1);
+	NUTS_PASS(nng_msg_dup(&copy, msg));
+	buf = nng_mqtt_msg_get_unsubscribe_topics(msg, &count)->buf;
+	dup = nng_mqtt_msg_get_unsubscribe_topics(copy, &count)->buf;
+	NUTS_TRUE(dup != buf && dup[0] == 'a');
+	nng_msg_free(msg);
+	nng_msg_free(copy);
+}
+
 void
 test_dup(void)
 {
@@ -84,11 +116,11 @@ test_dup_unsub(void)
 	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_UNSUBSCRIBE);
 	NUTS_TRUE(nng_mqtt_msg_get_packet_type(msg) == NNG_MQTT_UNSUBSCRIBE);
 
-	nng_mqtt_topic_qos topic_qos[] = { { .qos = 0,
-	    .topic = { .buf = (uint8_t *) "/nanomq/mqtt/msg/0",
-		.length     = strlen("/nanomq/mqtt/msg/0") } } };
-	nng_mqtt_msg_set_subscribe_topics(
-	    msg, topic_qos, sizeof(topic_qos) / sizeof(nng_mqtt_topic_qos));
+	nng_mqtt_topic topic = {
+		.buf    = (uint8_t *) "/nanomq/mqtt/msg/0",
+		.length = strlen("/nanomq/mqtt/msg/0"),
+	};
+	nng_mqtt_msg_set_unsubscribe_topics(msg, &topic, 1);
 
 	NUTS_PASS(nng_mqtt_msg_encode(msg));
 
@@ -1816,6 +1848,7 @@ TEST_LIST = {
 	// TODO: there is still some encode & decode functions should be
 	// tested.
 	{ "alloc message", test_alloc },
+	{ "unencoded subscription topics", test_unencoded_subscription_topics },
 	{ "dup message", test_dup },
 	{ "dup unsub message", test_dup_unsub },
 	{ "dup suback message", test_dup_suback },
