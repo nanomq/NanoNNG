@@ -498,11 +498,94 @@ test_full_offline_cache(void)
 	NUTS_FAIL(nng_aio_result(aio), NNG_ECLOSED);
 	NUTS_TRUE(nng_aio_get_msg(aio) == NULL);
 	NUTS_TRUE(sqlite_get_cache_msg_count(opt) == 0);
+	nng_msg *msg = publish_msg(1, 'Y');
+	NUTS_FAIL(nng_sendmsg(sock, msg, 0), NNG_ECLOSED);
+	NUTS_TRUE(!nni_msg_shared(msg));
+	nng_msg_free(msg);
 	NUTS_CLOSE(sock);
 	nng_aio_free(aio);
 	NUTS_TRUE(remove(filename) == 0);
 }
 #endif
+
+static void
+test_sendmsg_errors(void)
+{
+	connack_server server = {
+		.connack     = { CMD_CONNACK, 2, 0, 0 },
+		.connack_len = 4,
+	};
+	nng_msg *msg;
+	nni_aio  pending;
+
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
+	NUTS_PASS(nng_socket_set_ms(
+	    server.socket, NNG_OPT_MQTT_RETRY_INTERVAL, 60000));
+
+	NUTS_CASE("MQTT 3.1.1 cannot encode AUTH");
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_AUTH);
+	NUTS_FAIL(nng_sendmsg(server.socket, msg, 0), NNG_EPROTO);
+	NUTS_TRUE(nng_mqtt_msg_get_packet_type(msg) == NNG_MQTT_AUTH);
+	nng_msg_free(msg);
+
+#ifdef NNG_SUPP_SQLITE
+	conf_sqlite cfg = {
+		.enable = true, .flush_mem_threshold = 4, .disk_cache_size = 8
+	};
+	conf_bridge_node node = { .sqlite = &cfg };
+	char             filename[64];
+	nng_mqtt_sqlite_option *opt =
+	    enable_cache(server.socket, &node, filename, sizeof(filename));
+
+	NUTS_CASE("offline cache holds a separate reference");
+	msg = publish_msg(1, 'A');
+	NUTS_FAIL(nng_sendmsg(server.socket, msg, 0), NNG_ECLOSED);
+	NUTS_ASSERT(nni_msg_shared(msg));
+	nng_msg_free(msg);
+#endif
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+
+	NUTS_CASE("unsupported outgoing packet");
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PINGRESP);
+	NUTS_FAIL(nng_sendmsg(server.socket, msg, 0), NNG_EPROTO);
+	NUTS_TRUE(nng_mqtt_msg_get_packet_type(msg) == NNG_MQTT_PINGRESP);
+	nng_msg_free(msg);
+
+	NUTS_CASE("nonblocking send cannot wait for an ACK");
+	msg = publish_msg(1, 'B');
+	NUTS_FAIL(nng_sendmsg(server.socket, msg, NNG_FLAG_NONBLOCK), NNG_EAGAIN);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_qos(msg) == 1);
+	nng_msg_free(msg);
+
+	NUTS_CASE("ACK timeout");
+	NUTS_PASS(nng_socket_set_ms(server.socket, NNG_OPT_SENDTIMEO, 100));
+	msg = publish_msg(1, 'C');
+	NUTS_FAIL(nng_sendmsg(server.socket, msg, 0), NNG_ECANCELED);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_qos(msg) == 1);
+#ifdef NNG_SUPP_SQLITE
+	NUTS_ASSERT(nni_msg_shared(msg));
+	NUTS_TRUE(nni_lmq_len(&opt->offline_cache) == 2);
+#endif
+	nng_msg_free(msg);
+
+	NUTS_CASE("close with an unacknowledged sendmsg");
+	// Use the same AIO as sendmsg so we can close before waiting.
+	msg = publish_msg(1, 'D');
+	nni_aio_init_sendmsg(&pending, msg);
+	nng_send_aio(server.socket, &pending);
+	NUTS_ASSERT(nng_aio_busy(&pending));
+	connack_server_close(&server);
+	nni_aio_wait(&pending);
+	NUTS_FAIL(nni_aio_result(&pending), NNG_ECLOSED);
+	NUTS_TRUE(nni_aio_get_msg(&pending) == msg);
+	nni_aio_fini(&pending);
+	nng_msg_free(msg);
+#ifdef NNG_SUPP_SQLITE
+	NUTS_TRUE(remove(filename) == 0);
+#endif
+}
 
 static void
 test_cancel_and_reuse_send(void)
@@ -654,6 +737,7 @@ NUTS_TESTS = {
 	{ "close while negotiating", test_close_while_negotiating },
 	{ "close unmatched pipe", test_close_unmatched_pipe },
 	{ "cancel and reuse a send AIO", test_cancel_and_reuse_send },
+	{ "sendmsg errors preserve caller ownership", test_sendmsg_errors },
 #ifdef NNG_SUPP_SQLITE
 	{ "full offline cache releases the publish", test_full_offline_cache },
 #endif
