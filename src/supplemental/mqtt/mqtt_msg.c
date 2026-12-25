@@ -259,8 +259,17 @@ nni_mqtt_msg_get_sub_retain_bool(nni_msg *msg)
 const char *
 nni_mqtt_msg_get_publish_topic(nni_msg *msg, uint32_t *topic_len)
 {
-	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	*topic_len = proto_data->var_header.publish.topic_name.length;
+	nni_mqtt_proto_data *proto_data;
+	if (topic_len != NULL) {
+		*topic_len = 0;
+	}
+	if (msg == NULL || nni_msg_get_proto_ops(msg) != &proto_msg_ops ||
+	    (proto_data = nni_msg_get_proto_data(msg)) == NULL) {
+		return NULL;
+	}
+	if (topic_len != NULL) {
+		*topic_len = proto_data->var_header.publish.topic_name.length;
+	}
 	return (const char *) proto_data->var_header.publish.topic_name.buf;
 }
 

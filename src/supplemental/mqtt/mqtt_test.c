@@ -172,6 +172,40 @@ test_dup_publish(void)
 }
 
 static void
+test_publish_topic_representations(void)
+{
+	nng_msg          *msg;
+	nng_msg          *other;
+	nni_proto_msg_ops other_ops = { 0 };
+	uint32_t          len       = 1;
+
+	NUTS_NULL(nng_mqtt_msg_get_publish_topic(NULL, &len));
+	NUTS_TRUE(len == 0);
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PUBLISH);
+	NUTS_PASS(nng_mqtt_msg_set_publish_topic(msg, "test"));
+	NUTS_PASS(nng_mqtt_msg_encode(msg));
+	const char *topic = nng_mqtt_msg_get_publish_topic(msg, &len);
+	NUTS_TRUE(topic != NULL && len == 4 && memcmp(topic, "test", 4) == 0);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_topic(msg, NULL) == topic);
+
+	// Even identical data belongs to a different protocol under other_ops.
+	NUTS_PASS(nng_msg_alloc(&other, 0));
+	nng_msg_set_proto_data(other, &other_ops, nng_msg_get_proto_data(msg));
+	NUTS_NULL(nng_mqtt_msg_get_publish_topic(other, &len));
+	NUTS_TRUE(len == 0);
+	nng_msg_free(other);
+
+	// Keep the MQTT operations but clear the protocol data.
+	nng_msg_set_proto_data(msg, (void *) nni_msg_get_proto_ops(msg), NULL);
+	len = 1;
+	NUTS_NULL(nng_mqtt_msg_get_publish_topic(msg, &len));
+	NUTS_TRUE(len == 0);
+	nng_msg_free(msg);
+}
+
+static void
 test_publish_payload_representations(void)
 {
 	nng_msg *msg;
@@ -1738,6 +1772,7 @@ TEST_LIST = {
 	{ "dup unsub message", test_dup_unsub },
 	{ "dup suback message", test_dup_suback },
 	{ "dup publish message", test_dup_publish },
+	{ "publish topic representations", test_publish_topic_representations },
 	{ "publish payload representations", test_publish_payload_representations },
 	{ "decode retry", test_decode_retry },
 	{ "encode connect", test_encode_connect },
