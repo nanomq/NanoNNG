@@ -40,6 +40,7 @@ typedef struct {
 	nng_stream          *stream;
 	uint8_t              connack[8];
 	size_t               connack_len;
+	int                  lookup_rv;
 } connack_server;
 
 static void
@@ -576,6 +577,29 @@ test_full_offline_cache(void)
 #endif
 
 static void
+test_offline_nonblock(void)
+{
+	nng_socket sock;
+	nng_msg   *msg = qos1_publish('A');
+
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	NUTS_FAIL(nng_sendmsg(sock, msg, NNG_FLAG_NONBLOCK), NNG_EAGAIN);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_qos(msg) == 1);
+	nng_msg_free(msg);
+	NUTS_CLOSE(sock);
+}
+
+static void
+lookup_on_send_close(void *arg)
+{
+	connack_server *server = arg;
+	nng_duration    timeout;
+
+	server->lookup_rv = nng_socket_get_ms(
+	    server->socket, NNG_OPT_SENDTIMEO, &timeout);
+}
+
+static void
 test_sendmsg_errors(void)
 {
 	connack_server server = {
@@ -583,7 +607,7 @@ test_sendmsg_errors(void)
 		.connack_len = 4,
 	};
 	nng_msg *msg;
-	nni_aio  pending;
+	nni_aio  pending, async_send;
 
 	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
 	NUTS_PASS(nng_socket_set_ms(
@@ -653,7 +677,17 @@ test_sendmsg_errors(void)
 	nni_aio_init_sendmsg(&pending, msg);
 	nng_send_aio(server.socket, &pending);
 	NUTS_ASSERT(nng_aio_busy(&pending));
+	// An async completion can query the same socket during close.
+	nni_aio_init(&async_send, lookup_on_send_close, &server);
+	nni_aio_set_msg(&async_send, qos1_publish('E'));
+	nng_send_aio(server.socket, &async_send);
+	NUTS_ASSERT(nng_aio_busy(&async_send));
 	connack_server_close(&server);
+	nni_aio_wait(&async_send);
+	NUTS_FAIL(server.lookup_rv, NNG_ECLOSED);
+	NUTS_FAIL(nni_aio_result(&async_send), NNG_ECLOSED);
+	NUTS_NULL(nni_aio_get_msg(&async_send));
+	nni_aio_fini(&async_send);
 	nni_aio_wait(&pending);
 	NUTS_FAIL(nni_aio_result(&pending), NNG_ECLOSED);
 	NUTS_TRUE(nni_aio_get_msg(&pending) == msg);
@@ -679,6 +713,7 @@ NUTS_TESTS = {
 	{ "QoS 1 timeout preserves an offline queued send",
 	    test_qos1_timeout_preserves_queued_send },
 	{ "client ACK results", test_client_ack_results },
+	{ "offline nonblocking publish", test_offline_nonblock },
 	{ "sendmsg errors preserve caller ownership", test_sendmsg_errors },
 #ifdef NNG_SUPP_SQLITE
 	{ "full offline cache releases its reference", test_full_offline_cache },
