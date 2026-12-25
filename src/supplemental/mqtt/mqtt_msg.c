@@ -484,6 +484,7 @@ nni_mqtt_msg_set_subscribe_topics(
 		    (const char *) topics[i].topic.buf, topics[i].topic.length, topics[i].qos,
 			topics[i].nolocal, topics[i].rap, topics[i].retain_handling);
 	}
+	proto_data->is_copied = true;
 }
 
 nni_mqtt_topic_qos *
@@ -584,6 +585,7 @@ nni_mqtt_msg_set_unsubscribe_topics(
 		    proto_data->payload.unsubscribe.topic_arr, i,
 		    (const char *) topics[i].buf, topics[i].length);
 	}
+	proto_data->is_copied = true;
 }
 
 nni_mqtt_topic *
