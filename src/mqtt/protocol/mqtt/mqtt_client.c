@@ -887,8 +887,7 @@ mqtt_pipe_close(void *arg)
 	// Return disconnect event to broker, only when compiled with nanomq
 	bool notified = false;
 	mqtt_ctx_t *ctx;
-	// event msg with retain flag, only for bridging
-	nni_msg *tmsg = nano_msg_notify(p->cparam, SERVER_SHUTTING_DOWN, 1, false);
+	nni_msg *tmsg = nano_msg_notify(p->cparam, SERVER_SHUTTING_DOWN, 0, false);
 	if (tmsg != NULL) {
 		nni_msg_set_cmd_type(tmsg, CMD_DISCONNECT_EV);
 		// The one notification recipient owns this connection reference.
