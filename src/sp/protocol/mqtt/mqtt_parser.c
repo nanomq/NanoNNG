@@ -761,18 +761,22 @@ nmq_connack_encode(nng_msg *msg, conf *conf, conn_param *cparam, uint8_t reason)
 				conf->max_topic_alias);
 			property_append(cparam->properties, prop_alias);
 		}
-		prop = mqtt_property_get(cparam->properties, MAXIMUM_PACKET_SIZE);
 		if (cparam->max_packet_size == 0) {
 			// set default max packet size for client
-			cparam->max_packet_size = conf == NULL
-			    ? NANO_MAX_PACKET_SIZE
-			    : conf->client_max_packet_size;
-			if (prop == NULL)
-				property_append(cparam->properties,
-				    property_set_value_u32(MAXIMUM_PACKET_SIZE,
-				        cparam->max_packet_size));
-			else
-				prop->data.p_value.u32 = cparam->max_packet_size;
+			cparam->max_packet_size = conf->client_max_packet_size;
+		}
+		// Receive Maximum and Maximum Packet Size from CONNECT limit
+		// what we send to the client. In CONNACK they limit what the
+		// client sends to us, so never echo the client's values.
+		property_remove(cparam->properties, RECEIVE_MAXIMUM);
+		property_remove(cparam->properties, MAXIMUM_PACKET_SIZE);
+		if (conf->max_packet_size > 0) {
+			uint32_t max_size = conf->max_packet_size > UINT32_MAX
+			    ? UINT32_MAX
+			    : (uint32_t) conf->max_packet_size;
+			property_append(cparam->properties,
+			    property_set_value_u32(
+			        MAXIMUM_PACKET_SIZE, max_size));
 		}
 		encode_properties(msg, cparam->properties, CMD_CONNACK);
 	}

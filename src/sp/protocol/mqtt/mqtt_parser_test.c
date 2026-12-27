@@ -1,3 +1,4 @@
+#include "core/nng_impl.h"
 #include "nng/protocol/mqtt/mqtt_parser.h"
 #include <assert.h>
 #include <nuts.h>
@@ -162,6 +163,58 @@ test_connect_versions(void)
 	NUTS_PASS(conn_param_alloc(&cp));
 	NUTS_FAIL(conn_handler(v31, cp, sizeof(v31)), UNSUPPORTED_PROTOCOL_VERSION);
 	conn_param_free(cp);
+}
+
+static void
+check_connack_limits(uint8_t *pkt, size_t len, uint32_t client_max)
+{
+	conn_param *cp;
+	nng_msg    *msg;
+	conf        cfg = { 0 };
+	property   *prop;
+	uint32_t    pos = 2, prop_len = 0;
+
+	cfg.max_packet_size        = 4096;
+	cfg.client_max_packet_size = 2048;
+	cfg.max_topic_alias        = 7;
+
+	NUTS_PASS(conn_param_alloc(&cp));
+	NUTS_PASS(conn_handler(pkt, cp, len));
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	nmq_connack_encode(msg, &cfg, cp, 0);
+
+	prop = decode_buf_properties(nng_msg_body(msg),
+	    (uint32_t) nng_msg_len(msg), &pos, &prop_len, true);
+	NUTS_ASSERT(prop != NULL);
+	// The client's own limits must not come back as the broker's.
+	NUTS_NULL(property_get_value(prop, RECEIVE_MAXIMUM));
+	NUTS_ASSERT(property_get_value(prop, MAXIMUM_PACKET_SIZE) != NULL);
+	NUTS_TRUE(property_get_value(prop, MAXIMUM_PACKET_SIZE)->p_value.u32 ==
+	    4096);
+	NUTS_ASSERT(property_get_value(prop, TOPIC_ALIAS_MAXIMUM) != NULL);
+	NUTS_TRUE(
+	    property_get_value(prop, TOPIC_ALIAS_MAXIMUM)->p_value.u16 == 7);
+	NUTS_ASSERT(
+	    property_get_value(prop, ASSIGNED_CLIENT_IDENTIFIER) != NULL);
+	// What we may send to the client is still up to the client.
+	NUTS_TRUE(cp->max_packet_size == client_max);
+
+	property_free(prop);
+	nng_msg_free(msg);
+	conn_param_free(cp);
+}
+
+static void
+test_connack_limits(void)
+{
+	// Receive Maximum 16 and Maximum Packet Size 100, empty client ID
+	uint8_t limits[] = { 0x10, 21, 0, 4, 'M', 'Q', 'T', 'T', 5, 2, 0, 60,
+		8, 0x21, 0, 16, 0x27, 0, 0, 0, 100, 0, 0 };
+	uint8_t none[]   = { 0x10, 13, 0, 4, 'M', 'Q', 'T', 'T', 5, 2, 0, 60,
+		0, 0, 0 };
+
+	check_connack_limits(limits, sizeof(limits), 100);
+	check_connack_limits(none, sizeof(none), 2048);
 }
 
 static void
@@ -341,6 +394,7 @@ NUTS_TESTS = {
 	{ "mqtt_parser ASCII and UTF-8 boundaries", test_utf8_ascii_boundaries },
 	{ "mqtt_parser CONNECT credential lengths", test_connect_credential_lengths },
 	{ "mqtt_parser CONNECT versions", test_connect_versions },
+	{ "mqtt_parser CONNACK limits", test_connack_limits },
 	{ "mqtt_parser username replacement", test_username_replacement },
 	{ "mqtt_parser pub_extras", test_pub_extra },
 	{ "mqtt_parser utf8_check", test_utf8_check },
