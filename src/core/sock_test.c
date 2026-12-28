@@ -637,11 +637,13 @@ test_size_options(void)
 }
 
 static struct {
-	nng_socket src, dst;
-	nng_ctx    ctx;
-	void     (*fini)(void *);
-	int        lookup_rv;
-	int        replace_rv;
+	nng_socket     src, dst;
+	nng_ctx        ctx;
+	void         (*fini)(void *);
+	int            lookup_rv;
+	int            replace_rv;
+	int            close_rv;
+	nni_atomic_int finished;
 } migration;
 
 // Simulate a protocol callback that reenters the context API during fini.
@@ -660,6 +662,35 @@ replace_thread(void *arg)
 {
 	NNI_ARG_UNUSED(arg);
 	migration.replace_rv = nng_sock_replace(migration.src, migration.dst);
+	nni_atomic_inc(&migration.finished);
+}
+
+static void
+close_destination_thread(void *arg)
+{
+	NNI_ARG_UNUSED(arg);
+	migration.close_rv = nng_close(migration.dst);
+	nni_atomic_inc(&migration.finished);
+}
+
+// The caller holds a source reference. Wait until replacement has reserved
+// both sockets and is waiting for that reference.
+static void
+start_blocked_replace(nni_thr *thread)
+{
+	nng_duration timeout;
+	uint64_t     deadline;
+	int          rv;
+
+	nni_atomic_init(&migration.finished);
+	NUTS_PASS(nni_thr_init(thread, replace_thread, NULL));
+	nni_thr_run(thread);
+	deadline = nuts_clock() + 2000;
+	while ((rv = nng_ctx_get_ms(migration.ctx, NNG_OPT_RECVTIMEO,
+	            &timeout)) == 0 && nuts_clock() < deadline) {
+		nuts_sleep(1);
+	}
+	NUTS_TRUE(rv == NNG_EBUSY);
 }
 
 static void
@@ -669,8 +700,6 @@ test_replace_context(void)
 	nni_thr       thread;
 	nng_duration  timeout;
 	nng_ctx       other, extra;
-	uint64_t      deadline;
-	int           rv;
 
 	NUTS_PASS(nng_rep0_open(&migration.src));
 	NUTS_PASS(nng_rep0_open(&migration.dst));
@@ -682,15 +711,7 @@ test_replace_context(void)
 	migration.fini                    = nni_ctx_proto_ops(held)->ctx_fini;
 	nni_ctx_proto_ops(held)->ctx_fini = lookup_on_fini;
 
-	// Hold a reference so the replacement must wait for us to release it.
-	NUTS_PASS(nni_thr_init(&thread, replace_thread, NULL));
-	nni_thr_run(&thread);
-	deadline = nuts_clock() + 2000;
-	while ((rv = nng_ctx_get_ms(migration.ctx, NNG_OPT_RECVTIMEO,
-	            &timeout)) == 0 && nuts_clock() < deadline) {
-		nuts_sleep(1);
-	}
-	NUTS_TRUE(rv == NNG_EBUSY);
+	start_blocked_replace(&thread);
 	NUTS_FAIL(nng_ctx_open(&extra, migration.src), NNG_EBUSY);
 	NUTS_FAIL(nng_ctx_open(&extra, migration.dst), NNG_EBUSY);
 	NUTS_FAIL(nng_ctx_close(migration.ctx), NNG_EBUSY);
@@ -713,6 +734,38 @@ test_replace_context(void)
 	nni_ctx_rele(held);
 	NUTS_CLOSE(migration.dst);
 	NUTS_TRUE(migration.lookup_rv == NNG_ECLOSED);
+}
+
+static void
+test_replace_destination_shutdown(void)
+{
+	nni_ctx *held;
+	nni_thr  replace, closer;
+	uint64_t deadline;
+
+	NUTS_PASS(nng_rep0_open(&migration.src));
+	NUTS_PASS(nng_rep0_open(&migration.dst));
+	NUTS_PASS(nng_ctx_open(&migration.ctx, migration.src));
+	NUTS_PASS(nni_ctx_find(&held, migration.ctx.id, false));
+	start_blocked_replace(&replace);
+	NUTS_PASS(nni_thr_init(&closer, close_destination_thread, NULL));
+	nni_thr_run(&closer);
+
+	// Both calls must return with the reference still held. Release it
+	// even on timeout so we can join both threads and report the failure.
+	deadline = nuts_clock() + 2000;
+	while (nni_atomic_get(&migration.finished) != 2 &&
+	    nuts_clock() < deadline) {
+		nuts_sleep(1);
+	}
+	NUTS_TRUE(nni_atomic_get(&migration.finished) == 2);
+	nni_ctx_rele(held);
+	nni_thr_fini(&replace);
+	nni_thr_fini(&closer);
+	NUTS_PASS(migration.close_rv);
+	NUTS_FAIL(migration.replace_rv, NNG_ECLOSED);
+	NUTS_PASS(nng_ctx_close(migration.ctx));
+	NUTS_CLOSE(migration.src);
 }
 
 static void
@@ -764,6 +817,7 @@ test_replace_quic_v5_context(void)
 
 NUTS_TESTS = {
 	{ "replace context", test_replace_context },
+	{ "replace destination shutdown", test_replace_destination_shutdown },
 	{ "replace closed destination", test_replace_closed_destination },
 #ifdef NNG_HAVE_MQTT_QUIC_CLIENT
 	{ "replace QUIC v5 context", test_replace_quic_v5_context },
