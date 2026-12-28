@@ -1490,41 +1490,6 @@ parquet_read(conf_parquet *conf, char *filename, uint64_t key, uint32_t *len)
 }
 
 static vector<int>
-get_keys_indexes(
-    parquet::Int64Reader *int64_reader, const vector<uint64_t> &keys)
-{
-	vector<int> index_vector;
-	int64_t     values_read = 0;
-	int64_t     rows_read   = 0;
-	int16_t     definition_level;
-	int16_t     repetition_level;
-
-	int index = 0;
-	for (const auto &key : keys) {
-		bool found = false;
-		while (int64_reader->HasNext()) {
-			int64_t value;
-			rows_read =
-			    int64_reader->ReadBatch(1, &definition_level,
-			        &repetition_level, &value, &values_read);
-			if (1 == rows_read && 1 == values_read) {
-				if (((uint64_t) value) == key) {
-					index_vector.push_back(index++);
-					found = true;
-					break;
-				}
-			}
-			index++;
-		}
-		if (!found) {
-			index_vector.push_back(-1);
-		}
-	}
-
-	return index_vector;
-}
-
-static vector<int>
 get_keys_indexes_fuzing(
     parquet::Int64Reader *int64_reader, vector<uint64_t> &ts, uint64_t start_key, uint64_t end_key)
 {
@@ -1626,8 +1591,6 @@ parquet_read(conf_parquet *conf, char *filename, vector<uint64_t> keys)
 		log_debug("parquet mode [compat]: %s", filename);
 	}
 
-	vector<int> index_vector(keys.size());
-
 	try {
 		unique_ptr<parquet::ParquetFileReader> parquet_reader =
 		    parquet::ParquetFileReader::OpenFile(
@@ -1645,66 +1608,43 @@ parquet_read(conf_parquet *conf, char *filename, vector<uint64_t> keys)
 			return ret_vec;
 		}
 
+		// Raw fallback files can be queried together with marked files.
+		// Use physical row positions, including nulls, and keep the first
+		// match for duplicate timestamps just like the archive reader.
+		unordered_map<uint64_t, vector<size_t>> wanted;
+		vector<someip_archive::Packet> packets(keys.size());
+		for (size_t i = 0; i < keys.size(); ++i)
+			wanted[keys[i]].push_back(i);
 
-		int num_row_groups =
-		    file_metadata
-		        ->num_row_groups(); // Get the number of RowGroups
-
-		for (int r = 0; r < num_row_groups; ++r) {
-
-			shared_ptr<parquet::RowGroupReader>
-			    row_group_reader = parquet_reader->RowGroup(
-			        r); // Get the RowGroup Reader
-			int64_t values_read = 0;
-			int64_t rows_read   = 0;
-			int16_t definition_level;
-			shared_ptr<parquet::ColumnReader> column_reader;
-
-			column_reader = row_group_reader->Column(0);
-			parquet::Int64Reader *int64_reader =
-			    static_cast<parquet::Int64Reader *>(
-			        column_reader.get());
-
-			index_vector = get_keys_indexes(int64_reader, keys);
-			// Get the Column Reader for the ByteArray column
-			column_reader = row_group_reader->Column(1);
-			parquet::ByteArrayReader *ba_reader =
-			    static_cast<parquet::ByteArrayReader *>(
-			        column_reader.get());
-
-			for (const auto &index : index_vector) {
-				if (-1 == index) {
-					ret_vec.push_back(NULL);
-					continue;
+		for (int r = 0; r < file_metadata->num_row_groups() && !wanted.empty(); ++r) {
+			auto group = parquet_reader->RowGroup(r);
+			auto times = static_pointer_cast<parquet::Int64Reader>(group->Column(0));
+			auto rows = static_pointer_cast<parquet::ByteArrayReader>(group->Column(1));
+			int64_t pos = 0;
+			for (int64_t row = 0; times->HasNext() && !wanted.empty(); ++row) {
+				int16_t level;
+				int64_t ts, n;
+				if (times->ReadBatch(1, &level, nullptr, &ts, &n) != 1)
+					return {};
+				if (!n) continue;
+				auto it = wanted.find(static_cast<uint64_t>(ts));
+				if (it == wanted.end()) continue;
+				if (row > pos && rows->Skip(row - pos) != row - pos)
+					return {};
+				parquet::ByteArray value;
+				if (rows->ReadBatch(1, &level, nullptr, &value, &n) != 1)
+					return {};
+				pos = row + 1;
+				if (n) {
+					for (auto idx : it->second)
+						packets[idx] = someip_archive::copy_packet(value.ptr, value.len);
 				}
-
-				if (ba_reader->HasNext()) {
-					ba_reader->Skip(index - 1);
-				}
-
-				if (ba_reader->HasNext()) {
-					parquet::ByteArray value;
-					rows_read = ba_reader->ReadBatch(1,
-					    &definition_level, nullptr, &value,
-					    &values_read);
-					if (1 == rows_read &&
-					    1 == values_read) {
-						parquet_data_packet *pack =
-						    (parquet_data_packet *)
-						        malloc(sizeof(
-						            parquet_data_packet));
-						pack->data =
-						    (uint8_t *) malloc(
-						        value.len *
-						        sizeof(uint8_t));
-						memcpy(pack->data, value.ptr,
-						    value.len);
-						pack->size = value.len;
-						ret_vec.push_back(pack);
-					}
-				}
+				wanted.erase(it);
 			}
 		}
+		ret_vec.resize(keys.size());
+		for (size_t i = 0; i < keys.size(); ++i)
+			ret_vec[i] = packets[i].release();
 
 	} catch (const exception &e) {
 		exception_msg = e.what();
@@ -1805,6 +1745,15 @@ parquet_topic_from_metadata(conf_parquet *conf, const char *filename)
 	return "";
 }
 
+// Keep queue-owned filenames valid while copying. Rotation may free them
+// as soon as the mutex is released. Never keep this lock over Parquet I/O.
+struct ParquetQueueGuard {
+	ParquetQueueGuard() { pthread_mutex_lock(&parquet_queue_mutex); }
+	~ParquetQueueGuard() { pthread_mutex_unlock(&parquet_queue_mutex); }
+	ParquetQueueGuard(const ParquetQueueGuard &) = delete;
+	ParquetQueueGuard &operator=(const ParquetQueueGuard &) = delete;
+};
+
 static string
 resolve_topic_with_fallback(conf_parquet *conf, const char *filename)
 {
@@ -1816,6 +1765,7 @@ resolve_topic_with_fallback(conf_parquet *conf, const char *filename)
 	if (!topic.empty()) {
 		return topic;
 	}
+	ParquetQueueGuard guard;
 	return file_manager.find_topic_by_filename(filename);
 }
 
@@ -1920,171 +1870,109 @@ parquet_resolve_and_set_decryption_properties(
 	return parquet_read_set_property(reader_properties, selected_key.c_str());
 }
 
+static string
+queued_parquet_path(conf_parquet *&conf, const char *filename)
+{
+	if (!filename)
+		return {};
+	auto topic = resolve_topic_with_fallback(conf, filename);
+	if (!conf && !topic.empty())
+		conf = file_manager.fetch_conf(topic);
+	if (!conf || !conf->enable)
+		return {};
+	if (topic.empty() && conf->name)
+		topic = conf->name;
+
+	WAIT_FOR_AVAILABLE
+	ParquetQueueGuard guard;
+	auto *queue = file_manager.fetch_queue(topic);
+	if (!queue)
+		return {};
+	void *elem = nullptr;
+	FOREACH_QUEUE(*queue, elem)
+	{
+		auto *path = static_cast<char *>(elem);
+		if (nng_strcasecmp(path, filename) == 0)
+			return path;
+	}
+	return {};
+}
+
 vector<parquet_data_packet *>
 parquet_find_data_packet(
     conf_parquet *conf, char *filename, vector<uint64_t> keys)
 {
-	vector<parquet_data_packet *> ret_vec;
-	string topic = resolve_topic_with_fallback(conf, filename);
-	if (conf == NULL && !topic.empty()) {
-		conf = file_manager.fetch_conf(topic);
-	}
-	if (conf == NULL) {
-		ret_vec.resize(keys.size(), nullptr);
-		log_error("cannot resolve conf for parquet file ***");
-		log_debug("cannot resolve conf for parquet file %s",
-		    filename == NULL ? "(null)" : filename);
-		return ret_vec;
-	}
-
-	parquet_runtime_metadata md;
-	parquet_get_runtime_metadata(conf, filename, &md);
-	if (topic.empty() && !md.topic.empty()) {
-		topic = md.topic;
-	}
-	if (topic.empty() && conf->name != NULL) {
-		topic = conf->name;
-	}
-	if (conf == NULL || !conf->enable) {
-		log_debug("Parquet %s is not ready or not launch!", topic.c_str());
-		log_error("Parquet *** is not ready or not launch!");
-		return ret_vec;
-	}
-
-
-	WAIT_FOR_AVAILABLE
-	void *elem = NULL;
-	auto queue = file_manager.fetch_queue(topic);
-	pthread_mutex_lock(&parquet_queue_mutex);
-	if (queue == NULL) {
-		pthread_mutex_unlock(&parquet_queue_mutex);
-		ret_vec.resize(keys.size(), nullptr);
-		return ret_vec;
-	}
-	FOREACH_QUEUE(*queue, elem)
-	{
-		if (elem && nng_strcasecmp((char *) elem, filename) == 0) {
-			goto find;
-		}
-	}
-
-find:
-	pthread_mutex_unlock(&parquet_queue_mutex);
-
-	if (elem) {
-		ret_vec = parquet_read(conf, (char *) elem, keys);
-	} else {
-
-		ret_vec.resize(keys.size(), nullptr);
-		log_debug("Not find file %s in file queue", (char *) elem);
-	}
-	return ret_vec;
+	auto path = queued_parquet_path(conf, filename);
+	if (path.empty())
+		return vector<parquet_data_packet *>(keys.size(), nullptr);
+	return parquet_read(conf, path.data(), std::move(keys));
 }
 
 parquet_data_packet *
 parquet_find_data_packet(conf_parquet *conf, char *filename, uint64_t key)
 {
-	string topic = resolve_topic_with_fallback(conf, filename);
-	if (conf == NULL && !topic.empty()) {
-		conf = file_manager.fetch_conf(topic);
+	try {
+		auto path = queued_parquet_path(conf, filename);
+		if (path.empty())
+			return nullptr;
+		someip_archive::Packet packet(
+		    someip_archive::allocate<parquet_data_packet>().release());
+		packet->data = parquet_read(conf, path.data(), key, &packet->size);
+		return packet->data ? packet.release() : nullptr;
+	} catch (const std::exception &e) {
+		log_error("Failed to read Parquet key");
+		log_debug("Parquet key lookup: %s", e.what());
+		return nullptr;
 	}
-	if (conf == NULL) {
-		log_error("cannot resolve conf for parquet file ***");
-		log_debug("cannot resolve conf for parquet file %s",
-		    filename == NULL ? "(null)" : filename);
-		return NULL;
-	}
-
-	parquet_runtime_metadata md;
-	parquet_get_runtime_metadata(conf, filename, &md);
-	if (topic.empty() && !md.topic.empty()) {
-		topic = md.topic;
-	}
-	if (topic.empty() && conf->name != NULL) {
-		topic = conf->name;
-	}
-	if (conf == NULL || !conf->enable) {
-		log_debug("Parquet %s is not ready or not launch!", topic.c_str());
-		log_error("Parquet *** is not ready or not launch!");
-		return NULL;
-	}
-	WAIT_FOR_AVAILABLE
-	void *elem  = NULL;
-	auto  queue = file_manager.fetch_queue(topic);
-
-	pthread_mutex_lock(&parquet_queue_mutex);
-	if (queue == NULL) {
-		pthread_mutex_unlock(&parquet_queue_mutex);
-		return NULL;
-	}
-	FOREACH_QUEUE(*queue, elem)
-	{
-		if (elem && nng_strcasecmp((char *) elem, filename) == 0) {
-			goto find;
-		}
-	}
-
-find:
-	pthread_mutex_unlock(&parquet_queue_mutex);
-
-	if (elem) {
-		uint32_t size = 0;
-		uint8_t *data = parquet_read(conf, (char *) elem, key, &size);
-		if (size) {
-			parquet_data_packet *pack =
-			    (parquet_data_packet *) malloc(
-			        sizeof(parquet_data_packet));
-			pack->data = data;
-			pack->size = size;
-			return pack;
-		} else {
-			log_debug(
-			    "No key %ld in file: %s", key, (char *) elem);
-		}
-	}
-	log_debug("Not find file %s in file queue", (char *) elem);
-	return NULL;
 }
 
 parquet_data_packet **
 parquet_find_data_packets(
     conf_parquet *conf, char **filenames, uint64_t *keys, uint32_t len)
 {
-	unordered_map<char *, vector<uint64_t>> file_name_map;
-	vector<parquet_data_packet *>           ret_vec;
-	parquet_data_packet                   **packets = NULL;
-	// Get the file map
-	for (uint32_t i = 0; i < len; i++) {
-		vector<uint64_t> key_vec;
-		if (filenames[i] == NULL) {
-			log_error("filenames[%d] is NULL, len is %d", i, len);
-			return NULL;
+	if (!filenames || !keys || !len)
+		return nullptr;
+
+	// Group I/O by path, then scatter the results to the requested
+	// positions. A missing key/file must never shift another result.
+	try {
+		struct Request {
+			vector<uint64_t> keys;
+			vector<size_t>   positions;
+		};
+		unordered_map<string, Request> files;
+		for (uint32_t i = 0; i < len; ++i) {
+			if (!filenames[i])
+				continue;
+			auto &group = files[filenames[i]];
+			group.keys.push_back(keys[i]);
+			group.positions.push_back(i);
 		}
-		if (auto s = file_name_map.find(filenames[i]);
-		    s != file_name_map.end()) {
-			s->second.push_back(keys[i]);
-		} else {
-			key_vec.push_back(keys[i]);
-			file_name_map.insert(pair(filenames[i], key_vec));
+		vector<someip_archive::Packet> packets(len);
+		bool found = false;
+		for (auto &entry : files) {
+			auto &group = entry.second;
+			auto result = parquet_find_data_packet(conf,
+			    filenames[group.positions.front()], std::move(group.keys));
+			for (size_t i = 0; i < result.size(); ++i) {
+				someip_archive::Packet packet(result[i]);
+				if (packet && i < group.positions.size()) {
+					packets[group.positions[i]] = std::move(packet);
+					found = true;
+				}
+			}
 		}
+		if (!found)
+			return nullptr;
+		auto out = someip_archive::allocate<parquet_data_packet *>(len);
+		for (uint32_t i = 0; i < len; ++i)
+			out.get()[i] = packets[i].release();
+		return out.release();
+	} catch (const std::exception &e) {
+		log_error("Failed to read Parquet keys");
+		log_debug("Parquet key lookup: %s", e.what());
+		return nullptr;
 	}
-
-	// Traverse the map and get the vector of parquet_data_packet
-	for (const auto &entry : file_name_map) {
-		char                   *filename = entry.first;
-		const vector<uint64_t> &sizes    = entry.second;
-
-		auto tmp = parquet_find_data_packet(conf, filename, sizes);
-		ret_vec.insert(ret_vec.end(), tmp.begin(), tmp.end());
-	}
-
-	if (!ret_vec.empty()) {
-		packets = (parquet_data_packet **) malloc(
-		    sizeof(parquet_data_packet *) * len);
-		copy(ret_vec.begin(), ret_vec.end(), packets);
-	}
-
-	return packets;
 }
 
 static vector<SchemaColumn>

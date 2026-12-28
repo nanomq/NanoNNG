@@ -60,12 +60,17 @@ struct DeletePacket {
     }
 };
 using Packet = std::unique_ptr<parquet_data_packet, DeletePacket>;
-inline Packet copy_packet(const Bytes &bytes) {
+inline Packet copy_packet(const uint8_t *bytes, size_t size) {
     Packet p(allocate<parquet_data_packet>().release());
-    p->size = bytes.size();
-    p->data = allocate<uint8_t>(p->size).release();
-    std::memcpy(p->data, bytes.data(), p->size);
+    p->size = size;
+    p->data = allocate<uint8_t>(size ? size : 1).release();
+    if (size)
+        std::memcpy(p->data, bytes, size);
     return p;
+}
+
+inline Packet copy_packet(const Bytes &bytes) {
+    return copy_packet(bytes.data(), bytes.size());
 }
 
 // Scan timestamps in physical order. Decode only segments containing matches,

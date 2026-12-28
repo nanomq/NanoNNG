@@ -3,6 +3,13 @@
 #include <arrow/io/memory.h>
 #include <parquet/api/writer.h>
 #include <nuts.h>
+#include "parquet_file_manager.h"
+#include <atomic>
+#include <fstream>
+#include <unistd.h>
+
+extern parquet_file_manager file_manager;
+extern std::atomic_bool is_available;
 
 namespace {
 using namespace someip_archive;
@@ -56,7 +63,8 @@ Bytes cell(Layout layout, int column, int i) {
 
 std::unique_ptr<parquet::ParquetFileReader>
 fixture(Layout layout, int corrupt = -1,
-        std::shared_ptr<::arrow::KeyValueMetadata> metadata = nullptr) {
+        std::shared_ptr<::arrow::KeyValueMetadata> metadata = nullptr,
+        const char *path = nullptr) {
     using namespace parquet;
     using schema::PrimitiveNode;
     schema::NodeVector fields{
@@ -96,6 +104,11 @@ fixture(Layout layout, int corrupt = -1,
     group->Close();
     writer->Close();
     auto buffer = sink->Finish().ValueOrDie();
+    if (path) {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char *>(buffer->data()), buffer->size());
+        NUTS_ASSERT(out.good());
+    }
     return ParquetFileReader::Open(std::make_shared<::arrow::io::BufferReader>(buffer));
 }
 
@@ -140,6 +153,59 @@ void queries() {
     }
 }
 
+// Exercise the public C entry point. File grouping must not change the
+// caller's order or shift results left when a timestamp is absent.
+void cross_file_queries() {
+    char dir[] = "/tmp/nng-archive-XXXXXX";
+    NUTS_ASSERT(mkdtemp(dir) != nullptr);
+    char topic[] = "test_archive";
+    conf_parquet conf{};
+    conf.enable = true;
+    conf.dir = dir;
+    conf.file_size = UINT64_MAX;
+    conf.file_count = 8;
+    conf_exchange_node node{};
+    node.topic = topic;
+    node.parquet = &conf;
+    auto previous_manager = std::move(file_manager);
+    file_manager.add_queue(&node);
+    std::string a = std::string(dir) + "/a", b = std::string(dir) + "/b";
+    std::string raw = std::string(dir) + "/raw";
+    fixture(Layout::raw, -1, nullptr, raw.c_str());
+    file_manager.update_queue(topic, strdup(raw.c_str()));
+    fixture(Layout::split, -1, nullptr, a.c_str());
+    fixture(Layout::legacy, -1, nullptr, b.c_str());
+    file_manager.update_queue(topic, strdup(a.c_str()));
+    file_manager.update_queue(topic, strdup(b.c_str()));
+    bool previous = is_available.exchange(true);
+    Packet single(parquet_find_data_packet(nullptr, a.data(), base + 152));
+    NUTS_TRUE(matches(single.get(), 152));
+    char *files[] = {a.data(), b.data(), a.data(), b.data(), a.data()};
+    uint64_t keys[] = {base + 151, base + 1, 0, base + 149, base + 151};
+    auto **packets = parquet_find_data_packets(nullptr, files, keys, 5);
+    char *more[] = {raw.data(), a.data(), raw.data(), nullptr, raw.data(), raw.data()};
+    uint64_t extra[] = {base + 90, base + 1, base, 0, 0, base + 90};
+    auto **mixed = parquet_find_data_packets(nullptr, more, extra, 6);
+    is_available = previous;
+    file_manager = std::move(previous_manager);
+    unlink(raw.c_str());
+    unlink(a.c_str());
+    unlink(b.c_str());
+    rmdir(dir);
+    NUTS_ASSERT(packets != nullptr);
+    NUTS_TRUE(matches(packets[0], 151) && matches(packets[1], 1));
+    NUTS_TRUE(!packets[2] && matches(packets[3], 149) && matches(packets[4], 151));
+    for (int i = 0; i < 5; ++i)
+        Packet{packets[i]};
+    std::free(packets);
+    NUTS_ASSERT(mixed != nullptr);
+    NUTS_TRUE(matches(mixed[0], 90) && matches(mixed[1], 1) && matches(mixed[2], 0));
+    NUTS_TRUE(!mixed[3] && !mixed[4] && matches(mixed[5], 90));
+    for (int i = 0; i < 6; ++i)
+        Packet{mixed[i]};
+    std::free(mixed);
+}
+
 void metadata() {
     auto raw = fixture(Layout::raw);
     NUTS_TRUE(!marked(*raw->metadata()));
@@ -178,6 +244,7 @@ void damaged_segment() {
 
 NUTS_TESTS = {
     {"Archive point, multi-key and inclusive span reads", queries},
+    {"Archive cross-file lookup order", cross_file_queries},
     {"Archive metadata and raw fallback", metadata},
     {"Archive corruption before a recovery point", damaged_segment},
     {nullptr, nullptr},
