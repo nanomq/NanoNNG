@@ -414,12 +414,39 @@ dbtree_plus_hash_test(void)
 	NUTS_TRUE(count_clients(tree, "a/b") == 1);
 	dbtree_insert_client(tree, "a/b/#", 3);
 	NUTS_TRUE(count_clients(tree, "a/b") == 2);
+		dbtree_destory(tree);
+}
+
+static void
+test_shared_pipe_removal(void)
+{
+	dbtree *tree = NULL;
+	char    filter[] = "$share/a/topic_share";
+
+	// These three pipe IDs span more than INT32_MAX. Removing the middle
+	// ID must leave the other two searchable in the same order.
+	dbtree_create(&tree);
+	dbtree_insert_client(tree, filter, 333244866u);
+	dbtree_insert_client(tree, filter, 630218443u);
+	dbtree_insert_client(tree, filter, 2682406607u);
+	dbtree_delete_client(tree, filter, 630218443u);
+	dbtree_delete_client(tree, filter, 333244866u);
+
+	uint32_t *ids = dbtree_find_shared_clients(tree, "topic_share");
+	NUTS_TRUE(cvector_size(ids) == 1 && ids[0] == 2682406607u);
+	cvector_free(ids);
+
+	dbtree_delete_client(tree, filter, 2682406607u);
+	ids = dbtree_find_shared_clients(tree, "topic_share");
+	NUTS_TRUE(cvector_empty(ids));
+	cvector_free(ids);
 	dbtree_destory(tree);
 }
 
 TEST_LIST = {
    {"dbtree_test", dbtree_test},
    {"dbtree +/# matches parent", dbtree_plus_hash_test},
+   {"shared pipe removal", test_shared_pipe_removal},
 
    {NULL, NULL} 
 };
