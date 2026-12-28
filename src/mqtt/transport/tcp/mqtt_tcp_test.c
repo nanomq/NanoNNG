@@ -651,6 +651,29 @@ test_offline_nonblock(void)
 }
 
 static void
+test_async_send_close(void)
+{
+	nng_socket sock;
+	NUTS_PASS(nng_mqtt_client_open(&sock));
+	for (int i = 0; i < 2; ++i) {
+		// Close once with a queued publish, then submit to the closed
+		// socket. In both cases completion must drop its reference.
+		nng_msg *msg = qos1_publish('A');
+		nni_msg_clone(msg);
+		NUTS_PASS(nng_mqtt_send_async(sock, msg));
+		if (i == 0) {
+			NUTS_CLOSE(sock);
+		}
+		uint64_t deadline = nuts_clock() + 3000;
+		while (nni_msg_shared(msg) && nuts_clock() < deadline) {
+			NUTS_SLEEP(1);
+		}
+		NUTS_TRUE(!nni_msg_shared(msg));
+		nng_msg_free(msg);
+	}
+}
+
+static void
 lookup_on_send_close(void *arg)
 {
 	connack_server *server = arg;
@@ -778,6 +801,7 @@ NUTS_TESTS = {
 	    test_qos1_timeout_preserves_queued_send },
 	{ "client ACK results", test_client_ack_results },
 	{ "offline nonblocking publish", test_offline_nonblock },
+	{ "async publish during and after close", test_async_send_close },
 	{ "sendmsg errors preserve caller ownership", test_sendmsg_errors },
 #ifdef NNG_SUPP_SQLITE
 	{ "full offline cache releases its reference", test_full_offline_cache },

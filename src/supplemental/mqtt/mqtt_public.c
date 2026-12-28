@@ -939,13 +939,87 @@ void nng_mqtt_client_free(nng_mqtt_client *client, bool is_async)
 	return;
 }
 
+static void
+mqtt_send_done(void *arg)
+{
+	nni_aio *aio = arg;
+	int      rv  = nni_aio_result(aio);
+
+	if (rv != 0) {
+		log_warn("MQTT send failed: %s", nng_strerror(rv));
+	}
+	// A subscription can return an ACK even when the broker rejected it.
+	nni_msg_free(nni_aio_get_msg(aio));
+	nni_aio_reap(aio);
+}
+
+int
+nng_mqtt_send_async(nng_socket sock, nng_msg *msg)
+{
+	nni_aio *aio;
+	int      rv;
+
+	if (msg == NULL) {
+		return (NNG_EINVAL);
+	}
+	if ((rv = nni_init()) != 0) {
+		nni_msg_free(msg);
+		return (rv);
+	}
+	if ((aio = NNI_ALLOC_STRUCT(aio)) == NULL) {
+		nni_msg_free(msg);
+		return (NNG_ENOMEM);
+	}
+	nni_aio_init(aio, mqtt_send_done, aio);
+	nni_aio_set_timeout(aio, NNG_DURATION_DEFAULT);
+	nni_aio_set_msg(aio, msg);
+	nng_send_aio(sock, aio);
+	return (0);
+}
+
+// The AIO may return the original request or a subscription ACK.
+static int
+mqtt_send_wait(nng_socket sock, nng_msg *msg, nng_duration timeout)
+{
+	nng_aio *aio;
+	uint32_t count;
+	int      rv;
+
+	if ((rv = nng_aio_alloc(&aio, NULL, NULL)) != 0) {
+		nng_msg_free(msg);
+		return rv;
+	}
+	nng_aio_set_timeout(aio, timeout);
+
+	nng_aio_set_msg(aio, msg);
+	nng_send_aio(sock, aio);
+	nng_aio_wait(aio);
+
+	rv  = nng_aio_result(aio);
+	msg = nng_aio_get_msg(aio);
+	if (msg != NULL && nng_mqtt_msg_get_packet_type(msg) == NNG_MQTT_SUBACK) {
+		uint8_t *code = nng_mqtt_msg_get_suback_return_codes(msg, &count);
+		log_info("bridge: subscribe aio result %d", rv);
+		for (uint32_t i = 0; i < count; ++i) {
+			log_info("bridge: suback code %d ", code[i]);
+		}
+	}
+	nng_msg_free(msg);
+	nng_aio_free(aio);
+
+	return rv;
+}
+
 int
 nng_mqtt_disconnect(nng_socket *sock, uint8_t reason_code, property *pl)
 {
 	// create a DISCONNECT message
 	int      rv = 0;
 	nng_msg *disconnmsg;
-	nng_mqtt_msg_alloc(&disconnmsg, 0);
+	if ((rv = nng_mqtt_msg_alloc(&disconnmsg, 0)) != 0) {
+		nng_close(*sock);
+		return rv;
+	}
 	nng_mqtt_msg_set_packet_type(disconnmsg, NNG_MQTT_DISCONNECT);
 	if (0 != reason_code) {
 		nng_mqtt_msg_set_disconnect_reason_code(
@@ -956,20 +1030,17 @@ nng_mqtt_disconnect(nng_socket *sock, uint8_t reason_code, property *pl)
 		nng_mqtt_msg_set_disconnect_property(disconnmsg, pl);
 	}
 
-	if ((rv = nng_sendmsg(*sock, disconnmsg, 0)) != 0) {
-		nng_msg_free(disconnmsg);
-	}
-
+	rv = mqtt_send_wait(*sock, disconnmsg, NNG_DURATION_DEFAULT);
 	nng_close(*sock);
 
 	return (rv);
 }
+
 int
 nng_mqtt_unsubscribe(nng_socket sock, nng_mqtt_topic *sbs, size_t count, property *pl)
 {
 	int rv = 0;
 	nng_msg *unsubmsg;
-	nng_aio *aio;
 
 	if ((rv = nng_mqtt_msg_alloc(&unsubmsg, 0)) != 0) {
 		return rv;
@@ -981,21 +1052,7 @@ nng_mqtt_unsubscribe(nng_socket sock, nng_mqtt_topic *sbs, size_t count, propert
 		nng_mqtt_msg_set_unsubscribe_property(unsubmsg, pl);
 	}
 
-	if ((rv = nng_aio_alloc(&aio, NULL, NULL)) != 0) {
-		nng_msg_free(unsubmsg);
-		return rv;
-	}
-
-	nng_aio_set_timeout(aio, 5000);
-	nng_aio_set_msg(aio, unsubmsg);
-
-	nng_send_aio(sock, aio);
-	nng_aio_wait(aio);
-
-	rv = nng_aio_result(aio);
-	nng_msg_free(nng_aio_get_msg(aio));
-	nng_aio_free(aio);
-	return rv;
+	return mqtt_send_wait(sock, unsubmsg, 5000);
 }
 
 // send a blocking sub msg until suback returns
@@ -1004,8 +1061,7 @@ nng_mqtt_subscribe(nng_socket sock, nng_mqtt_topic_qos *sbs, uint32_t count, pro
 {
 	int rv = 0;
 	// create a SUBSCRIBE message
-	nng_msg *submsg, *msg;
-	nng_aio *aio;
+	nng_msg *submsg;
 	rv = nng_mqtt_msg_alloc(&submsg, 0);
 	if (rv != 0) {
 		return (NNG_EINVAL);
@@ -1017,29 +1073,7 @@ nng_mqtt_subscribe(nng_socket sock, nng_mqtt_topic_qos *sbs, uint32_t count, pro
 		nng_mqtt_msg_set_subscribe_property(submsg, pl);
 	}
 
-	if ((rv = nng_aio_alloc(&aio, NULL, NULL)) != 0) {
-		nng_msg_free(submsg);
-		return rv;
-	}
-	nng_aio_set_timeout(aio, 5000);
-
-	nng_aio_set_msg(aio, submsg);
-	nng_send_aio(sock, aio);
-	nng_aio_wait(aio);
-
-	rv  = nng_aio_result(aio);
-	msg = nng_aio_get_msg(aio);
-	if (msg != NULL && nng_mqtt_msg_get_packet_type(msg) == NNG_MQTT_SUBACK) {
-		uint8_t *code = nng_mqtt_msg_get_suback_return_codes(msg, &count);
-		log_info("bridge: subscribe aio result %d", rv);
-		for (uint32_t i=0; i<count; ++i) {
-			log_info("bridge: suback code %d ", *(code + i));
-		}
-	}
-	nng_msg_free(msg);
-	nng_aio_free(aio);
-
-	return rv;
+	return mqtt_send_wait(sock, submsg, 5000);
 }
 
 static void
