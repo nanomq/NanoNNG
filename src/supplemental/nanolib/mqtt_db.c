@@ -56,17 +56,12 @@ node_cmp(void *x_, void *y_)
 	return strcmp(ele_x->topic, y);
 }
 
-// TODO
-/**
- * @brief ids_cmp - A callback to compare different id
- * @param x - normally x is pointer of id
- * @param y - normally y is pointer of id
- * @return 0, minus or plus, based on strcmp
- */
+// Keep descending order across the full uint32_t range. A difference
+// converted to int can reverse the comparison and break binary search.
 static inline int
 ids_cmp(uint32_t x, uint32_t y)
 {
-	return y - x;
+	return (y > x) - (y < x);
 }
 
 /**
