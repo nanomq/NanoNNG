@@ -769,6 +769,9 @@ nmq_connack_encode(nng_msg *msg, conf *conf, conn_param *cparam, uint8_t reason)
 		// what we send to the client. In CONNACK they limit what the
 		// client sends to us, so never echo the client's values.
 		property_remove(cparam->properties, RECEIVE_MAXIMUM);
+		property_append(cparam->properties,
+		    property_set_value_u16(
+		        RECEIVE_MAXIMUM, NANO_MAX_QOS_PACKET));
 		property_remove(cparam->properties, MAXIMUM_PACKET_SIZE);
 		if (conf->max_packet_size > 0) {
 			uint32_t max_size = conf->max_packet_size > UINT32_MAX
