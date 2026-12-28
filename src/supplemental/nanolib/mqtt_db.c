@@ -762,6 +762,20 @@ collect_clients(uint32_t **vec, dbtree_node **nodes, dbtree_node ***nodes_t,
 						        ->clients);
 					}
 
+					// "+/#" matches the level of "+" as
+					// well, "#" includes its parent
+					dbtree_node *plus =
+					    child[node_t->plus];
+					if (plus->well != -1 &&
+					    !cvector_empty(
+					        plus->child[plus->well]
+					            ->clients)) {
+						log_debug("add +/# clients");
+						cvector_push_back(vec,
+						    plus->child[plus->well]
+						        ->clients);
+					}
+
 				} else {
 					cvector_push_back(
 					    (*nodes_t), child[node_t->plus]);
