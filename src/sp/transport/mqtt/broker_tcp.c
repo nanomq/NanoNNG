@@ -2014,13 +2014,15 @@ tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 	tcptran_ep *ep;
 	int         rv;
 	nni_sock   *sock = nni_listener_sock(nlistener);
+	nng_url     stream_url = *url;
 
-	// Check for invalid URL components.
-	if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
-		return (NNG_EADDRINVAL);
-	}
-	if ((url->u_fragment != NULL) || (url->u_userinfo != NULL) ||
-	    (url->u_query != NULL)) {
+	// Keep the public MQTT URL on the endpoint. Only the byte stream
+	// uses the IPC driver, without an NNG messaging handshake.
+	if (strcmp(url->u_scheme, "nmq-uds") == 0) {
+		stream_url.u_scheme = "ipc";
+	} else if ((url->u_path[0] != '\0' && strcmp(url->u_path, "/") != 0) ||
+	    url->u_fragment != NULL || url->u_userinfo != NULL ||
+	    url->u_query != NULL) {
 		return (NNG_EADDRINVAL);
 	}
 
@@ -2030,7 +2032,8 @@ tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 
 	if (((rv = nni_aio_alloc(&ep->connaio, tcptran_accept_cb, ep)) != 0) ||
 	    ((rv = nni_aio_alloc(&ep->timeaio, tcptran_timer_cb, ep)) != 0) ||
-	    ((rv = nng_stream_listener_alloc_url(&ep->listener, url)) != 0)) {
+	    ((rv = nng_stream_listener_alloc_url(&ep->listener, &stream_url)) !=
+	        0)) {
 		tcptran_ep_fini(ep);
 		return (rv);
 	}
@@ -2063,7 +2066,7 @@ tcptran_ep_get_url(void *arg, void *v, size_t *szp, nni_opt_type t)
 	int         rv;
 	int         port = 0;
 
-	if (ep->listener != NULL) {
+	if (ep->listener != NULL && ep->url->u_port != NULL) {
 		(void) nng_stream_listener_get_int(
 		    ep->listener, NNG_OPT_TCP_BOUND_PORT, &port);
 	}
@@ -2338,6 +2341,16 @@ static nni_sp_tran tcp6_tran_mqtt = {
 	.tran_fini     = tcptran_fini,
 };
 
+#if defined(NNG_TRANSPORT_IPC) && defined(NNG_PLATFORM_POSIX)
+static nni_sp_tran uds_tran_mqtt = {
+	.tran_scheme   = "nmq-uds",
+	.tran_listener = &tcptran_listener_ops,
+	.tran_pipe     = &tcptran_pipe_ops,
+	.tran_init     = tcptran_init,
+	.tran_fini     = tcptran_fini,
+};
+#endif
+
 #ifndef NNG_ELIDE_DEPRECATED
 int
 nmq_mqtt_tcp_register(void)
@@ -2355,6 +2368,9 @@ nni_nmq_broker_tcp_register(void)
 	nni_sp_tran_register(&tcp__tran_mqtt);
 	nni_sp_tran_register(&tcp4__tran_mqtt);
 	nni_sp_tran_register(&tcp6__tran_mqtt);
+#if defined(NNG_TRANSPORT_IPC) && defined(NNG_PLATFORM_POSIX)
+	nni_sp_tran_register(&uds_tran_mqtt);
+#endif
 }
 
 /*

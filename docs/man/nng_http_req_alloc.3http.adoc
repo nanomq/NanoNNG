@@ -30,6 +30,11 @@ and stores a pointer to it in __reqp__.
 The request will be initialized
 to perform an HTTP/1.1 `GET` operation using the URL specified in __url__.
 
+If __url__ uses the `http+uds` scheme, the request defaults to
+`GET /` with `Host: localhost`.
+The socket path is used only for the connection.
+See xref:nng_uds.7.adoc[nng_uds(7)].
+
 TIP: It is possible to specify `NULL` for the URL.
 In this case the URI for the request must be specified by a subsequent call
 to xref:nng_http_req_set_uri.3http.adoc[`nng_http_req_set_uri()`].

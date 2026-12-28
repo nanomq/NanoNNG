@@ -618,7 +618,8 @@ nni_http_req_alloc(nni_http_req **reqp, const nni_url *url)
 	req->uri       = NULL;
 	if (url != NULL) {
 		const char *host;
-		const char *uri = url->u_requri;
+		bool        uds = strcmp(url->u_scheme, "http+uds") == 0;
+		const char *uri = uds ? "/" : url->u_requri;
 		int         rv;
 
 		// An origin-form request-target must contain an absolute path.  A
@@ -641,8 +642,10 @@ nni_http_req_alloc(nni_http_req **reqp, const nni_url *url)
 
 		// Add a Host: header since we know that from the URL. Also,
 		// only include the :port portion if it isn't the default port.
-		if (strcmp(nni_url_default_port(url->u_scheme), url->u_port) ==
-		    0) {
+		if (uds) {
+			host = "localhost";
+		} else if (strcmp(nni_url_default_port(url->u_scheme),
+		               url->u_port) == 0) {
 			host = url->u_hostname;
 		} else {
 			host = url->u_host;

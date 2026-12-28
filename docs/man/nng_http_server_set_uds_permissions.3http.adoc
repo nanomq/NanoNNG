@@ -1,0 +1,51 @@
+= nng_http_server_set_uds_permissions(3http)
+//
+// This document is supplied under the terms of the MIT License, a
+// copy of which should be located in the distribution where this
+// file was obtained (LICENSE.txt).  A copy of the license may also be
+// found online at https://opensource.org/licenses/MIT.
+//
+
+== NAME
+
+nng_http_server_set_uds_permissions - set HTTP Unix socket file permissions
+
+== SYNOPSIS
+
+[source,c]
+----
+#include <nng/nng.h>
+#include <nng/supplemental/http/http.h>
+
+int nng_http_server_set_uds_permissions(nng_http_server *server, int perms);
+----
+
+== DESCRIPTION
+
+`nng_http_server_set_uds_permissions()` configures the permissions of
+the socket file created when an `http+uds` server starts.
+Pass a file mode such as `0600` or `0660` in _perms_.
+Call this function before
+xref:nng_http_server_start.3http.adoc[`nng_http_server_start()`].
+
+This setting applies to the socket file only.
+The parent directory must already exist and have suitable permissions.
+
+== RETURN VALUES
+
+This function returns 0 on success, and non-zero otherwise.
+
+== ERRORS
+
+[horizontal]
+`NNG_EBUSY`:: The listener has already started.
+`NNG_EINVAL`:: _server_ is `NULL` or _perms_ is outside the range 0 through `0777`.
+`NNG_ENOTSUP`:: HTTP support is disabled or the listener does not support Unix socket permissions.
+
+== SEE ALSO
+
+[.text-left]
+xref:nng_http_server_hold.3http.adoc[nng_http_server_hold(3http)],
+xref:nng_http_server_start.3http.adoc[nng_http_server_start(3http)],
+xref:nng_ipc_options.5.adoc[nng_ipc_options(5)],
+xref:nng_uds.7.adoc[nng_uds(7)]

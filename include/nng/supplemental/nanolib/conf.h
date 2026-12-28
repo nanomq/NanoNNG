@@ -41,7 +41,10 @@
 #define CONF_WS_URL_DEFAULT "nmq-ws://0.0.0.0:8083/mqtt"
 #define CONF_WSS_URL_DEFAULT "nmq-wss://0.0.0.0:8086/mqtt"
 
+#define CONF_UDS_DEFAULT_PERMISSIONS 0600
+
 #define BROKER_NMQ_TCP_URL_PREFIX "nmq-tcp"
+#define BROKER_NMQ_UDS_URL_PREFIX "nmq-uds"
 #define BROKER_NMQ_TCP_TLS_URL_PREFIX "tls+nmq-tcp"
 #define BROKER_NMQ_WS_URL_PREFIX "nmq-ws"
 #define BROKER_NMQ_WSS_URL_PREFIX "nmq-wss"
@@ -128,6 +131,18 @@ typedef struct {
 	size_t     count;
 	conf_tcp **nodes;
 } conf_tcp_list;
+
+typedef struct {
+	bool  enable;
+	char *uds_url; // nmq-uds:// followed by an absolute path
+	char *mount_point;
+	int   permissions;
+} conf_uds;
+
+typedef struct {
+	size_t     count;
+	conf_uds **nodes;
+} conf_uds_list;
 
 struct conf_sqlite {
 	bool   enable;
@@ -240,6 +255,9 @@ struct conf_http_server {
 	auth_type_t      auth_type;
 	conf_jwt         jwt;
 	nng_socket      *broker_sock;
+	char            *uds_url; // absolute socket path, overrides IP and port
+	int              uds_permissions;
+	bool             uds_invalid; // never reopen an invalid socket as HTTP over TCP
 };
 
 typedef struct conf_http_server conf_http_server;
@@ -631,6 +649,7 @@ struct conf_web_hook {
 
 	// TODO not support yet
 	conf_tls tls;
+	char    *uds_url; // absolute socket path, separate from the HTTP URL
 };
 
 typedef struct conf_web_hook  conf_web_hook;
@@ -705,6 +724,12 @@ struct conf {
 	uint32_t   await_rel_timeout;
 	uint32_t   qos_duration;
 
+	bool                 uds_invalid; // reject invalid endpoints before listening
+	bool                 uds_enable;
+	char                *uds_url;
+	char                *uds_mount_point;
+	int                  uds_permissions;
+	conf_uds_list        uds_list;
 	conf_tcp_list        tcp_list;
 	conf_tls_list        tls_list;
 	conf_sqlite          sqlite;

@@ -15,6 +15,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(NNG_PLATFORM_POSIX) && !defined(__ZEPHYR__)
+#include <sys/un.h>
+#endif
+
 #include "url.h"
 
 static uint8_t
@@ -279,6 +283,29 @@ nni_url_default_port(const char *scheme)
 	return ("");
 }
 
+bool
+nni_url_uds_path_valid(const char *path)
+{
+	if (path == NULL || path[0] != '/' || strpbrk(path, "?#") != NULL) {
+		return (false);
+	}
+	size_t len = strlen(path);
+#if defined(NNG_PLATFORM_POSIX) && !defined(__ZEPHYR__)
+	if (len >= sizeof(((struct sockaddr_un *) 0)->sun_path)) {
+		return (false);
+	}
+#endif
+	return (len < NNG_MAXADDRLEN && path[len - 1] != '/');
+}
+
+static bool
+url_is_uds(const char *scheme)
+{
+	return (strcmp(scheme, "nmq-uds") == 0 ||
+	    strcmp(scheme, "mqtt-uds") == 0 ||
+	    strcmp(scheme, "http+uds") == 0);
+}
+
 // URLs usually follow the following format:
 //
 // scheme:[//[userinfo@]host][/]path[?query][#fragment]
@@ -331,6 +358,14 @@ nni_url_parse(nni_url **urlp, const char *raw)
 	url->u_scheme[len] = '\0';
 	s += len + 3; // strlen("://")
 
+	// These protocols carry a filesystem path, never a host or HTTP URI.
+	// Do not change the relative/opaque name semantics of ipc and inproc.
+	bool uds = url_is_uds(url->u_scheme);
+	if (uds && !nni_url_uds_path_valid(s)) {
+		rv = NNG_EADDRINVAL;
+		goto error;
+	}
+
 	// For compatibility reasons, we treat ipc:// and inproc:// paths
 	// specially. These names URLs have a path name (ipc) or arbitrary
 	// string (inproc) and don't include anything like a host.  Note that
@@ -341,7 +376,7 @@ nni_url_parse(nni_url **urlp, const char *raw)
 	// processes unless they are in the same directory.  When in doubt,
 	// we recommend using absolute paths, such as ipc:///var/run/socket.
 
-	if ((strcmp(url->u_scheme, "ipc") == 0) ||
+	if (uds || (strcmp(url->u_scheme, "ipc") == 0) ||
 	    (strcmp(url->u_scheme, "unix") == 0) ||
 	    (strcmp(url->u_scheme, "abstract") == 0) ||
 	    (strcmp(url->u_scheme, "inproc") == 0)) {
@@ -530,8 +565,9 @@ nni_url_asprintf(char **str, const nni_url *url)
 	const char *hostcb = "";
 
 	if ((strcmp(scheme, "ipc") == 0) || (strcmp(scheme, "inproc") == 0) ||
-            (strcmp(scheme, "unix") == 0) ||
-            (strcmp(scheme, "ipc+abstract") == 0) ||
+	    (strcmp(scheme, "unix") == 0) ||
+	    url_is_uds(scheme) ||
+	    (strcmp(scheme, "ipc+abstract") == 0) ||
 	    (strcmp(scheme, "unix+abstract") == 0)) {
 		return (nni_asprintf(str, "%s://%s", scheme, url->u_path));
 	}

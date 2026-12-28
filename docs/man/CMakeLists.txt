@@ -286,6 +286,7 @@ if (NNG_ENABLE_DOC)
             nng_http_server_hold
             nng_http_server_release
             nng_http_server_set_tls
+            nng_http_server_set_uds_permissions
             nng_http_server_start
             nng_http_server_stop
             )
@@ -399,6 +400,7 @@ if (NNG_ENABLE_DOC)
             nng_surveyor
             nng_tcp
             nng_tls
+            nng_uds
             nng_ws
             nng_zerotier
             )

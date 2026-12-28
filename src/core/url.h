@@ -13,6 +13,7 @@
 
 #include "core/defs.h"
 
+extern bool        nni_url_uds_path_valid(const char *);
 extern int         nni_url_parse(nni_url **, const char *path);
 extern void        nni_url_free(nni_url *);
 extern int         nni_url_clone(nni_url **, const nni_url *);

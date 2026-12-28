@@ -39,6 +39,11 @@ The server instance is not started, and can have additional configuration
 applied to it before it is later started with
 xref:nng_http_server_start.3http.adoc[`nng_http_server_start()`].
 
+For xref:nng_uds.7.adoc[Unix domain sockets], the server is shared by
+exact socket path. Configure the file mode with
+xref:nng_http_server_set_uds_permissions.3http.adoc[`nng_http_server_set_uds_permissions()`]
+before the first start.
+
 NOTE: The URL matching logic in determining servers is unable to distinguish
 between different aliases for the same local IP address.
 This may create problems when using URLs for virtual hosting.

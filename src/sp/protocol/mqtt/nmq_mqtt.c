@@ -695,9 +695,16 @@ nano_pipe_start(void *arg)
 		snprintf(p->conn_param->server_port,
 		    sizeof(p->conn_param->server_port), "%u",
 		    nano_pipe_get_local_port6(nng_pipe));
+	} else if (addr.s_family == NNG_AF_IPC) {
+		// UDS has no IP address or TCP port. Keep the same metadata
+		// for REST, events and HTTP authentication.
+		nni_strlcpy(p->conn_param->ip_addr_v4, "uds",
+		    sizeof(p->conn_param->ip_addr_v4));
+		nni_strlcpy(p->conn_param->server_port, "0",
+		    sizeof(p->conn_param->server_port));
 	}
-	log_debug("client connected! addr [%s port [%d]\n",
-	    p->conn_param->ip_addr_v4, addr.s_in.sa_port);
+	log_debug("client connected! addr [%s] listener port [%s]",
+	    p->conn_param->ip_addr_v4, p->conn_param->server_port);
 auth_verify:
 	rv = nano_pipe_peer_cert_as_username(p, nng_pipe, &cert_auth);
 	// A verified certificate replaces the username/password check;
