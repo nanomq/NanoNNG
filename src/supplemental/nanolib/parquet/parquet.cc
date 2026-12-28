@@ -21,6 +21,7 @@
 #include "nng/exchange/stream/stream.h"
 #include "parquet_file_manager.h"
 #include "someip_parquet.h"
+#include "someip_archive_reader.hpp"
 #include <assert.h>
 #include <atomic>
 #include <dirent.h>
@@ -740,7 +741,11 @@ parquet_build_nmq_metadata(
 	kv->Append("nmq.created_at", std::to_string((long long) time(NULL)));
 
 	// Backward compatibility: keep legacy self-increment key for raw stream parquet.
-	if (write_type == WRITE_RAW || write_type == WRITE_TEMP_RAW) {
+	if (write_type == WRITE_SOMEIP_ARCHIVE) {
+		kv->Append(someip_archive::extra_key, someip_archive::sparse_tag);
+	}
+	if (write_type == WRITE_RAW || write_type == WRITE_TEMP_RAW ||
+	    write_type == WRITE_SOMEIP_ARCHIVE) {
 		kv->Append(
 		    "number", std::to_string(raw_stream_number.fetch_add(1)));
 	}
@@ -763,6 +768,29 @@ parquet_write_core(conf_parquet *conf, char *filename,
 	string exception_msg = "";
 	try {
 
+		// Validate before opening the file. If any row is not a full
+		// batch, keep every row in its original, unmarked raw format.
+		char ts_col[] = "ts", data_col[] = "data", extra_col[] = "extra";
+		char *archive_schema[] = { ts_col, data_col, extra_col };
+		std::unique_ptr<someip_archive::SplitCodec> archive;
+		if (write_type == WRITE_SOMEIP_ARCHIVE) {
+			if (col_len != 2 || !payload_arr || !payload_arr[0] || data->someip_data)
+				return -1;
+			for (uint32_t r = 0; r < row_len; ++r) {
+				auto *p = payload_arr[0][r];
+				if (!p || !someip_archive::valid(p->data, p->size)) {
+					log_warn("Invalid full SOME/IP batch at row %u, saving raw file", r);
+					write_type = WRITE_RAW;
+					break;
+				}
+			}
+			if (write_type == WRITE_SOMEIP_ARCHIVE) {
+				archive = std::make_unique<someip_archive::SplitCodec>();
+				schema_arr = archive_schema;
+				col_len = 3;
+				schema = setup_schema(schema_arr, col_len);
+			}
+		}
 		parquet::WriterProperties::Builder builder;
 		log_debug("init builder");
 		builder.created_by("NanoMQ")
@@ -884,18 +912,25 @@ parquet_write_core(conf_parquet *conf, char *filename,
 		}
 		log_debug("stop doing int64 write");
 
-		// Write the ByteArray column. Make every alternate values NULL
+		// Both archive columns are generated from the same borrowed
+		// MQTT bytes. Never mutate the in-memory Exchange batch.
 		for (uint32_t c = 0; c < col_len - 1; c++) {
 			parquet::ByteArrayWriter *ba_writer =
 			    static_cast<parquet::ByteArrayWriter *>(
 			        rg_writer->NextColumn());
 			for (uint32_t r = 0; r < row_len; r++) {
 
-				if (payload_arr[c][r] != NULL) {
+				const auto *packet = payload_arr[archive ? 0 : c][r];
+				if (packet != nullptr) {
 					int16_t definition_level = 1;
-					parquet::ByteArray value;
-					value.ptr = payload_arr[c][r]->data;
-					value.len = payload_arr[c][r]->size;
+					parquet::ByteArray value(packet->size, packet->data);
+					if (archive) {
+						const auto &row = c == 0
+						    ? archive->compact(packet->data, packet->size)
+						    : archive->extra(packet->data, packet->size, r);
+						value.ptr = row.data();
+						value.len = static_cast<uint32_t>(row.size());
+					}
 					ba_writer->WriteBatch(1,
 					    &definition_level, nullptr,
 					    &value);
@@ -1078,6 +1113,7 @@ parquet_write_loop_v2(void *arg)
 		pthread_mutex_unlock(&parquet_queue_mutex);
 
 		switch (ele->type) {
+		case WRITE_SOMEIP_ARCHIVE:
 		case WRITE_RAW:
 		case WRITE_CAN:
 			ele->rv = parquet_write(ele);
@@ -1370,6 +1406,14 @@ parquet_read(conf_parquet *conf, char *filename, uint64_t key, uint32_t *len)
 		// Get the File MetaData
 		shared_ptr<parquet::FileMetaData> file_metadata =
 		    parquet_reader->metadata();
+		if (someip_archive::marked(*file_metadata)) {
+			auto *packet = someip_archive::points(*parquet_reader, {key})[0];
+			if (!packet) return nullptr;
+			auto *original = packet->data;
+			*len = packet->size;
+			free(packet);
+			return original;
+		}
 		if (file_metadata->num_columns() < 2 ||
 		    file_metadata->schema()->Column(0)->physical_type() != Type::INT64 ||
 		    file_metadata->schema()->Column(1)->physical_type() != Type::BYTE_ARRAY) {
@@ -1592,6 +1636,8 @@ parquet_read(conf_parquet *conf, char *filename, vector<uint64_t> keys)
 		// Get the File MetaData
 		shared_ptr<parquet::FileMetaData> file_metadata =
 		    parquet_reader->metadata();
+		if (someip_archive::marked(*file_metadata))
+			return someip_archive::points(*parquet_reader, keys);
 		if (file_metadata->num_columns() < 2 ||
 		    file_metadata->schema()->Column(0)->physical_type() != Type::INT64 ||
 		    file_metadata->schema()->Column(1)->physical_type() != Type::BYTE_ARRAY) {
@@ -2263,6 +2309,11 @@ parquet_read_span_by_column(conf_parquet *conf, const char *filename, uint64_t k
 		// Get the File MetaData
 		shared_ptr<parquet::FileMetaData> file_metadata =
 		    parquet_reader->metadata();
+		if (someip_archive::marked(*file_metadata)) {
+			if (someip_only) return nullptr;
+			return someip_archive::span(
+			    *parquet_reader, keys, schema, schema_len);
+		}
 		if (someip_parquet_is_file(*file_metadata)) {
 			/* A plaintext footer can describe encrypted columns without a
 			 * wrapped key. Use Parquet's encryption flag for this layout. */

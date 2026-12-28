@@ -60,6 +60,18 @@ if(NNG_ENABLE_PARQUET)
     endif()
 
     if(NNG_TESTS AND NOT BUILD_SHARED_LIBS)
+        foreach(_archive_test someip_archive_test someip_archive_reader_test)
+            add_executable(${_archive_test} ${_archive_test}.cc)
+            target_link_libraries(${_archive_test} nng_testing nng_parquet_deps)
+            target_include_directories(${_archive_test} PRIVATE
+                ${PROJECT_SOURCE_DIR}/tests
+                ${PROJECT_SOURCE_DIR}/src
+                ${PROJECT_SOURCE_DIR}/include)
+            set_property(TARGET ${_archive_test} PROPERTY CXX_STANDARD ${_nng_parquet_cxx})
+            add_test(NAME ${NNG_TEST_PREFIX}.${_archive_test} COMMAND ${_archive_test} -t -v)
+            set_tests_properties(${NNG_TEST_PREFIX}.${_archive_test} PROPERTIES TIMEOUT 180)
+        endforeach()
+
         add_executable(someip_parquet_test someip_parquet_test.cc)
         target_link_libraries(someip_parquet_test nng_testing nng_parquet_deps)
         target_include_directories(someip_parquet_test PRIVATE

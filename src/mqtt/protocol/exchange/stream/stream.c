@@ -263,6 +263,16 @@ int stream_sys_init(void)
 
 	raw_stream_register();
 #ifdef SUPP_PARQUET
+	// Ring queries use ordinary full batches. Only the file writer encodes.
+	char *archive_name = nng_strdup("someip_archive");
+	ret = archive_name == NULL ? NNG_ENOMEM :
+	    stream_register(archive_name, SOMEIP_ARCHIVE_STREAM_ID,
+	        raw_decode, raw_encode, raw_cmd_parser);
+	if (ret != 0) {
+		if (archive_name != NULL) nng_strfree(archive_name);
+		stream_sys_fini();
+		return ret;
+	}
 	ret = someip_stream_register();
 	if (ret != 0) {
 		stream_sys_fini();
