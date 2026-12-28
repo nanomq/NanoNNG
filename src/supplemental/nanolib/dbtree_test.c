@@ -382,8 +382,44 @@ dbtree_test(void)
 	puts("---------------TEST FINISHED----------------\n");
 }
 
+static size_t
+count_clients(dbtree *tree, char *topic)
+{
+	uint32_t *v = dbtree_find_clients(tree, topic);
+	size_t    n = cvector_size(v);
+	cvector_free(v);
+	return n;
+}
+
+// "#" matches its parent level, also when the parent is a "+"
+void
+dbtree_plus_hash_test(void)
+{
+	dbtree *tree = NULL;
+
+	dbtree_create(&tree);
+	dbtree_insert_client(tree, "+/#", 1);
+	NUTS_TRUE(count_clients(tree, "single") == 1);
+	NUTS_TRUE(count_clients(tree, "single/two") == 1);
+	NUTS_TRUE(count_clients(tree, "$SYS") == 0);
+	dbtree_delete_client(tree, "+/#", 1);
+
+	dbtree_insert_client(tree, "a/+/#", 2);
+	NUTS_TRUE(count_clients(tree, "a") == 0);
+	NUTS_TRUE(count_clients(tree, "a/b") == 1);
+	NUTS_TRUE(count_clients(tree, "a/b/c") == 1);
+
+	// A client with both filters is only returned once
+	dbtree_insert_client(tree, "a/+", 2);
+	NUTS_TRUE(count_clients(tree, "a/b") == 1);
+	dbtree_insert_client(tree, "a/b/#", 3);
+	NUTS_TRUE(count_clients(tree, "a/b") == 2);
+	dbtree_destory(tree);
+}
+
 TEST_LIST = {
    {"dbtree_test", dbtree_test},
+   {"dbtree +/# matches parent", dbtree_plus_hash_test},
 
    {NULL, NULL} 
 };
