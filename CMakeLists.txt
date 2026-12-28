@@ -334,6 +334,8 @@ if (NNG_ENABLE_SCRAM)
 endif ()
 
 if (NNG_ENABLE_PARQUET)
+    # Standalone NanoNNG must select the same stream structs as NanoMQ.
+    add_compile_definitions(SUPP_PARQUET)
     if (NOT NNG_ENABLE_QUIC)
         find_package(OpenSSL REQUIRED)
         # parquet enables AES helpers that require EVP_* symbols from libcrypto.

@@ -17,6 +17,7 @@ typedef enum {
 	WRITE_RAW,
 	WRITE_CAN,
 	WRITE_TEMP_RAW,
+	WRITE_SOMEIP_ARCHIVE,
 } parquet_type;
 
 typedef struct {
