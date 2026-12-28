@@ -595,6 +595,9 @@ struct nng_mqtt_client{
 
 NNG_DECL nng_mqtt_client *nng_mqtt_client_alloc(nng_socket, nng_mqtt_send_cb, bool);
 NNG_DECL void nng_mqtt_client_free(nng_mqtt_client*, bool);
+// Submit a client message without waiting for an ACK. Consumes the message
+// even on error. Use nng_send_aio or nng_ctx_send to inspect the result.
+NNG_DECL int nng_mqtt_send_async(nng_socket, nng_msg *);
 NNG_DECL int nng_mqtt_subscribe(nng_socket, nng_mqtt_topic_qos *, uint32_t, property *);
 NNG_DECL int nng_mqtt_subscribe_async(nng_mqtt_client *, nng_mqtt_topic_qos *, size_t, property *);
 NNG_DECL int nng_mqtt_unsubscribe(nng_socket, nng_mqtt_topic *, size_t, property *);
