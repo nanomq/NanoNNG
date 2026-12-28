@@ -62,6 +62,8 @@ nni_mqtt_msg_alloc(nni_msg **msg, size_t sz)
 	}
 
 	if ((rv = nni_mqtt_msg_proto_data_alloc(*msg)) != 0) {
+		nni_msg_free(*msg);
+		*msg = NULL;
 		return rv;
 	}
 
@@ -221,6 +223,9 @@ nni_mqtt_msg_set_publish_topic(nni_msg *msg, const char *topic)
 		mqtt_buf_free(&proto_data->var_header.publish.topic_name);
 	rv = mqtt_buf_create(&proto_data->var_header.publish.topic_name,
 	    (uint8_t *) topic, (uint32_t) strlen(topic));
+	if (rv == 0 && !proto_data->initialized) {
+		proto_data->is_copied = true;
+	}
 	return rv;
 }
 
@@ -283,8 +288,12 @@ nni_mqtt_msg_set_publish_payload(nni_msg *msg, uint8_t *payload, uint32_t len)
 		return -1;
 	if (proto_data->is_copied == true)
 		mqtt_buf_free(&proto_data->payload.publish.payload);
-	return mqtt_buf_create(
+	int rv = mqtt_buf_create(
 	    &proto_data->payload.publish.payload, payload, (uint32_t) len);
+	if (rv == 0 && !proto_data->initialized) {
+		proto_data->is_copied = true;
+	}
+	return rv;
 }
 
 uint8_t *
