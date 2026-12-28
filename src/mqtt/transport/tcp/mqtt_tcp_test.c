@@ -642,11 +642,19 @@ test_offline_nonblock(void)
 {
 	nng_socket sock;
 	nng_msg   *msg = qos1_publish('A');
+	nng_aio   *aio;
 
 	NUTS_PASS(nng_mqtt_client_open(&sock));
 	NUTS_FAIL(nng_sendmsg(sock, msg, NNG_FLAG_NONBLOCK), NNG_EAGAIN);
 	NUTS_TRUE(nng_mqtt_msg_get_publish_qos(msg) == 1);
-	nng_msg_free(msg);
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, NNG_DURATION_ZERO);
+	nng_aio_set_msg(aio, msg);
+	nng_send_aio(sock, aio);
+	NUTS_ASSERT(!nng_aio_busy(aio));
+	NUTS_FAIL(nng_aio_result(aio), NNG_ETIMEDOUT);
+	NUTS_NULL(nng_aio_get_msg(aio));
+	nng_aio_free(aio);
 	NUTS_CLOSE(sock);
 }
 
@@ -683,6 +691,71 @@ lookup_on_send_close(void *arg)
 	    server->socket, NNG_OPT_SENDTIMEO, &timeout);
 }
 
+typedef struct {
+	nng_socket socket;
+	nng_msg   *msg;
+	int        rv;
+} sendmsg_call;
+
+static void
+sendmsg_worker(void *arg)
+{
+	sendmsg_call *call = arg;
+	call->rv = nng_sendmsg(call->socket, call->msg, 0);
+}
+
+static void
+test_sendmsg_suback(void)
+{
+	connack_server server = {
+		.connack     = { CMD_CONNACK, 2, 0, 0 },
+		.connack_len = 4,
+	};
+	nng_mqtt_topic_qos sub = {
+		.topic = { .buf = (uint8_t *) "a", .length = 1 }, .qos = 1
+	};
+	const uint8_t codes[] = { 0x80, 1 };
+	nng_aio      *wire;
+
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
+	NUTS_PASS(nng_socket_set_ms(server.socket, NNG_OPT_SENDTIMEO, 3000));
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(wire, 3000);
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	nng_aio_wait(server.accept_aio);
+	NUTS_ASSERT(server.stream != NULL);
+	read_connect(&server, wire);
+	for (size_t i = 0; i < NNI_NUM_ELEMENTS(codes); i++) {
+		sendmsg_call call = { .socket = server.socket };
+		nng_thread  *thread;
+		uint8_t      packet[8];
+		uint8_t      ack[] = { CMD_SUBACK, 3, 0, 0, codes[i] };
+
+		NUTS_PASS(nng_mqtt_msg_alloc(&call.msg, 0));
+		nng_mqtt_msg_set_packet_type(call.msg, NNG_MQTT_SUBSCRIBE);
+		nng_mqtt_msg_set_subscribe_topics(call.msg, &sub, 1);
+		NUTS_PASS(nng_thread_create(&thread, sendmsg_worker, &call));
+		read_exact(server.stream, wire, packet, sizeof(packet));
+		NUTS_ASSERT(packet[0] == 0x82 && packet[6] == 'a');
+		memcpy(ack + 2, packet + 2, 2);
+		NUTS_PASS(nuts_stream_wait(nuts_stream_send_start(
+		    server.stream, ack, sizeof(ack))));
+		nng_thread_destroy(thread);
+
+		// sendmsg consumes the SUBACK in both cases.
+		if (codes[i] == 0x80) {
+			NUTS_FAIL(call.rv, NNG_EPROTO);
+			NUTS_TRUE(nng_mqtt_msg_get_packet_type(call.msg) ==
+			    NNG_MQTT_SUBSCRIBE);
+			nng_msg_free(call.msg);
+		} else {
+			NUTS_PASS(call.rv);
+		}
+	}
+	nng_aio_free(wire);
+	connack_server_close(&server);
+}
+
 static void
 test_sendmsg_errors(void)
 {
@@ -690,8 +763,11 @@ test_sendmsg_errors(void)
 		.connack     = { 0x20, 2, 0, 0 },
 		.connack_len = 4,
 	};
-	nng_msg *msg;
-	nni_aio  pending, async_send;
+	nng_msg    *msg;
+	nni_aio     async_send;
+	nng_aio    *wire;
+	nng_thread *thread;
+	uint8_t     publish[15];
 
 	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
 	NUTS_PASS(nng_socket_set_ms(
@@ -756,11 +832,19 @@ test_sendmsg_errors(void)
 	nng_msg_free(msg);
 
 	NUTS_CASE("close with an unacknowledged sendmsg");
-	// Use the same AIO as sendmsg so we can close before waiting.
-	msg = qos1_publish('D');
-	nni_aio_init_sendmsg(&pending, msg);
-	nng_send_aio(server.socket, &pending);
-	NUTS_ASSERT(nng_aio_busy(&pending));
+	nng_aio_wait(server.accept_aio);
+	NUTS_ASSERT(server.stream != NULL);
+	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
+	nng_aio_set_timeout(wire, 3000);
+	read_connect(&server, wire);
+	read_exact(server.stream, wire, publish, sizeof(publish));
+	NUTS_ASSERT(publish[0] == 0x32 && publish[14] == 'C');
+	NUTS_PASS(nng_socket_set_ms(server.socket, NNG_OPT_SENDTIMEO, 3000));
+	sendmsg_call pending = { .socket = server.socket, .msg = qos1_publish('D') };
+	NUTS_PASS(nng_thread_create(&thread, sendmsg_worker, &pending));
+	read_exact(server.stream, wire, publish, sizeof(publish));
+	NUTS_ASSERT(publish[0] == 0x32 && publish[14] == 'D');
+	nng_aio_free(wire);
 	// An async completion can query the same socket during close.
 	nni_aio_init(&async_send, lookup_on_send_close, &server);
 	nni_aio_set_msg(&async_send, qos1_publish('E'));
@@ -772,11 +856,10 @@ test_sendmsg_errors(void)
 	NUTS_FAIL(nni_aio_result(&async_send), NNG_ECLOSED);
 	NUTS_NULL(nni_aio_get_msg(&async_send));
 	nni_aio_fini(&async_send);
-	nni_aio_wait(&pending);
-	NUTS_FAIL(nni_aio_result(&pending), NNG_ECLOSED);
-	NUTS_TRUE(nni_aio_get_msg(&pending) == msg);
-	nni_aio_fini(&pending);
-	nng_msg_free(msg);
+	nng_thread_destroy(thread);
+	NUTS_FAIL(pending.rv, NNG_ECLOSED);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_qos(pending.msg) == 1);
+	nng_msg_free(pending.msg);
 #ifdef NNG_SUPP_SQLITE
 	NUTS_TRUE(remove(filename) == 0);
 #endif
@@ -800,6 +883,7 @@ NUTS_TESTS = {
 	{ "QoS 1 timeout preserves an offline queued send",
 	    test_qos1_timeout_preserves_queued_send },
 	{ "client ACK results", test_client_ack_results },
+	{ "sendmsg SUBACK ownership", test_sendmsg_suback },
 	{ "offline nonblocking publish", test_offline_nonblock },
 	{ "async publish during and after close", test_async_send_close },
 	{ "sendmsg errors preserve caller ownership", test_sendmsg_errors },

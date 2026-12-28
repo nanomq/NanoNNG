@@ -537,6 +537,7 @@ NNG_DECL void nni_mqtt_topic_qos_array_free(nni_mqtt_topic_qos *, size_t);
 // for bridging msg from nanosdk to nanomq usage
 NNG_DECL conn_param *nni_get_conn_param_from_msg(nni_msg *msg);
 
+extern bool nni_mqtt_client_sender(nni_sock *, nni_ctx *);
 NNG_DECL void mqtt_close_unack_msg_cb(void *, void *);
 NNG_DECL void mqtt_close_unack_aio_cb(void *, void *);
 

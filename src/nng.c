@@ -13,6 +13,9 @@
 #include "core/zmalloc.h"
 #include "nng/protocol/mqtt/mqtt.h"
 #include "core/platform.h"
+#ifdef NNG_HAVE_MQTT_CLIENT
+#include "supplemental/mqtt/mqtt_msg.h"
+#endif
 
 // This file provides the "public" API.  This is a thin wrapper around
 // internal API functions.  We use the public prefix instead of internal,
@@ -239,11 +242,51 @@ nng_send(nng_socket s, void *buf, size_t len, int flags)
 	return (rv);
 }
 
+static int
+sendmsg_wait(nni_sock *sock, nni_ctx *ctx, nni_msg *msg, int flags)
+{
+	nni_aio aio;
+	int     rv;
+	bool    nonblock = (flags & NNG_FLAG_NONBLOCK) != 0;
+
+#ifdef NNG_HAVE_MQTT_CLIENT
+	// MQTT can consume a request even on failure. Keep the caller's
+	// reference until we know whether the send succeeded.
+	bool mqtt = nni_mqtt_client_sender(sock, ctx);
+	if (mqtt) {
+		nni_msg_clone(msg);
+	}
+#endif
+	nni_aio_init(&aio, NULL, NULL);
+	nni_aio_set_msg(&aio, msg);
+	nni_aio_set_timeout(
+	    &aio, nonblock ? NNG_DURATION_ZERO : NNG_DURATION_DEFAULT);
+	if (ctx != NULL) {
+		nni_ctx_send(ctx, &aio);
+		nni_ctx_rele(ctx);
+	} else {
+		nni_sock_send(sock, &aio);
+		nni_sock_rele(sock);
+	}
+	nni_aio_wait(&aio);
+	rv = nni_aio_result(&aio);
+#ifdef NNG_HAVE_MQTT_CLIENT
+	if (mqtt) {
+		// Discard any returned request or subscription ACK.
+		nni_msg_free(nni_aio_get_msg(&aio));
+		if (rv == 0) {
+			nni_msg_free(msg);
+		}
+	}
+#endif
+	nni_aio_fini(&aio);
+	return (nonblock && rv == NNG_ETIMEDOUT ? NNG_EAGAIN : rv);
+}
+
 int
 nng_sendmsg(nng_socket s, nng_msg *msg, int flags)
 {
 	int       rv;
-	nni_aio   aio;
 	nni_sock *sock;
 
 	if (msg == NULL) {
@@ -252,29 +295,7 @@ nng_sendmsg(nng_socket s, nng_msg *msg, int flags)
 	if ((rv = nni_sock_find(&sock, s.id)) != 0) {
 		return (rv);
 	}
-
-	nni_aio_init_sendmsg(&aio, msg);
-	if ((flags & NNG_FLAG_NONBLOCK) == NNG_FLAG_NONBLOCK) {
-		nni_aio_set_timeout(&aio, NNG_DURATION_ZERO);
-	} else {
-		nni_aio_set_timeout(&aio, NNG_DURATION_DEFAULT);
-	}
-
-	nni_sock_send(sock, &aio);
-	nni_sock_rele(sock);
-
-	nni_aio_wait(&aio);
-	rv = nni_aio_result(&aio);
-	nni_aio_fini(&aio);
-
-	// Possibly massage nonblocking attempt.  Note that nonblocking is
-	// still done asynchronously, and the calling thread loses context.
-	if ((rv == NNG_ETIMEDOUT) &&
-	    ((flags & NNG_FLAG_NONBLOCK) == NNG_FLAG_NONBLOCK)) {
-		rv = NNG_EAGAIN;
-	}
-
-	return (rv);
+	return (sendmsg_wait(sock, NULL, msg, flags));
 }
 
 void
@@ -465,7 +486,6 @@ int
 nng_ctx_sendmsg(nng_ctx cid, nng_msg *msg, int flags)
 {
 	int      rv;
-	nni_aio  aio;
 	nni_ctx *ctx;
 
 	if (msg == NULL) {
@@ -474,29 +494,7 @@ nng_ctx_sendmsg(nng_ctx cid, nng_msg *msg, int flags)
 	if ((rv = nni_ctx_find(&ctx, cid.id, false)) != 0) {
 		return (rv);
 	}
-
-	nni_aio_init_sendmsg(&aio, msg);
-	if ((flags & NNG_FLAG_NONBLOCK) == NNG_FLAG_NONBLOCK) {
-		nni_aio_set_timeout(&aio, NNG_DURATION_ZERO);
-	} else {
-		nni_aio_set_timeout(&aio, NNG_DURATION_DEFAULT);
-	}
-
-	nni_ctx_send(ctx, &aio);
-	nni_ctx_rele(ctx);
-
-	nni_aio_wait(&aio);
-	rv = nni_aio_result(&aio);
-	nni_aio_fini(&aio);
-
-	// Possibly massage nonblocking attempt.  Note that nonblocking is
-	// still done asynchronously, and the calling thread loses context.
-	if ((rv == NNG_ETIMEDOUT) &&
-	    ((flags & NNG_FLAG_NONBLOCK) == NNG_FLAG_NONBLOCK)) {
-		rv = NNG_EAGAIN;
-	}
-
-	return (rv);
+	return (sendmsg_wait(NULL, ctx, msg, flags));
 }
 
 static int
