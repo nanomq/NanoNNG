@@ -333,15 +333,19 @@ mqtt_sock_set_sqlite_option(void *arg, const void *v, size_t sz, nni_opt_type t)
 	return NNG_EUNREACHABLE;
 }
 
-// nng_sendmsg callers keep their request on error. Release the protocol's
-// request only for asynchronous sends that do not return a reply.
+// The MQTT client consumes a send request and may replace it with a reply.
+bool
+nni_mqtt_client_sender(nni_sock *sock, nni_ctx *ctx)
+{
+	return (ctx != NULL ? nni_ctx_proto_ops(ctx)->ctx_send == mqtt_ctx_send
+	                    : nni_sock_proto_ops(sock)->sock_send == mqtt_sock_send);
+}
+
 static void
 mqtt_finish_send_error(nni_aio *aio, int rv)
 {
-	if (!nni_aio_is_sendmsg(aio)) {
-		nni_msg_free(nni_aio_get_msg(aio));
-		nni_aio_set_msg(aio, NULL);
-	}
+	nni_msg_free(nni_aio_get_msg(aio));
+	nni_aio_set_msg(aio, NULL);
 	nni_aio_finish_error(aio, rv);
 }
 
@@ -981,16 +985,6 @@ mqtt_finish_ack(mqtt_sock_t *s, uint16_t id, nni_aio *aio, nni_msg *reply,
 {
 	nni_id_remove(&s->sent_unack, id);
 	nni_aio_set_prov_data(aio, NULL);
-	if (nni_aio_is_sendmsg(aio)) {
-		// sendmsg callers retain their request on error and cannot
-		// collect a SUBACK or UNSUBACK from the internal AIO.
-		nni_msg_free(reply);
-		reply = NULL;
-		if (rv != 0) {
-			nni_aio_finish_error(aio, rv);
-			return;
-		}
-	}
 	nni_msg_free(nni_aio_get_msg(aio));
 	nni_aio_set_msg(aio, reply);
 	nni_aio_finish(aio, rv, 0);
@@ -1452,12 +1446,8 @@ mqtt_cache_or_drop_locked(mqtt_sock_t *s, nni_aio *aio, bool cache)
 		log_warn("MQTT offline cache full, dropping publish");
 		goto drop;
 	}
-	// Only sendmsg needs a separate reference after a successful enqueue.
-	if (nni_aio_is_sendmsg(aio)) {
-		nni_msg_clone(msg);
-	} else {
-		nni_aio_set_msg(aio, NULL);
-	}
+	// The offline queue now owns the request.
+	nni_aio_set_msg(aio, NULL);
 	if (nni_lmq_full(&sqlite->offline_cache)) {
 		sqlite_flush_offline_cache(sqlite);
 	}
@@ -1612,11 +1602,10 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 			return;
 		}
 #endif
-		// A nonblocking sendmsg cannot wait for a pipe to reconnect.
-		if (nni_aio_is_sendmsg(aio) &&
-		    nni_aio_get_timeout(aio) == NNG_DURATION_ZERO) {
+		// A zero-timeout send cannot wait for a pipe to reconnect.
+		if (nni_aio_get_timeout(aio) == NNG_DURATION_ZERO) {
 			nni_mtx_unlock(&s->mtx);
-			nni_aio_finish_error(aio, NNG_ETIMEDOUT);
+			mqtt_finish_send_error(aio, NNG_ETIMEDOUT);
 			return;
 		}
 		if (!nni_list_active(&s->send_queue, ctx)) {
