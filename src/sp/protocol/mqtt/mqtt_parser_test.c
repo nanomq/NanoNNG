@@ -1,4 +1,5 @@
 #include "core/nng_impl.h"
+#include "nng/protocol/mqtt/mqtt.h"
 #include "nng/protocol/mqtt/mqtt_parser.h"
 #include <assert.h>
 #include <nuts.h>
@@ -187,7 +188,9 @@ check_connack_limits(uint8_t *pkt, size_t len, uint32_t client_max)
 	    (uint32_t) nng_msg_len(msg), &pos, &prop_len, true);
 	NUTS_ASSERT(prop != NULL);
 	// The client's own limits must not come back as the broker's.
-	NUTS_NULL(property_get_value(prop, RECEIVE_MAXIMUM));
+	NUTS_ASSERT(property_get_value(prop, RECEIVE_MAXIMUM) != NULL);
+	NUTS_TRUE(property_get_value(prop, RECEIVE_MAXIMUM)->p_value.u16 ==
+	    NANO_MAX_QOS_PACKET);
 	NUTS_ASSERT(property_get_value(prop, MAXIMUM_PACKET_SIZE) != NULL);
 	NUTS_TRUE(property_get_value(prop, MAXIMUM_PACKET_SIZE)->p_value.u32 ==
 	    4096);
