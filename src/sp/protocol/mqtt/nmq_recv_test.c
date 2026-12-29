@@ -12,6 +12,7 @@
 #include "nng/protocol/mqtt/mqtt_parser.h"
 #include "nng/protocol/mqtt/nmq_mqtt.h"
 #include "nng/supplemental/nanolib/hash_table.h"
+#include "nng/supplemental/nanolib/mqtt_db.h"
 #include "supplemental/mqtt/mqtt_qos_db_api.h"
 #include <nuts.h>
 
@@ -151,10 +152,10 @@ open_broker(nni_listener *listener)
 }
 
 static void
-source_create(source *src, nni_listener *listener, bool clean)
+source_create(source *src, nni_listener *listener, const char *id, bool clean)
 {
 	NUTS_PASS(conn_param_alloc(&src->cp));
-	conn_param_set_clientid(src->cp, "receive-close");
+	conn_param_set_clientid(src->cp, id);
 	src->cp->pro_name.body = nng_strdup("MQTT");
 	src->cp->pro_name.len  = 4;
 	src->cp->pro_ver       = MQTT_PROTOCOL_VERSION_v311;
@@ -192,7 +193,7 @@ check_receive(bool cache, bool fanout)
 	nng_ctx      ctx;
 	nng_msg     *msg;
 
-	source_create(&src, &listener, !cache);
+	source_create(&src, &listener, "receive-close", !cache);
 	source_start(src.pipe);
 	check_connack(sock, &src);
 
@@ -272,7 +273,7 @@ test_timer_handoff(void)
 	nni_aio     *timer = NULL;
 	nni_aio     *recv;
 
-	source_create(&old, &listener, false);
+	source_create(&old, &listener, "receive-close", false);
 	capture_timer = &timer;
 	source_start(old.pipe);
 	NUTS_ASSERT(timer != NULL);
@@ -285,7 +286,7 @@ test_timer_handoff(void)
 	// Let the old timer read success, then resume the same client before
 	// it gets the pipe lock. Aborting an already completed tick cannot
 	// change the result the callback has read.
-	source_create(&next, &listener, false);
+	source_create(&next, &listener, "receive-close", false);
 	next.cp->pro_ver = MQTT_PROTOCOL_VERSION_v5;
 	next.cp->session_expiry_interval = 0;
 	hook.pipe   = next.pipe;
@@ -317,10 +318,73 @@ test_timer_handoff(void)
 	NUTS_CLOSE(sock);
 }
 
+static void
+test_shared_session(void)
+{
+	nni_listener listener = { 0 };
+	nng_socket   sock     = open_broker(&listener);
+	source       subs[3] = { 0 };
+	const char  *names[] = { "share-a", "share-b", "share-c" };
+	dbtree      *tree;
+
+	dbtree_create(&tree);
+	for (unsigned i = 0; i < 3; i++) {
+		source_create(&subs[i], &listener, names[i], true);
+		subs[i].cp->pro_ver = MQTT_PROTOCOL_VERSION_v5;
+		subs[i].cp->session_expiry_interval = 60;
+		source_start(subs[i].pipe);
+		check_connack(sock, &subs[i]);
+		dbtree_insert_client(
+		    tree, "$share/g/work", nni_pipe_id(subs[i].pipe));
+	}
+
+	// Prefer live members, preserving round robin across any offline gaps.
+	// When the entire group is offline, retain one target for QoS storage.
+	const unsigned expected[3][3] = {
+		{ 0, 3, 3 }, { 0, 0, 6 }, { 2, 2, 2 }
+	};
+	for (unsigned i = 0; i < 3; i++) {
+		source  *src  = &subs[i];
+		nni_aio *recv = src->recv;
+		src->recv     = NULL;
+		nni_aio_finish_sync(recv, NNG_ECLOSED, 0);
+		NUTS_ASSERT(nni_pipe_get_status(src->pipe));
+		unsigned hits[3] = { 0 };
+		for (unsigned j = 0; j < 6; j++) {
+			uint32_t *ids =
+			    dbtree_find_shared_clients(tree, "work");
+			NUTS_ASSERT(cvector_size(ids) == 1);
+			for (unsigned k = 0; k < 3; k++) {
+				if (ids[0] == nni_pipe_id(subs[k].pipe)) {
+					hits[k]++;
+				}
+			}
+			cvector_free(ids);
+		}
+		for (unsigned k = 0; k < 3; k++) {
+			NUTS_TRUE(hits[k] == expected[i][k]);
+		}
+	}
+
+	dbtree_destory(tree);
+	for (unsigned i = 0; i < 3; i++) {
+		nni_atomic_set_bool(&subs[i].pipe->cache, false);
+		nni_pipe_close(subs[i].pipe);
+		nni_pipe_rele(subs[i].pipe);
+	}
+	nni_reap_drain();
+	for (unsigned i = 0; i < 3; i++) {
+		conn_param_free(subs[i].cp);
+	}
+	nni_sock_rele(listener.l_sock);
+	NUTS_CLOSE(sock);
+}
+
 NUTS_TESTS = {
 	{ "close before SUBSCRIBE delivery", test_close },
 	{ "cache before queuing SUBSCRIBE", test_cache },
 	{ "cache during direct PUBLISH fanout", test_fanout },
 	{ "old timer completes during session handoff", test_timer_handoff },
+	{ "shared dispatch prefers online sessions", test_shared_session },
 	{ NULL, NULL },
 };
