@@ -13,6 +13,13 @@ endif ()
 nng_test(mqtt_parser_test)
 nng_test_if(NNG_PROTO_MQTT_BROKER mqtt_subinfo_test)
 nng_test_if(NNG_PROTO_MQTT_BROKER mqtt_unsubinfo_bounds_test)
+if (NNG_TESTS AND NNG_PROTO_MQTT_BROKER AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+    AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  # Inject close and session handoff in the static test library only.
+  nng_test(nmq_recv_test)
+  target_link_options(nmq_recv_test PRIVATE
+    "LINKER:--wrap=nni_mtx_lock" "LINKER:--wrap=nni_sleep_aio")
+endif ()
 nng_test(auth_http_test)
 if (TARGET auth_http_test)
   target_compile_definitions(auth_http_test PRIVATE

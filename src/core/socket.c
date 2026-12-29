@@ -86,7 +86,7 @@ struct nni_socket {
 
 	bool    s_ctx_draining;  // Shutdown reached the context list (sock_lk).
 	uint8_t s_ctx_migration; // CTX_IDLE, CTX_SOURCE or CTX_TARGET (sock_lk).
-	bool    s_closing;       // Socket is closing
+	nni_atomic_bool s_closing; // Also read by protocol close callbacks
 	bool    s_closed;        // Socket closed, protected by global lock
 
 	nni_mtx          s_pipe_cbs_mtx;
@@ -578,7 +578,7 @@ nni_sock_create(nni_sock **sp, const nni_proto *proto)
 	s->s_sock_ops  = *proto->proto_sock_ops;
 	s->s_pipe_ops  = *proto->proto_pipe_ops;
 	s->s_closed    = false;
-	s->s_closing   = false;
+	nni_atomic_init_bool(&s->s_closing);
 
 	if (proto->proto_ctx_ops != NULL) {
 		s->s_ctx_ops = *proto->proto_ctx_ops;
@@ -762,6 +762,13 @@ done:
 	return (rv);
 }
 
+// A pipe close callback can run with s_mx already held by shutdown.
+bool
+nni_sock_is_closing(nni_sock *sock)
+{
+	return nni_atomic_get_bool(&sock->s_closing);
+}
+
 // nni_sock_shutdown shuts down the socket; after this point no
 // further access to the socket will function, and any threads blocked
 // in entry points will be woken (and the functions they are blocked
@@ -775,12 +782,12 @@ nni_sock_shutdown(nni_sock *sock)
 	nni_ctx      *ctx;
 
 	nni_mtx_lock(&sock->s_mx);
-	if (sock->s_closing) {
+	if (nni_sock_is_closing(sock)) {
 		nni_mtx_unlock(&sock->s_mx);
 		return (NNG_ECLOSED);
 	}
 	// Mark us closing, so no more EPs or changes can occur.
-	sock->s_closing = true;
+	nni_atomic_set_bool(&sock->s_closing, true);
 
 	while ((l = nni_list_first(&sock->s_listeners)) != NULL) {
 		nni_listener_hold(l);
@@ -1011,7 +1018,7 @@ nni_sock_add_listener(nni_sock *s, nni_listener *l)
 	}
 
 	nni_mtx_lock(&s->s_mx);
-	if (s->s_closing) {
+	if (nni_sock_is_closing(s)) {
 		nni_mtx_unlock(&s->s_mx);
 		nni_listener_rele(l);
 		return (NNG_ECLOSED);
@@ -1062,7 +1069,7 @@ nni_sock_add_dialer(nni_sock *s, nni_dialer *d)
 	}
 
 	nni_mtx_lock(&s->s_mx);
-	if (s->s_closing) {
+	if (nni_sock_is_closing(s)) {
 		nni_mtx_unlock(&s->s_mx);
 		nni_dialer_rele(d);
 		return (NNG_ECLOSED);
@@ -1110,7 +1117,7 @@ nni_sock_setopt(
 	nni_sockopt *oldv = NULL;
 
 	nni_mtx_lock(&s->s_mx);
-	if (s->s_closing) {
+	if (nni_sock_is_closing(s)) {
 		nni_mtx_unlock(&s->s_mx);
 		return (NNG_ECLOSED);
 	}
@@ -1291,7 +1298,7 @@ nni_sock_getopt(
 	nni_sockopt *sopt;
 
 	nni_mtx_lock(&s->s_mx);
-	if (s->s_closing) {
+	if (nni_sock_is_closing(s)) {
 		nni_mtx_unlock(&s->s_mx);
 		return (NNG_ECLOSED);
 	}
@@ -1483,7 +1490,7 @@ nni_ctx_open(nni_ctx **ctxp, nni_sock *sock)
 	// give back a context if the socket is being shutdown (it
 	// might not have reached the "closed" state yet.)
 	nni_mtx_lock(&sock->s_mx);
-	if (sock->s_closing) {
+	if (nni_sock_is_closing(sock)) {
 		nni_mtx_unlock(&sock->s_mx);
 		nni_ctx_rele(ctx);
 		return (NNG_ECLOSED);

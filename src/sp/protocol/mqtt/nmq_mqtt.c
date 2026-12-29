@@ -86,7 +86,7 @@ struct nano_pipe {
 	uint16_t 	ka_refresh; // ka_refresh count how many times the keepalive
 	                     	// timer has been triggered
 	bool          busy;
-	bool          disconnect_pending; // final reply queued or being sent
+	bool          disconnect_pending; // packet rejected, no more input
 	bool          event; // indicates if exposure disconnect event is valid
 	bool          connacked; // indicates if broker has replied CONNACK
 	bool          admitted; // session installed under the broker lock
@@ -98,7 +98,7 @@ struct nano_pipe {
 	// Under broker->lk: queued on recvpipes, or on a receiver's stack-local
 	// resume list during synchronous backlog delivery. Close/fini unlinks it.
 	nni_list_node rnode;
-	nni_atomic_bool closed;
+	nni_atomic_bool closed; // wire closed, even if the session survives
 };
 
 // Flush lmq and conn_param
@@ -136,10 +136,17 @@ nano_pipe_timer_cb(void *arg)
 		}
 		return;
 	}
-	// lock sock first for cached_sessions
 	nano_sock *sock = p->broker;
-	if (nni_atomic_get_bool(&npipe->cache)) {
+	nni_mtx_lock(&p->lk);
+	if (nni_atomic_get_bool(&p->closed)) {
+		nni_mtx_unlock(&p->lk);
 		nni_mtx_lock(&sock->lk);
+		// A completed tick can race the abort during session handoff.
+		if (nni_id_get(&sock->cached_sessions, p->id) != p) {
+			nni_mtx_unlock(&sock->lk);
+			nni_pipe_close(npipe);
+			return;
+		}
 		nng_time will_intval = p->conn_param->will_delay_interval;
 		nng_time session_int = p->conn_param->session_expiry_interval;
 		p->ka_refresh++;
@@ -152,25 +159,16 @@ nano_pipe_timer_cb(void *arg)
 		// check session expiry interval
 		log_trace("check session alive time %lu", time);
 		if (rv) {
-			// EXPIRED. close pipe & clean previous session
-			nano_pipe *old;
-			nano_sock *s = p->broker;
-
-			old = nni_id_get(&s->cached_sessions, p->pipe->p_id);
-			if (old != NULL) {
-				old->event       = true;
-				nni_atomic_set_bool(&old->pipe->cache, false);
+			nni_mtx_lock(&p->lk);
+			p->event = true;
+			nni_atomic_set_bool(&npipe->cache, false);
+			nni_mtx_unlock(&p->lk);
 #ifdef NNG_SUPP_SQLITE
-				nni_qos_db_remove_by_pipe(is_sqlite,
-				    old->nano_qos_db, old->pipe->p_id);
-				nni_qos_db_remove_pipe(is_sqlite,
-				    old->nano_qos_db, old->pipe->p_id);
-				nni_qos_db_remove_unused_msg(
-				    is_sqlite, old->nano_qos_db);
+			nni_qos_db_remove_by_pipe(is_sqlite, p->nano_qos_db, p->id);
+			nni_qos_db_remove_pipe(is_sqlite, p->nano_qos_db, p->id);
+			nni_qos_db_remove_unused_msg(is_sqlite, p->nano_qos_db);
 #endif
-				nni_id_remove(
-				    &s->cached_sessions, p->pipe->p_id);
-			}
+			nni_id_remove(&sock->cached_sessions, p->id);
 			nni_atomic_set(&p->reason_code, 0x8E);
 			nni_mtx_unlock(&sock->lk);
 			nni_pipe_close(p->pipe);
@@ -180,23 +178,15 @@ nano_pipe_timer_cb(void *arg)
 		nni_mtx_unlock(&sock->lk);
 		return;
 	}
-	nni_mtx_lock(&p->lk);
-	if (nni_atomic_get_bool(&p->closed)) {
-		// stop sending msg to closed pipe
-		nni_mtx_unlock(&p->lk);
-		log_warn("pipe is already closed");
-		return;
-	}
 	// Bound a blocked final reply even when Keep Alive is disabled.
 	if (p->disconnect_pending) {
-		if (p->ka_refresh != 0) {
-			nni_mtx_unlock(&p->lk);
-			nni_pipe_close(npipe);
-			return;
-		}
-		p->ka_refresh++;
+		bool expired = p->ka_refresh++ != 0;
+		// A cached session still needs the next tick for expiry.
 		nni_sleep_aio(qos_duration * 1000, &p->aio_timer);
 		nni_mtx_unlock(&p->lk);
+		if (expired) {
+			nni_pipe_close(npipe);
+		}
 		return;
 	}
 	if (p->keepalive != 0) {
@@ -207,6 +197,7 @@ nano_pipe_timer_cb(void *arg)
 			log_warn("Warning: close pipe %u & kick client due to "
 			         "KeepAlive timeout!", p->id);
 			nni_atomic_set(&p->reason_code, NMQ_KEEP_ALIVE_TIMEOUT);
+			nni_sleep_aio(qos_duration * 1000, &p->aio_timer);
 			nni_mtx_unlock(&p->lk);
 			nni_pipe_close(p->pipe);
 			return;
@@ -283,6 +274,21 @@ nano_ctx_init(void *carg, void *sarg)
 	ctx->closed = false;
 }
 
+static bool
+nano_is_qos_publish(nni_msg *msg)
+{
+	return nni_msg_get_type(msg) == CMD_PUBLISH &&
+	    nni_msg_get_pub_qos(msg) > 0;
+}
+
+static bool
+nano_session_persistent(const conn_param *cp)
+{
+	return cp->pro_ver == MQTT_PROTOCOL_VERSION_v5
+	    ? cp->session_expiry_interval != 0
+	    : !cp->clean_start;
+}
+
 static void
 nano_ctx_send(void *arg, nni_aio *aio)
 {
@@ -331,8 +337,7 @@ nano_ctx_send(void *arg, nni_aio *aio)
 		}
 #endif
 		if (qos_db != NULL) {
-			if (nni_msg_get_type(msg) == CMD_PUBLISH &&
-			    nni_msg_get_pub_qos(msg) > 0) {
+			if (nano_is_qos_publish(msg)) {
 				nni_msg_clone(msg);
 				nni_qos_db_set(is_sqlite, qos_db,
 				    pipe, tmp_id, msg);
@@ -355,6 +360,10 @@ nano_ctx_send(void *arg, nni_aio *aio)
 	// 2 locks here cause performance degradation
 	nni_mtx_lock(&p->lk);
 	nni_mtx_unlock(&s->lk);
+	if (p->disconnect_pending &&
+	    (!nano_is_qos_publish(msg) || !nano_session_persistent(p->conn_param))) {
+		goto drop;
+	}
 	if (nni_msg_cmd_type(msg) == CMD_CONNACK)
 		p->connacked = true;
 	if (!p->busy && p->connacked == true) {
@@ -368,10 +377,7 @@ nano_ctx_send(void *arg, nni_aio *aio)
 
 	// Honor cancellation and a zero timeout without retaining the context.
 	if ((rv = nni_aio_schedule(aio, NULL, NULL)) != 0) {
-		nni_msg_free(msg);
-		nni_mtx_unlock(&p->lk);
-		nni_aio_set_msg(aio, NULL);
-		return;
+		goto drop;
 	}
 	log_debug("pipe %d occupied! resending in cb!", pipe);
 	if (nni_lmq_full(&p->rlmq)) {
@@ -380,6 +386,10 @@ nano_ctx_send(void *arg, nni_aio *aio)
 			if ((rv = nni_lmq_resize(
 			         &p->rlmq, nni_lmq_cap(&p->rlmq) * 2)) != 0) {
 				log_warn("warning msg dropped!");
+				if (p->disconnect_pending || nni_lmq_empty(&p->rlmq)) {
+					// Never evict the final reply.
+					goto drop;
+				}
 				nni_msg *old;
 				nni_lmq_get(&p->rlmq, &old);
 				nni_msg_free(old);
@@ -392,18 +402,21 @@ nano_ctx_send(void *arg, nni_aio *aio)
 				rotate2 = rotate2 >> LOG_REDUCE_FACTOR;
 			}
 
-			nni_msg_free(msg);
-			nni_mtx_unlock(&p->lk);
-			nni_aio_set_msg(aio, NULL);
-			return;
+			goto drop;
 		}
 	}
 
-	nni_lmq_put(&p->rlmq, msg);
-
+	if (nni_lmq_put(&p->rlmq, msg) != 0) {
+		goto drop;
+	}
 	nni_mtx_unlock(&p->lk);
 	nni_aio_set_msg(aio, NULL);
 	return;
+
+drop:
+	nni_mtx_unlock(&p->lk);
+	nni_aio_set_msg(aio, NULL);
+	nni_msg_free(msg);
 }
 
 static void
@@ -560,6 +573,7 @@ nano_pipe_init(void *arg, nni_pipe *pipe, void *s)
 	p->rid         = 1;
 	p->pipe        = pipe;
 	nni_atomic_init(&p->reason_code);
+	nni_atomic_init_bool(&p->closed);
 	p->broker      = s;
 	p->ka_refresh  = 0;
 	p->event       = true;
@@ -573,6 +587,24 @@ nano_pipe_init(void *arg, nni_pipe *pipe, void *s)
 	}
 
 	return (0);
+}
+
+// A reconnect can beat the last send callback. Cache one queued delivery
+// with the old transport (subscription QoS, mount point and packet ID).
+// The wire AIO may still be in use. Only the old pipe lock is held.
+static void
+nano_cache_pending(nano_pipe *old, nni_msg *msg)
+{
+	if (nano_is_qos_publish(msg)) {
+		nni_aio aio;
+		nni_aio_init(&aio, NULL, NULL);
+		nni_aio_set_msg(&aio, msg);
+		nni_pipe_send(old->pipe, &aio);
+		nni_aio_wait(&aio);
+		msg = nni_aio_get_msg(&aio);
+		nni_aio_fini(&aio);
+	}
+	nni_msg_free(msg);
 }
 
 static int
@@ -690,21 +722,11 @@ auth_verify:
 	}
 
 	nmq_connack_encode(msg, s->conf, p->conn_param, rv);
+retry:
 	nni_mtx_lock(&s->lk);
 	p->id = nni_pipe_id(npipe);
-	// Dont register pipe during the racing window in case of zombie pipe
-	if (nni_pipe_is_closed(npipe) || nni_atomic_get_bool(&npipe->cache)) {
-		if (nni_atomic_get_bool(&npipe->cache)) {
-			if (rv != NNG_MQTT_SUCCESS) {
-				if (nni_id_get(&s->cached_sessions, npipe->p_id) == p) {
-					nni_id_remove(&s->cached_sessions, npipe->p_id);
-				}
-				nni_atomic_set_bool(&npipe->cache, false);
-			} else {
-				nni_sleep_aio(
-				    s->conf->qos_duration * 1500, &p->aio_timer);
-			}
-		}
+	// A pipe cannot own a cached session before admission.
+	if (nni_pipe_is_closed(npipe)) {
 		nni_mtx_unlock(&s->lk);
 		conn_param_free(p->conn_param);
 		nni_msg_free(msg);
@@ -719,17 +741,26 @@ auth_verify:
 	}
 
 	log_debug("change p_id by hashing %d rv %d", clientid_key, rv);
-	bool swap = false;
-	old = nni_id_get(&s->cached_sessions, p->pipe->p_id);
-	if (old != NULL)
-		swap = nmq_session_compare(old->conn_param, p->conn_param);
-	if (p->conn_param->clean_start == 0 && swap == true) {
+	old = nni_id_get(&s->cached_sessions, p->id);
+	if (old != NULL && !p->conn_param->clean_start &&
+	    nmq_session_compare(old->conn_param, p->conn_param)) {
+		nni_msg *pending;
+		nni_mtx_lock(&old->lk);
+		if (nni_lmq_get(&old->rlmq, &pending) == 0) {
+			// Never hold the broker lock over storage. Recheck both
+			// connections after dropping it, including a competing CONNECT.
+			nni_mtx_unlock(&s->lk);
+			nano_cache_pending(old, pending);
+			nni_mtx_unlock(&old->lk);
+			goto retry;
+		}
 		// The transport moves the subscription list and QoS state together
 		// under its lock. The new pipe has not started receiving yet.
 		void *empty_db = npipe->nano_qos_db;
 		old->pipe->tpipe = npipe;
 		int err = nni_pipe_peer(old->pipe);
 		old->pipe->tpipe = NULL;
+		nni_mtx_unlock(&old->lk);
 		if (err != 0) {
 			nni_mtx_unlock(&s->lk);
 			conn_param_free(p->conn_param);
@@ -742,9 +773,8 @@ auth_verify:
 		log_info("resuming session %u with %u",
 		    npipe->p_id, old->pipe->p_id);
 		p->id = nni_pipe_id(npipe);
-		// set event to false so that no notification will be sent
-		p->event = false;
-		// set event of old pipe to false and discard it.
+		// Only the retired connection should suppress its disconnect event.
+		nmq_connack_session(msg, true);
 		old->event = false;
 		// a resumed session keeps its pending Will only until the delay elapses
 		if (conn_param_get_will_delay_timestamp(old->conn_param) >
@@ -755,8 +785,10 @@ auth_verify:
 		nni_id_remove(&s->cached_sessions, p->pipe->p_id);
 	} else if (old != NULL) {
 		// clean previous session
+		nni_mtx_lock(&old->lk);
 		old->event = true;
-		nni_atomic_swap_bool(&old->pipe->cache, false);
+		nni_atomic_set_bool(&old->pipe->cache, false);
+		nni_mtx_unlock(&old->lk);
 #ifdef NNG_SUPP_SQLITE
 		nni_qos_db_remove_by_pipe(
 			is_sqlite, old->nano_qos_db, old->pipe->p_id);
@@ -804,10 +836,6 @@ end:
 		nni_sleep_aio(s->conf->qos_duration * 1500, &p->aio_timer);
 	}
 	nni_msg_set_cmd_type(msg, CMD_CONNACK);
-	if (p->event == false) {
-		// set session present in connack
-		nmq_connack_session(msg, true);
-	}
 	nni_msg_set_conn_param(msg, p->conn_param);
 	conn_param_free(p->conn_param);
 	// There is no need to check the  state of aio_recv
@@ -816,7 +844,6 @@ end:
 	nni_mtx_unlock(&s->lk);
 	// connection rate is not fast enough in this way.
 	nni_aio_finish_sync(&p->aio_recv, 0, nni_msg_len(msg));
-	nni_atomic_set_bool(&p->closed, false);
 	return (rv);
 }
 
@@ -827,7 +854,7 @@ close_pipe(nano_pipe *p)
 	nano_pipe *t = NULL;
 	nano_sock *s = p->broker;
 
-	nni_atomic_set_bool(&p->closed, true);
+	bool was_closed = nni_atomic_swap_bool(&p->closed, true);
 	if (nni_list_node_active(&p->rnode)) {
 		nni_msg *msg  = nni_aio_get_msg(&p->aio_recv);
 		if (msg) {
@@ -842,6 +869,13 @@ close_pipe(nano_pipe *p)
 		// May be on recvpipes or a receiver's local resume list. In the
 		// latter case aio_recv no longer owns the delivered message.
 		nni_list_node_remove(&p->rnode);
+	}
+	if (nni_atomic_get_bool(&p->pipe->cache)) {
+		// The sender drains pending QoS into the session after rejection.
+		if (!was_closed && !p->disconnect_pending) {
+			nni_lmq_flush(&p->rlmq);
+		}
+		return;
 	}
 	// only remove matched pipe, could have been overwritten
 	t = nni_id_get(&s->pipes, nni_pipe_id(p->pipe));
@@ -860,80 +894,36 @@ nano_pipe_close(void *arg)
 	nano_ctx  *ctx;
 	nni_aio   *aio = NULL;
 	nni_msg   *msg;
-	nni_pipe  *npipe        = p->pipe;
-	char      *clientid     = NULL;
+	nni_pipe  *npipe = p->pipe;
 
-	log_trace(" ########### nano_pipe_close clock [%p] ########### ", p);
-	if (nni_atomic_get_bool(&npipe->cache)) {
-		// not first time we trying to close stored session pipe
-		nni_atomic_swap_bool(&npipe->p_closed, false);
-		return -1;
-	}
 	nni_mtx_lock(&s->lk);
 	nni_mtx_lock(&p->lk);
-	// we freed the conn_param when restoring pipe
-	// so check status of conn_param. just let it close silently
-	if (!p->admitted) {
-		// A pending connection owns no session to cache or retire.
-		p->event = false;
-	} else if (p->conn_param->clean_start == 0) {
-		// cache this pipe
-		clientid = (char *) conn_param_get_clientid(p->conn_param);
-	}
-	if (clientid) {
-		nni_pipe *new_pipe = NULL;
-		if (nni_pipe_find(&new_pipe, npipe->p_id) == 0) {
-			log_debug("keep session id [%s] ", p->conn_param->clientid.body);
-			nni_pipe_rele(new_pipe);
-			if (new_pipe == npipe) {
-				log_info("A keeping Session is step down");
-			} else {
-				// client with session stored is kicking itself
-				log_info("A keeping Session is kicked out");
-				// also cache kicked session
-				// merging 2 pipes together in pipe start
-			}
-			log_info("session stored %u", npipe->p_id);
-			nni_id_set(&s->cached_sessions, npipe->p_id, p);
-			// set event to false avoid of sending the disconnecting msg
-			p->event     = false;
-			nni_atomic_set_bool(&npipe->cache, true);
-			// set clean start to 1, prevent caching session twice
-			p->conn_param->clean_start = 1;
-			nni_atomic_swap_bool(&npipe->p_closed, false);
-			if (nni_list_node_active(&p->rnode)) {
-				nni_msg *tmsg = nni_aio_get_msg(&p->aio_recv);
-				if (tmsg) {
-					uint8_t type = nng_msg_cmd_type(tmsg);
-					if (type == CMD_SUBSCRIBE ||
-					    type == CMD_UNSUBSCRIBE ||
-					    type == CMD_CONNACK ||
-					    type == CMD_PUBLISH)
-						conn_param_free(p->conn_param);
-					nni_msg_free(tmsg);
-					nni_aio_set_msg(&p->aio_recv, NULL);
-				}
-				// A cached source must not resume an in-progress delivery.
-				nni_list_node_remove(&p->rnode);
-			}
-			nano_nni_lmq_flush(&p->rlmq, false);
-			nni_mtx_unlock(&p->lk);
-			nni_mtx_unlock(&s->lk);
-			return -1;
-		} else {
-			// An Unknown pipe with session keeping shall never happen
-			log_error("A untracked pipe is closing!");
+	if (!p->admitted || nni_sock_is_closing(npipe->p_sock)) {
+		// No session can resume once the broker socket starts closing.
+		if (nni_atomic_get_bool(&npipe->cache)) {
+			nni_id_remove(&s->cached_sessions, p->id);
+			nni_atomic_set_bool(&npipe->cache, false);
 		}
-	} else {
-		nni_aio_close(&p->aio_send);
-		nni_aio_close(&p->aio_recv);
-		nni_aio_close(&p->aio_timer);
+		p->event = false;
+	} else if (!nni_atomic_get_bool(&p->closed) &&
+	    nano_session_persistent(p->conn_param) &&
+	    nni_id_get(&s->pipes, p->id) == p &&
+	    nni_id_set(&s->cached_sessions, p->id, p) == 0) {
+		p->event = false;
+		p->ka_refresh = 0;
+		nni_atomic_set_bool(&npipe->cache, true);
 	}
 	close_pipe(p);
+	if (nni_atomic_get_bool(&npipe->cache)) {
+		nni_atomic_set_bool(&npipe->p_closed, false);
+		nni_mtx_unlock(&p->lk);
+		nni_mtx_unlock(&s->lk);
+		return -1;
+	}
+	nni_aio_close(&p->aio_send);
+	nni_aio_close(&p->aio_recv);
+	nni_aio_close(&p->aio_timer);
 
-	// TODO send disconnect msg to client if needed.
-	// depends on MQTT V5 reason code
-	// create disconnect event msg
 	if (p->event) {
 		msg = nano_msg_notify(p->conn_param,
 		    (uint8_t) nni_atomic_get(&p->reason_code), 0, false);
@@ -982,10 +972,12 @@ nano_pipe_disconnect(nano_pipe *p, uint8_t reason)
 
 	nni_mtx_lock(&p->lk);
 	if (p->disconnect_pending || nni_pipe_is_closed(p->pipe) ||
-	    nni_atomic_get_bool(&p->pipe->cache)) {
+	    nni_atomic_get_bool(&p->closed)) {
 		nni_mtx_unlock(&p->lk);
 		return;
 	}
+	p->disconnect_pending = true;
+	p->ka_refresh = 0;
 	nni_atomic_set(&p->reason_code, reason);
 	if (p->connacked && p->conn_param->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
 	    (!p->busy || !nni_lmq_full(&p->rlmq))) {
@@ -997,8 +989,6 @@ nano_pipe_disconnect(nano_pipe *p, uint8_t reason)
 		return;
 	}
 
-	p->disconnect_pending = true;
-	p->ka_refresh = 0;
 	if (p->busy) {
 		// Keep the final reply behind the replies already in flight.
 		nni_lmq_put(&p->rlmq, msg);
@@ -1050,18 +1040,29 @@ nano_pipe_send_cb(void *arg)
 		}
 		// Cached sessions still need this sender for offline QoS.
 	}
-	nni_mtx_lock(&p->lk);
+	if (nni_atomic_get_bool(&p->pipe->cache)) {
+		// Queue behind fanout and reconnect between offline writes. A fast
+		// callback must not repeatedly take the pipe from a waiting sender.
+		nni_mtx_lock(&p->broker->lk);
+		nni_mtx_lock(&p->lk);
+		nni_mtx_unlock(&p->broker->lk);
+	} else {
+		nni_mtx_lock(&p->lk);
+	}
 
 	nni_aio_set_prov_data(&p->aio_send, 0);
-	if (p->connacked)
-		if (nni_lmq_get(&p->rlmq, &msg) == 0) {
-			nni_aio_set_msg(&p->aio_send, msg);
-			log_trace("rlmq msg resending! %ld msgs left\n",
-				nni_lmq_len(&p->rlmq));
-			nni_pipe_send(p->pipe, &p->aio_send);
-			nni_mtx_unlock(&p->lk);
-			return;
+	while (p->connacked && nni_lmq_get(&p->rlmq, &msg) == 0) {
+		if (nni_atomic_get_bool(&p->closed) &&
+		    (!nni_atomic_get_bool(&p->pipe->cache) ||
+		        !nano_is_qos_publish(msg))) {
+			nni_msg_free(msg);
+			continue;
 		}
+		nni_aio_set_msg(&p->aio_send, msg);
+		nni_pipe_send(p->pipe, &p->aio_send);
+		nni_mtx_unlock(&p->lk);
+		return;
+	}
 
 	p->busy = false;
 	nni_mtx_unlock(&p->lk);
@@ -1178,9 +1179,8 @@ again:
 		// without s->lk so a busy transport cannot stall other publishers.
 		nni_mtx_lock(&p->lk);
 		nni_mtx_unlock(&s->lk);
-		if (!nni_pipe_is_closed(p->pipe) &&
-		    !nni_atomic_get_bool(&p->closed) &&
-		    !nni_atomic_get_bool(&p->pipe->cache)) {
+		if (!nni_pipe_is_closed(p->pipe) && !p->disconnect_pending &&
+		    !nni_atomic_get_bool(&p->closed)) {
 			nni_pipe_recv(p->pipe, &p->aio_recv);
 		}
 		nni_mtx_unlock(&p->lk);
@@ -1383,6 +1383,14 @@ nano_pipe_recv_cb(void *arg)
 	nni_mtx_unlock(&p->lk);
 	nni_mtx_lock(&s->lk);
 
+	// Close may have won the gap between the pipe and socket locks.
+	if (nni_atomic_get_bool(&p->closed)) {
+		nni_aio_set_msg(&p->aio_recv, NULL);
+		nni_mtx_unlock(&s->lk);
+		conn_param_free(cparam);
+		nni_msg_free(msg);
+		return;
+	}
 	if ((ctx = nni_list_first(&s->recvq)) == NULL) {
 		// No one waiting to receive yet, holding pattern.
 		// Dont use waitlmq cache, cause back-pressure.
@@ -1424,7 +1432,7 @@ nano_pipe_recv_cb(void *arg)
 	// nano_ctx_recv applies the same ordering to backlogged PUBLISH.
 	nni_aio_set_msg(aio, msg);
 	nni_aio_finish_sync(aio, 0, nni_msg_len(msg));
-	if (type == CMD_PUBLISH) {
+	if (type == CMD_PUBLISH && !nni_atomic_get_bool(&p->closed)) {
 		// The active receive callback protects p until we return. Rearm
 		// outside the socket lock, so independent publishers stay parallel.
 		nni_pipe_recv(p->pipe, &p->aio_recv);

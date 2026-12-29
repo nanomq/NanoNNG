@@ -1,0 +1,326 @@
+//
+// Copyright 2026 NanoMQ Team, Inc.
+//
+// This software is supplied under the terms of the MIT License, a
+// copy of which should be located in the distribution where this
+// file was obtained (LICENSE.txt).  A copy of the license may also be
+// found online at https://opensource.org/licenses/MIT.
+//
+
+#include "core/nng_impl.h"
+#include "core/sockimpl.h"
+#include "nng/protocol/mqtt/mqtt_parser.h"
+#include "nng/protocol/mqtt/nmq_mqtt.h"
+#include "nng/supplemental/nanolib/hash_table.h"
+#include "supplemental/mqtt/mqtt_qos_db_api.h"
+#include <nuts.h>
+
+typedef struct {
+	nni_pipe   *pipe;
+	conn_param *cp;
+	nni_aio    *recv;
+	unsigned    submissions;
+} source;
+
+// Only interrupt the injecting thread. Both nano_sock and nano_pipe start
+// with their mutex. Disarm before calling back into the protocol.
+static __thread struct {
+	nni_mtx  *lock;
+	nni_pipe *pipe;
+	void    (*action)(nni_pipe *);
+} hook;
+static __thread nni_aio **capture_timer;
+
+extern void __real_nni_mtx_lock(nni_mtx *);
+extern void __real_nni_sleep_aio(nng_duration, nni_aio *);
+
+void
+__wrap_nni_mtx_lock(nni_mtx *lock)
+{
+	if (lock == hook.lock) {
+		hook.lock = NULL;
+		hook.action(hook.pipe);
+	}
+	__real_nni_mtx_lock(lock);
+}
+
+void
+__wrap_nni_sleep_aio(nng_duration ms, nni_aio *aio)
+{
+	if (capture_timer != NULL) {
+		// The test completes this tick synchronously at the handoff.
+		*capture_timer = aio;
+		capture_timer  = NULL;
+		NUTS_PASS(nni_aio_begin(aio));
+		return;
+	}
+	__real_nni_sleep_aio(ms, aio);
+}
+
+static int
+source_init(void *arg, nni_pipe *pipe)
+{
+	source *src = arg;
+	src->pipe = pipe;
+	nni_pipe_set_conn_param(pipe, src->cp);
+	conn_param_clone(src->cp);
+	return 0;
+}
+
+static void
+source_recv(void *arg, nni_aio *aio)
+{
+	source *src = arg;
+	src->submissions++;
+	if (nni_aio_begin(aio) == 0) {
+		src->recv = aio;
+	}
+}
+
+static void
+source_close(void *arg)
+{
+	source *src = arg;
+	if (src->recv != NULL) {
+		nni_aio_finish_error(src->recv, NNG_ECLOSED);
+		src->recv = NULL;
+	}
+}
+
+static void
+source_fini(void *arg)
+{
+	source *src = arg;
+	if (src->pipe->nano_qos_db != NULL) {
+		nni_qos_db_fini_id_hash(src->pipe->nano_qos_db);
+	}
+}
+
+static uint16_t
+source_peer(void *arg)
+{
+	source   *src  = arg;
+	nni_pipe *next = src->pipe->tpipe;
+
+	next->nano_qos_db      = src->pipe->nano_qos_db;
+	src->pipe->nano_qos_db = NULL;
+	nni_atomic_set_bool(&src->pipe->cache, false);
+	return 0;
+}
+
+static int
+source_getopt(void *arg, const char *name, void *buf, size_t *sz, nni_opt_type t)
+{
+	(void) arg;
+	(void) name;
+	(void) buf;
+	(void) sz;
+	(void) t;
+	return NNG_ENOTSUP;
+}
+
+static void
+cache_in_fanout(void *arg)
+{
+	source *src = arg;
+	nni_pipe_close(src->pipe);
+}
+
+static nng_socket
+open_broker(nni_listener *listener)
+{
+	static nni_sp_pipe_ops ops = {
+		.p_init = source_init, .p_fini = source_fini,
+		.p_close = source_close, .p_recv = source_recv,
+		.p_getopt = source_getopt, .p_peer = source_peer,
+	};
+	static nni_sp_tran transport = { .tran_pipe = &ops };
+	conf              *cfg = nng_zalloc(sizeof(*cfg));
+	nng_socket         sock = { .data = cfg };
+
+	NUTS_ASSERT(cfg != NULL);
+	conf_init(cfg);
+	cfg->qos_duration = 60;
+	cfg->allow_anonymous = true;
+	listener->l_tran = &transport;
+	nanomq_init_hash_seed();
+	NUTS_PASS(nng_nmq_tcp0_open(&sock));
+	NUTS_PASS(nng_socket_set_ms(sock, NNG_OPT_RECVTIMEO, 1000));
+	NUTS_PASS(nni_sock_find(&listener->l_sock, sock.id));
+	return sock;
+}
+
+static void
+source_create(source *src, nni_listener *listener, bool clean)
+{
+	NUTS_PASS(conn_param_alloc(&src->cp));
+	conn_param_set_clientid(src->cp, "receive-close");
+	src->cp->pro_name.body = nng_strdup("MQTT");
+	src->cp->pro_name.len  = 4;
+	src->cp->pro_ver       = MQTT_PROTOCOL_VERSION_v311;
+	src->cp->clean_start   = clean;
+	NUTS_PASS(nni_pipe_create_listener(&src->pipe, listener, src));
+	src->pipe->p_listener = NULL;
+}
+
+static void
+source_start(nni_pipe *pipe)
+{
+	NUTS_PASS(pipe->p_proto_ops.pipe_start(pipe->p_proto_data));
+}
+
+static void
+check_connack(nng_socket sock, source *src)
+{
+	nng_msg *msg;
+
+	NUTS_PASS(nng_recvmsg(sock, &msg, 0));
+	NUTS_ASSERT(nng_msg_cmd_type(msg) == CMD_CONNACK);
+	NUTS_TRUE(nng_msg_get_conn_param(msg) == src->cp);
+	conn_param_free(nng_msg_get_conn_param(msg));
+	nng_msg_free(msg);
+	NUTS_ASSERT(src->recv != NULL && src->submissions == 1);
+}
+
+static void
+check_receive(bool cache, bool fanout)
+{
+	nni_listener listener = { 0 };
+	source       src      = { 0 };
+	nng_socket   sock     = open_broker(&listener);
+	nng_aio     *first, *second;
+	nng_ctx      ctx;
+	nng_msg     *msg;
+
+	source_create(&src, &listener, !cache);
+	source_start(src.pipe);
+	check_connack(sock, &src);
+
+	NUTS_PASS(nng_ctx_open(&ctx, sock));
+	NUTS_PASS(nng_aio_alloc(&first, fanout ? cache_in_fanout : NULL, &src));
+	NUTS_PASS(nng_aio_alloc(&second, NULL, NULL));
+	if (!cache || fanout) {
+		nng_recv_aio(sock, first);
+	}
+	if (!cache) {
+		// Only DISCONNECT may consume a waiter. A late SUBSCRIBE must
+		// neither take the second one nor install a new subscription.
+		nng_ctx_recv(ctx, second);
+	}
+
+	nni_aio *recv = src.recv;
+	src.recv = NULL;
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_append_u16(msg, 1));
+	nng_msg_set_cmd_type(msg, fanout ? CMD_PUBLISH : CMD_SUBSCRIBE);
+	nng_msg_set_conn_param(msg, src.cp);
+	nni_aio_set_msg(recv, msg);
+	if (!fanout) {
+		hook.pipe   = src.pipe;
+		hook.action = nni_pipe_close;
+		hook.lock   = nni_sock_proto_data(listener.l_sock);
+	}
+	nni_aio_finish_sync(recv, 0, nng_msg_len(msg));
+	NUTS_ASSERT(hook.lock == NULL);
+	NUTS_TRUE(nni_aio_get_msg(recv) == NULL);
+	NUTS_TRUE(src.submissions == 1);
+
+	if (!cache || fanout) {
+		nng_aio_wait(first);
+		msg = nng_aio_get_msg(first);
+		NUTS_ASSERT(msg != NULL);
+		NUTS_TRUE(nng_msg_cmd_type(msg) ==
+		    (fanout ? CMD_PUBLISH : CMD_DISCONNECT_EV));
+		conn_param_free(nng_msg_get_conn_param(msg));
+		if (!fanout) {
+			conn_param_free(nng_msg_get_conn_param(msg));
+		}
+		nng_msg_free(msg);
+	}
+	if (cache) {
+		NUTS_TRUE(nni_atomic_get_bool(&src.pipe->cache));
+		NUTS_TRUE(conn_param_ref(src.cp) == 2);
+		nni_atomic_set_bool(&src.pipe->cache, false);
+		nni_pipe_close(src.pipe);
+	} else {
+		NUTS_TRUE(nng_aio_busy(second));
+		nng_aio_cancel(second);
+		nng_aio_wait(second);
+		NUTS_TRUE(nng_aio_result(second) == NNG_ECANCELED);
+	}
+	nng_aio_free(first);
+	nng_aio_free(second);
+	NUTS_PASS(nng_ctx_close(ctx));
+	nni_pipe_rele(src.pipe);
+	nni_reap_drain();
+	NUTS_TRUE(conn_param_ref(src.cp) == 1);
+	conn_param_free(src.cp);
+	nni_sock_rele(listener.l_sock);
+	NUTS_CLOSE(sock);
+}
+
+static void test_close(void) { check_receive(false, false); }
+static void test_cache(void) { check_receive(true, false); }
+static void test_fanout(void) { check_receive(true, true); }
+
+static void
+test_timer_handoff(void)
+{
+	nni_listener listener = { 0 };
+	source       old = { 0 }, next = { 0 };
+	nng_socket   sock  = open_broker(&listener);
+	nni_aio     *timer = NULL;
+	nni_aio     *recv;
+
+	source_create(&old, &listener, false);
+	capture_timer = &timer;
+	source_start(old.pipe);
+	NUTS_ASSERT(timer != NULL);
+	check_connack(sock, &old);
+	recv     = old.recv;
+	old.recv = NULL;
+	nni_aio_finish_sync(recv, NNG_ECLOSED, 0);
+	NUTS_ASSERT(nni_atomic_get_bool(&old.pipe->cache));
+
+	// Let the old timer read success, then resume the same client before
+	// it gets the pipe lock. Aborting an already completed tick cannot
+	// change the result the callback has read.
+	source_create(&next, &listener, false);
+	next.cp->pro_ver = MQTT_PROTOCOL_VERSION_v5;
+	next.cp->session_expiry_interval = 0;
+	hook.pipe   = next.pipe;
+	hook.action = source_start;
+	hook.lock   = old.pipe->p_proto_data;
+	nni_aio_finish_sync(timer, 0, 0);
+	NUTS_ASSERT(hook.lock == NULL);
+	NUTS_TRUE(!nni_atomic_get_bool(&old.pipe->cache));
+	NUTS_TRUE(nni_pipe_is_closed(old.pipe));
+	NUTS_TRUE(!nni_aio_busy(timer));
+	check_connack(sock, &next);
+
+	nni_pipe_close(old.pipe);
+	nni_pipe_close(next.pipe);
+	// The resumed connection owns its own terminal disconnect event.
+	nng_msg *event;
+	NUTS_PASS(nng_recvmsg(sock, &event, 0));
+	NUTS_ASSERT(nng_msg_cmd_type(event) == CMD_DISCONNECT_EV);
+	NUTS_TRUE(nng_msg_get_conn_param(event) == next.cp);
+	conn_param_free(next.cp);
+	conn_param_free(next.cp);
+	nng_msg_free(event);
+	nni_pipe_rele(old.pipe);
+	nni_pipe_rele(next.pipe);
+	nni_reap_drain();
+	conn_param_free(old.cp);
+	conn_param_free(next.cp);
+	nni_sock_rele(listener.l_sock);
+	NUTS_CLOSE(sock);
+}
+
+NUTS_TESTS = {
+	{ "close before SUBSCRIBE delivery", test_close },
+	{ "cache before queuing SUBSCRIBE", test_cache },
+	{ "cache during direct PUBLISH fanout", test_fanout },
+	{ "old timer completes during session handoff", test_timer_handoff },
+	{ NULL, NULL },
+};
