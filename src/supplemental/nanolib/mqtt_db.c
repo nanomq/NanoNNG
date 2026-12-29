@@ -6,7 +6,6 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
-#include <limits.h>
 #include <stdbool.h>
 #include <string.h>
 #include <time.h>
@@ -23,8 +22,6 @@
 #define ROUND_ROBIN
 // #define RANDOM
 
-static size_t acnt;
-
 typedef struct dbtree_node dbtree_node;
 
 struct dbtree_node {
@@ -32,6 +29,7 @@ struct dbtree_node {
 	int      plus;
 	int      well;
 	nng_msg *retain;
+	size_t   shared_next; // protected by node rwlock
 	cvector(uint32_t) clients;
 	cvector(dbtree_node *) child;
 	nni_rwlock rwlock;
@@ -708,20 +706,12 @@ dbtree_insert_client(dbtree *db, char *topic, uint32_t pipe_id)
 	    db, topic, (void *) &pipe_id, insert_client_cb);
 }
 
-/**
- * @brief collect_clients - Get all clients in nodes
- * @param vec - all clients obey this rule will insert
- * @param nodes - all node need to be compare
- * @param nodes_t - all node need to be compare next time
- * @param topic_queue - topic queue position
- * @param node_index - current topic level (traversal depth)
- * @return all clients on lots of nodes
- */
-static uint32_t **
-collect_clients(uint32_t **vec, dbtree_node **nodes, dbtree_node ***nodes_t,
+// Collect matching nodes with subscribers. Keep each client list and its
+// round-robin cursor together until the caller releases the tree read lock.
+static dbtree_node **
+collect_matches(dbtree_node **vec, dbtree_node **nodes, dbtree_node ***nodes_t,
     char **topic_queue, int node_index)
 {
-	// TODO insert sort for clients
 	while (!cvector_empty(nodes)) {
 		dbtree_node **node_t_ = cvector_end(nodes) - 1;
 		dbtree_node * node_t  = *node_t_;
@@ -741,7 +731,7 @@ collect_clients(uint32_t **vec, dbtree_node **nodes, dbtree_node ***nodes_t,
 				        child[node_t->well]->clients)) {
 					log_debug("Find # tag");
 					cvector_push_back(
-					    vec, child[node_t->well]->clients);
+					    vec, child[node_t->well]);
 				}
 			}
 		}
@@ -753,8 +743,7 @@ collect_clients(uint32_t **vec, dbtree_node **nodes, dbtree_node ***nodes_t,
 					if (!cvector_empty(child[node_t->plus]
 					            ->clients)) {
 						cvector_push_back(vec,
-						    child[node_t->plus]
-						        ->clients);
+						    child[node_t->plus]);
 					}
 
 					// "+/#" matches the level of "+" as
@@ -767,8 +756,7 @@ collect_clients(uint32_t **vec, dbtree_node **nodes, dbtree_node ***nodes_t,
 					            ->clients)) {
 						log_debug("add +/# clients");
 						cvector_push_back(vec,
-						    plus->child[plus->well]
-						        ->clients);
+						    plus->child[plus->well]);
 					}
 
 				} else {
@@ -795,7 +783,7 @@ collect_clients(uint32_t **vec, dbtree_node **nodes, dbtree_node ***nodes_t,
 				if (!cvector_empty(t->clients)) {
 					log_debug(
 					    "Searching client: %s", t->topic);
-					cvector_push_back(vec, t->clients);
+					cvector_push_back(vec, t);
 				}
 
 				if (t->well != -1) {
@@ -804,8 +792,7 @@ collect_clients(uint32_t **vec, dbtree_node **nodes, dbtree_node ***nodes_t,
 						log_debug(
 						    "Searching client: %s",
 						    t->topic);
-						cvector_push_back(
-						    vec, t->clients);
+						cvector_push_back(vec, t);
 					}
 				}
 
@@ -821,39 +808,60 @@ collect_clients(uint32_t **vec, dbtree_node **nodes, dbtree_node ***nodes_t,
 	return vec;
 }
 
-// TODO
-/**
- * @brief iterate_client - Deduplication for all clients
- * @param v - client
- * @return pipe id vector
- */
+// Members remain subscribed across a persistent disconnect. Skip them
+// while anyone is online, but keep a cache target if all are offline.
+static size_t
+shared_index(dbtree_node *node)
+{
+	size_t n = cvector_size(node->clients);
+	if (n == 1) {
+		return 0;
+	}
+
+	// The tree read lock pins the client list. Serialize only the cursor
+	// for this filter so offline gaps do not skew round robin.
+	nni_rwlock_wrlock(&node->rwlock);
+#ifdef RANDOM
+	size_t start = (size_t) rand() % n;
+#elif defined(ROUND_ROBIN)
+	size_t start = node->shared_next % n;
+#endif
+	size_t i = start;
+	while (!nni_pipe_is_online(node->clients[i])) {
+		if (++i == n) {
+			i = 0;
+		}
+		if (i == start) {
+			break;
+		}
+	}
+	node->shared_next = i + 1;
+	nni_rwlock_unlock(&node->rwlock);
+	return i;
+}
+
+// Deduplicate across matching filters, selecting one member per shared filter.
 static uint32_t *
-iterate_client(uint32_t **v)
+iterate_client(dbtree_node **matches, bool shared)
 {
 	cvector(uint32_t) ids = NULL;
 
-	if (v) {
-		for (size_t i = 0; i < cvector_size(v); ++i) {
-
-			for (size_t j = 0; j < cvector_size(v[i]); j++) {
-				size_t index = 0;
-
-				if (false ==
-				    binary_search_uint32(
-				        ids, 0, &index, v[i][j], ids_cmp)) {
-					if (cvector_empty(ids) ||
-					    index == cvector_size(ids)) {
-						cvector_push_back(
-						    ids, v[i][j]);
-					} else {
-						cvector_insert(
-						    ids, index, v[i][j]);
-					}
+	for (size_t i = 0; i < cvector_size(matches); ++i) {
+		uint32_t *clients = matches[i]->clients;
+		size_t    first   = shared ? shared_index(matches[i]) : 0;
+		size_t    end     = shared ? first + 1 : cvector_size(clients);
+		for (size_t j = first; j < end; j++) {
+			size_t index = 0;
+			if (!binary_search_uint32(
+			        ids, 0, &index, clients[j], ids_cmp)) {
+				if (index == cvector_size(ids)) {
+					cvector_push_back(ids, clients[j]);
+				} else {
+					cvector_insert(ids, index, clients[j]);
 				}
 			}
 		}
 	}
-
 	return ids;
 }
 
@@ -872,7 +880,7 @@ search_client(dbtree *db, char *topic)
 	nni_rwlock_rdlock(&(db->rwlock));
 
 	dbtree_node *node              = db->root;
-	cvector(uint32_t *) pipe_ids   = NULL;
+	cvector(dbtree_node *) matches = NULL;
 	cvector(dbtree_node *) nodes   = NULL;
 	cvector(dbtree_node *) nodes_t = NULL;
 
@@ -882,27 +890,27 @@ search_client(dbtree *db, char *topic)
 
 	int node_index = 0;
 	while (*topic_queue && (!cvector_empty(nodes))) {
-		pipe_ids =
-		    collect_clients(pipe_ids, nodes, &nodes_t, topic_queue, node_index);
+		matches = collect_matches(
+		    matches, nodes, &nodes_t, topic_queue, node_index);
 		topic_queue++;
 		node_index++;
 
 		if (*topic_queue == NULL) {
 			break;
 		}
-		pipe_ids =
-		    collect_clients(pipe_ids, nodes_t, &nodes, topic_queue, node_index);
+		matches = collect_matches(
+		    matches, nodes_t, &nodes, topic_queue, node_index);
 		topic_queue++;
 		node_index++;
 	}
 
-	ret = iterate_client(pipe_ids);
+	ret = iterate_client(matches, false);
 
 	nni_rwlock_unlock(&(db->rwlock));
 	topic_queue_free(for_free);
 	cvector_free(nodes);
 	cvector_free(nodes_t);
-	cvector_free(pipe_ids);
+	cvector_free(matches);
 
 	return ret;
 }
@@ -1436,50 +1444,10 @@ mem_free:
 	return ret;
 }
 
-// TODO only use one of vector
-static uint32_t *
-iterate_shared_client(uint32_t **v)
-{
-	cvector(uint32_t) ids = NULL;
-
-	if (v) {
-		for (size_t i = 0; i < cvector_size(v); ++i) {
-			// Dispatch strategy.
-#ifdef RANDOM
-			int index = rand();
-#elif defined(ROUND_ROBIN)
-			size_t index = acnt;
-#endif
-			// Get one pipe id from pipe id vector.
-			// This vector is from a node.
-			size_t j = index % cvector_size(v[i]);
-
-			index = 0;
-			// Deduplicate id.
-			if (false ==
-			    binary_search_uint32(
-			        ids, 0, &index, v[i][j], ids_cmp)) {
-				if (cvector_empty(ids) ||
-				    (size_t) index == cvector_size(ids)) {
-					cvector_push_back(ids, v[i][j]);
-				} else {
-					cvector_insert(ids, index, v[i][j]);
-				}
-			}
-		}
-		acnt++;
-		if (acnt == ULLONG_MAX) {
-			acnt = 0;
-		}
-	}
-
-	return ids;
-}
-
 uint32_t *
 dbtree_find_shared_clients(dbtree *db, char *topic)
 {
-	cvector(uint32_t *) ids        = NULL;
+	cvector(dbtree_node *) matches = NULL;
 	cvector(dbtree_node *) nodes_p = NULL;
 	cvector(dbtree_node *) nodes_q = NULL;
 	bool   equal                   = false;
@@ -1520,26 +1488,26 @@ dbtree_find_shared_clients(dbtree *db, char *topic)
 
 	while (*topic_queue && (!cvector_empty(nodes_p))) {
 
-		ids = collect_clients(
-		    ids, nodes_p, &nodes_q, topic_queue, node_index);
+		matches = collect_matches(
+		    matches, nodes_p, &nodes_q, topic_queue, node_index);
 		topic_queue++;
 		node_index++;
 
 		if (*topic_queue == NULL) {
 			break;
 		}
-		ids = collect_clients(
-		    ids, nodes_q, &nodes_p, topic_queue, node_index);
+		matches = collect_matches(
+		    matches, nodes_q, &nodes_p, topic_queue, node_index);
 		topic_queue++;
 		node_index++;
 	}
 
-	uint32_t *ret = iterate_shared_client(ids);
+	uint32_t *ret = iterate_client(matches, true);
 	nni_rwlock_unlock(&(db->rwlock));
 	topic_queue_free(for_free);
 	cvector_free(nodes_p);
 	cvector_free(nodes_q);
-	cvector_free(ids);
+	cvector_free(matches);
 	return ret;
 }
 

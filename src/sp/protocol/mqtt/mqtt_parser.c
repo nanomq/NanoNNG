@@ -481,8 +481,8 @@ conn_param_set_will_property(conn_param *cparam, property *prop)
 	property_data *prop_data;
 	prop_data = property_get_value(prop, WILL_DELAY_INTERVAL);
 	if (prop_data) {
-		// set expiried timestamp
-		cparam->will_delay_interval = nng_clock() + prop_data->p_value.u32 * 1000;
+		// The delay starts when the network connection ends.
+		cparam->will_delay_seconds = prop_data->p_value.u32;
 	}
 	prop_data = property_get_value(prop, PAYLOAD_FORMAT_INDICATOR);
 	if (prop_data) {
@@ -832,6 +832,9 @@ conn_param_init(conn_param *cparam)
 	cparam->pro_name.body   = NULL;
 	cparam->clientid.len    = 0;
 	cparam->clientid.body   = NULL;
+	cparam->will_flag       = 0;
+	cparam->will_qos        = 0;
+	cparam->will_retain     = 0;
 	cparam->will_topic.body = NULL;
 	cparam->will_topic.len  = 0;
 	cparam->will_msg.body   = NULL;
@@ -861,6 +864,7 @@ conn_param_init(conn_param *cparam)
 
 	// MQTT_v5 Will property ralation
 	cparam->will_delay_interval      = 0;
+	cparam->will_delay_seconds       = 0;
 	cparam->payload_format_indicator = 0;
 	cparam->msg_expiry_interval      = 0;
 	cparam->content_type             = NULL;

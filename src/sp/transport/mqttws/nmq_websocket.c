@@ -930,6 +930,19 @@ wstran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 	nni_aio_finish_error(aio, rv);
 }
 
+// Both live and cached deliveries match listener-local subscription filters.
+// Keep the full broker topic in the message for storage and retransmission.
+static inline size_t
+wstran_mount_prefix_len(const ws_pipe *p, const char *topic, size_t len)
+{
+	const char *mp = p->mount_point;
+	size_t      n  = mp == NULL ? 0 : strlen(mp);
+
+	return n != 0 && len > n && topic[n] == '/' && memcmp(topic, mp, n) == 0
+	    ? n + 1
+	    : 0;
+}
+
 static inline void
 wstran_pipe_send_start_v4(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 {
@@ -959,18 +972,10 @@ wstran_pipe_send_start_v4(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 	qos_pac = nni_msg_get_pub_qos(msg);
 	NNI_GET16(body, tlen);
 
-	const char *mp        = p->mount_point;
-	size_t      mp_len    = (mp != NULL) ? strlen(mp) : 0;
-	size_t      strip_len = 0;
-	char       *eff_topic = (char *) (body + 2);
-	size_t      eff_tlen  = tlen;
-
-	if (mp_len > 0 && tlen > mp_len && body[2 + mp_len] == '/' &&
-	    strncmp((char *) (body + 2), mp, mp_len) == 0) {
-		strip_len = mp_len + 1;
-		eff_topic = (char *) (body + 2 + strip_len);
-		eff_tlen  = tlen - strip_len;
-	}
+	char  *topic     = (char *) (body + 2);
+	size_t strip_len = wstran_mount_prefix_len(p, topic, tlen);
+	char  *eff_topic = topic + strip_len;
+	size_t eff_tlen  = tlen - strip_len;
 
 	subinfo *info, *tinfo = NULL;
 	nni_msg_alloc(&smsg, 0);
@@ -1172,18 +1177,10 @@ wstran_pipe_send_start_v5(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 	NNI_GET16(body, tlen);
 
 	// === 1. MountPoint topic strip ===
-	const char *mp        = p->mount_point;
-	size_t      mp_len    = (mp != NULL) ? strlen(mp) : 0;
-	size_t      strip_len = 0;
-	char       *eff_topic = (char *) (body + 2);
-	size_t      eff_tlen  = tlen;
-
-	if (mp_len > 0 && tlen > mp_len && body[2 + mp_len] == '/' &&
-	    strncmp((char *) (body + 2), mp, mp_len) == 0) {
-		strip_len = mp_len + 1;
-		eff_topic = (char *) (body + 2 + strip_len);
-		eff_tlen  = tlen - strip_len;
-	}
+	char  *topic     = (char *) (body + 2);
+	size_t strip_len = wstran_mount_prefix_len(p, topic, tlen);
+	char  *eff_topic = topic + strip_len;
+	size_t eff_tlen  = tlen - strip_len;
 
 	uint32_t total_len = mlen + hlen;
 	if (total_len > p->ws_param->max_packet_size) {
@@ -1478,6 +1475,10 @@ wstran_pipe_send(void *arg, nni_aio *aio)
 		if (nni_msg_get_type(msg) == CMD_PUBLISH) {
 			qos_pac = nni_msg_get_pub_qos(msg);
 			pld_pac = nni_msg_get_pub_topic(msg, &tlen_pac);
+			size_t strip_len =
+			    wstran_mount_prefix_len(p, pld_pac, tlen_pac);
+			pld_pac += strip_len;
+			tlen_pac -= (uint16_t) strip_len;
 		} else {
 			log_warn("Invalid msg type to a cached session");
 			nni_msg_free(msg);

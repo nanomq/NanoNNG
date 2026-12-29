@@ -125,7 +125,19 @@ create_main_table(sqlite3 *db)
 	             " qos  TINYINT NOT NULL , "
 	             " m_id INTEGER NOT NULL , "
 	             " ts DATETIME DEFAULT CURRENT_TIMESTAMP "
-	             " )";
+	             " );"
+	             "CREATE INDEX IF NOT EXISTS idx_main_pipe ON " table_main " (p_id, packet_id);"
+	             "CREATE INDEX IF NOT EXISTS idx_main_msg ON " table_main " (m_id);"
+	             // Retire the session in one statement. Other subscribers
+	             // may still reference the same serialized PUBLISH.
+	             "CREATE TEMP TRIGGER IF NOT EXISTS expire_session "
+	             "AFTER DELETE ON " table_pipe_client " BEGIN "
+	             "DELETE FROM " table_msg " WHERE id IN "
+	             "(SELECT m_id FROM " table_main " WHERE p_id = OLD.id) "
+	             "AND NOT EXISTS (SELECT 1 FROM " table_main
+	             " WHERE m_id = " table_msg ".id AND p_id <> OLD.id);"
+	             "DELETE FROM " table_main " WHERE p_id = OLD.id;"
+	             "END;";
 
 	return sqlite3_exec(db, sql, 0, 0, 0);
 }
