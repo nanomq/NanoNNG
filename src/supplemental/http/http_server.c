@@ -91,11 +91,11 @@ static nni_reap_list http_sc_reap_list = {
 	.rl_func   = http_sc_reap,
 };
 
-static void http_server_fini(nni_http_server *);
+static void http_server_fini(void *);
 
 static nni_reap_list http_server_reap_list = {
 	.rl_offset = offsetof(nni_http_server, reap),
-	.rl_func   = (nni_cb) http_server_fini,
+	.rl_func   = http_server_fini,
 };
 
 int
@@ -909,8 +909,9 @@ http_server_acccb(void *arg)
 }
 
 static void
-http_server_fini(nni_http_server *s)
+http_server_fini(void *arg)
 {
+	nni_http_server *s = arg;
 	nni_http_handler *h;
 	http_error *      epage;
 

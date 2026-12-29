@@ -207,27 +207,15 @@ wstran_pipe_qos_send_cb(void *arg)
 	ws_pipe *p     = arg;
 	nni_aio *qsaio = p->qsaio;
 
-	if ((rv = nni_aio_result(qsaio)) != 0) {
-		nni_msg *msg;
+	rv = nni_aio_result(qsaio);
+	if (rv != 0) {
 		log_warn(" send aio error %s", nng_strerror(rv));
-		nni_mtx_lock(&p->mtx);
-		p->qsaio_cmd = 0;
-		if ((msg = nni_aio_get_msg(p->qsaio)) != NULL) {
-			nni_msg_free(msg);
-			nni_aio_set_msg(p->qsaio, NULL);
-		}
-		nni_mtx_unlock(&p->mtx);
-		// qsaio only ever carries broker-generated QoS ACKs, never a user
-		// send.  Finishing p->user_txaio here (unlocked) raced the locked
-		// finish in wstran_pipe_send_cb and double-dispatched the same
-		// aio's completion task -> nni_list_append panic / stuck task_busy.
-		return;
 	}
 
 	nni_mtx_lock(&p->mtx);
 	// The ack ends an inbound QoS 1/2 flow: give its quota back. Use the
 	// type recorded at send time, as the stream has already freed the msg.
-	if (p->ws_param != NULL &&
+	if (rv == 0 && p->ws_param != NULL &&
 	    p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
 	    (p->qsaio_cmd == CMD_PUBACK || p->qsaio_cmd == CMD_PUBCOMP) &&
 	    p->qrecv_quota < NANO_MAX_QOS_PACKET) {
@@ -239,8 +227,18 @@ wstran_pipe_qos_send_cb(void *arg)
 		nni_msg_free(qmsg);
 	}
 
-	if (nni_lmq_get(&p->rslmq, &qmsg) == 0) {
+	if (rv == 0 && nni_lmq_get(&p->rslmq, &qmsg) == 0) {
 		wstran_pipe_qos_send(p, qmsg);
+	} else if (p->txaio_cmd == CMD_DISCONNECT && p->user_txaio != NULL) {
+		// Only a deferred DISCONNECT belongs to this callback. Its
+		// message is still on the user AIO, and txaio has not started.
+		if (rv == 0) {
+			wstran_pipe_send_start(p);
+		} else {
+			nni_aio *aio = p->user_txaio;
+			p->user_txaio = NULL;
+			nni_aio_finish_error(aio, rv);
+		}
 	}
 	nni_mtx_unlock(&p->mtx);
 	return;
@@ -250,6 +248,11 @@ wstran_pipe_qos_send_cb(void *arg)
 static void
 wstran_pipe_submit_ack(ws_pipe *p, nni_msg *ack)
 {
+	if (p->txaio_cmd == CMD_DISCONNECT) {
+		// A receive already in flight cannot extend the final ACK batch.
+		nni_msg_free(ack);
+		return;
+	}
 	if (p->qsaio_cmd == 0) {
 		wstran_pipe_qos_send(p, ack);
 		return;
@@ -917,7 +920,9 @@ wstran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 		return;
 	}
 	p->user_txaio = NULL;
-	nni_aio_abort(p->txaio, rv);
+	if (p->txaio_cmd != CMD_DISCONNECT || p->qsaio_cmd == 0) {
+		nni_aio_abort(p->txaio, rv);
+	}
 	nni_mtx_unlock(&p->mtx);
 	// See wstran_pipe_recv_cancel: the send-completion path only finishes
 	// the user tx aio while p->user_txaio still points at it, so finish it
@@ -1125,7 +1130,6 @@ send:
 	nni_aio_set_msg(p->txaio, msg);
 	nni_aio_set_msg(aio, NULL);
 
-	p->txaio_cmd = nni_msg_cmd_type(msg);
 	if (p->txaio_cmd == CMD_CONNACK) {
 		uint8_t *header_ptr = nni_msg_header(msg);
 		if (*(header_ptr + 3) != 0x00) {
@@ -1405,7 +1409,6 @@ send:
 	nni_aio_set_msg(p->txaio, msg);
 	nni_aio_set_msg(aio, NULL);
 
-	p->txaio_cmd = nni_msg_cmd_type(msg);
 	if (p->txaio_cmd == CMD_CONNACK) {
 		uint8_t *header_ptr = nni_msg_header(msg);
 		if (*(header_ptr + 3) != 0x00) {
@@ -1423,16 +1426,10 @@ wstran_pipe_send_start(ws_pipe *p)
 	nng_aio *aio = p->user_txaio;
 	msg          = nni_aio_get_msg(aio);
 
-	if (msg == NULL || p->ws_param == NULL) {
-		// TODO error handler
-		log_error("ERROR: sending NULL msg or pipe is invalid!");
+	if (msg == NULL || p->ws_param == NULL || nni_atomic_get_bool(&p->closed)) {
+		// The protocol reclaims the unsent message on failure.
+		p->user_txaio = NULL;
 		nni_aio_finish_error(aio, NNG_ECANCELED);
-		return;
-	}
-	if (nni_atomic_get_bool(&p->closed)) {
-		log_error("ERROR: sending NULL msg or pipe is closed!");
-		nni_aio_finish_error(aio, NNG_ECANCELED);
-		nni_msg_free(msg);
 		return;
 	}
 	if (p->ws_param->pro_ver == MQTT_PROTOCOL_VERSION_v311 ||
@@ -1471,6 +1468,8 @@ wstran_pipe_send(void *arg, nni_aio *aio)
 		return;
 	}
 	if (nni_atomic_get_bool(&p->npipe->cache)) {
+		// Cache writes use their own AIO. A final wire send can still
+		// own user_txaio while the closed session is being cached.
 		uint16_t   tlen_pac = 0;
 		uint8_t    qos_pac = 0, qos = 0;
 		uint16_t   packetid;
@@ -1484,7 +1483,6 @@ wstran_pipe_send(void *arg, nni_aio *aio)
 			nni_msg_free(msg);
 			nni_mtx_unlock(&p->mtx);
 			nni_aio_set_msg(aio, NULL);
-			p->user_txaio = NULL;
 			nni_aio_finish(aio, 0, 0);
 			return;
 		}
@@ -1509,7 +1507,6 @@ wstran_pipe_send(void *arg, nni_aio *aio)
 			nni_msg_free(msg);
 			nni_mtx_unlock(&p->mtx);
 			nni_aio_set_msg(aio, NULL);
-			p->user_txaio = NULL;
 			nni_aio_finish(aio, 0, 0);
 			return;
 		}
@@ -1547,7 +1544,12 @@ wstran_pipe_send(void *arg, nni_aio *aio)
 		return;
 	}
 	p->user_txaio = aio;
-	wstran_pipe_send_start(p);
+	p->txaio_cmd  = nni_msg_cmd_type(msg);
+	// qsaio has its own queue. Drain the ACKs already accepted before
+	// handing the last MQTT packet to the WebSocket stream.
+	if (p->txaio_cmd != CMD_DISCONNECT || p->qsaio_cmd == 0) {
+		wstran_pipe_send_start(p);
+	}
 
 	nni_mtx_unlock(&p->mtx);
 }
