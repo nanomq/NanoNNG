@@ -99,19 +99,33 @@ static struct {
 	    .upper = "wss6",
 	    .lower = "tls+tcp6",
 	},
+#if defined(NNG_TRANSPORT_IPC) && defined(NNG_PLATFORM_POSIX)
+	{
+	    .upper = "http+uds",
+	    .lower = "ipc",
+	},
+#endif
 	{
 	    .upper = NULL,
 	    .lower = NULL,
 	},
 };
 
-const char *
-nni_http_stream_scheme(const char *upper)
+int
+nni_http_stream_url(nni_url *stream, const nni_url *url)
 {
 	for (int i = 0; http_schemes[i].upper != NULL; i++) {
-		if (strcmp(http_schemes[i].upper, upper) == 0) {
-			return (http_schemes[i].lower);
+		const char *scheme = http_schemes[i].lower;
+		if (strcmp(http_schemes[i].upper, url->u_scheme) != 0) {
+			continue;
 		}
+		if ((strcmp(scheme, "ipc") == 0) &&
+		    !nni_url_uds_path_valid(url->u_path)) {
+			return (NNG_EADDRINVAL);
+		}
+		*stream          = *url;
+		stream->u_scheme = (char *) scheme;
+		return (0);
 	}
-	return (NULL);
+	return (NNG_EADDRINVAL);
 }

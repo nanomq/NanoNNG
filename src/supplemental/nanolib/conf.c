@@ -8,6 +8,7 @@
 
 #include "nng/supplemental/nanolib/conf.h"
 #include "core/nng_impl.h"
+#include "conf_uds.h"
 #include "nng/nng.h"
 #include "nng/supplemental/nanolib/cJSON.h"
 #include "nng/supplemental/nanolib/cvector.h"
@@ -991,12 +992,63 @@ conf_rule_init(conf_rule *rule_en)
 }
 #endif
 
+char *
+nni_conf_uds_url(const char *raw, nni_uds_endpoint kind)
+{
+	const char *prefix = kind == NNI_UDS_MQTT ? BROKER_NMQ_UDS_URL_PREFIX "://" :
+	    kind == NNI_UDS_EXCHANGE ? "ipc://" : "http+uds://";
+	const char *path   = raw;
+	char       *url;
+
+	if (path == NULL) {
+		return NULL;
+	}
+	if (strncmp(path, prefix, strlen(prefix)) == 0) {
+		path += strlen(prefix);
+	} else if (strncmp(path, "uds://", 6) == 0 ||
+	    strncmp(path, "ipc://", 6) == 0) {
+		path += 6;
+	} else if (strncmp(path, "unix://", 7) == 0) {
+		path += 7;
+	}
+
+	if (!nni_url_uds_path_valid(path)) {
+		return NULL;
+	}
+	if (kind == NNI_UDS_HTTP) {
+		return nng_strdup(path);
+	}
+	return nni_asprintf(&url, "%s%s", prefix, path) == 0 ? url : NULL;
+}
+
+void
+nni_conf_uds_clear(conf *config)
+{
+	nng_strfree(config->uds_url);
+	config->uds_url         = NULL;
+	config->uds_enable      = false;
+	config->uds_permissions = CONF_UDS_DEFAULT_PERMISSIONS;
+
+	conf_uds_list *list = &config->uds_list;
+	for (size_t i = 0; i < list->count; i++) {
+		conf_uds *node = list->nodes[i];
+		nng_strfree(node->uds_url);
+		NNI_FREE_STRUCT(node);
+	}
+	cvector_free(list->nodes);
+	list->nodes = NULL;
+	list->count = 0;
+}
+
 void
 conf_http_server_init(conf_http_server *http, uint16_t port)
 {
 	http->enable              = false;
 	http->port                = port;
 	http->ip_addr             = NULL;
+	http->uds_url             = NULL;
+	http->uds_permissions     = CONF_UDS_DEFAULT_PERMISSIONS;
+	http->uds_invalid         = false;
 	http->parallel            = 32;
 	http->max_body			  = 1024 * 1024;
 	http->username            = NULL;
@@ -1018,6 +1070,8 @@ conf_http_server_init(conf_http_server *http, uint16_t port)
 void
 conf_http_server_destroy(conf_http_server *http)
 {
+	nng_strfree(http->uds_url);
+	http->uds_url = NULL;
 	if (http->ip_addr) {
 		nng_strfree(http->ip_addr);
 		http->ip_addr = NULL;
@@ -1058,6 +1112,12 @@ conf_init(conf *nanomq_conf)
 	nanomq_conf->exchange_ipc_url = NULL;
 	nanomq_conf->cmd_ipc_url      = NULL;
 	nanomq_conf->url              = NULL;
+	nanomq_conf->uds_url         = NULL;
+	nanomq_conf->uds_enable      = false;
+	nanomq_conf->uds_invalid     = false;
+	nanomq_conf->uds_permissions = CONF_UDS_DEFAULT_PERMISSIONS;
+	nanomq_conf->uds_list.count  = 0;
+	nanomq_conf->uds_list.nodes  = NULL;
 	nanomq_conf->conf_file        = NULL;
 #if defined(SUPP_LICENSE_DK) || defined(SUPP_LICENSE_STD)
 	nanomq_conf->license_path     = NULL;
@@ -1124,6 +1184,7 @@ conf_init(conf *nanomq_conf)
 
 	nanomq_conf->web_hook.enable         = false;
 	nanomq_conf->web_hook.url            = NULL;
+	nanomq_conf->web_hook.uds_url        = NULL;
 	nanomq_conf->web_hook.encode_payload = plain;
 	nanomq_conf->web_hook.pool_size      = 32;
 	nanomq_conf->web_hook.headers        = NULL;
@@ -1338,7 +1399,10 @@ static void
 print_webhook_conf(conf_web_hook *webhook)
 {
 	if (webhook->enable) {
-		log_info("webhook url:       %s", webhook->url);
+		log_info("webhook url:       %s", webhook->url ? webhook->url : "/");
+		if (webhook->uds_url) {
+			log_info("webhook uds_url:   %s", webhook->uds_url);
+		}
 		log_info("webhook_hearders:");
 		for (size_t i = 0; i < webhook->header_count; i++) {
 			conf_http_header *header = webhook->headers[i];
@@ -1561,6 +1625,17 @@ print_conf(conf *nanomq_conf)
 	if (nanomq_conf->enable) {
 		log_info("tcp url:                  %s ", nanomq_conf->url);
 	}
+	if (nanomq_conf->uds_enable && nanomq_conf->uds_url) {
+		log_info("uds url:                  %s (0%o)",
+		    nanomq_conf->uds_url, nanomq_conf->uds_permissions);
+	}
+	for (size_t i = 0; i < nanomq_conf->uds_list.count; i++) {
+		conf_uds *node = nanomq_conf->uds_list.nodes[i];
+		if (node->enable && node->uds_url) {
+			log_info("uds url[%zu]:              %s (0%o)", i,
+			    node->uds_url, node->permissions);
+		}
+	}
 	if (nanomq_conf->websocket.enable && nanomq_conf->websocket.url) {
 		log_info("websocket url:            %s",
 		    nanomq_conf->websocket.url);
@@ -1612,8 +1687,13 @@ print_conf(conf *nanomq_conf)
 
 	if (nanomq_conf->http_server.enable) {
 		conf_http_server hs = nanomq_conf->http_server;
-		log_info("http server port:         %d", hs.port);
-		log_info("http server url:          %s", hs.ip_addr);
+		if (hs.uds_url) {
+			log_info("http server uds_url:      %s (0%o)", hs.uds_url,
+			    hs.uds_permissions);
+		} else {
+			log_info("http server port:         %d", hs.port);
+			log_info("http server url:          %s", hs.ip_addr);
+		}
 		log_info("http server limit_conn:   %u", hs.parallel);
 		log_info("http server max body:     %ld", hs.max_body);
 		log_info("http server username:     %s", hs.username);
@@ -4517,6 +4597,7 @@ static void
 conf_web_hook_destroy(conf_web_hook *web_hook)
 {
 	free(web_hook->url);
+	nng_strfree(web_hook->uds_url);
 
 	if (web_hook->header_count > 0 && web_hook->headers != NULL) {
 		for (size_t i = 0; i < web_hook->header_count; i++) {
@@ -5228,6 +5309,7 @@ conf_fini(conf *nanomq_conf)
 	conf_stream_plugin_free(nanomq_conf);
 #endif
 	conf_tcplist_destroy(&nanomq_conf->tcp_list);
+	nni_conf_uds_clear(nanomq_conf);
 	conf_tlslist_destroy(&nanomq_conf->tls_list);
 
 	if (nanomq_conf->ext_qos_db) {

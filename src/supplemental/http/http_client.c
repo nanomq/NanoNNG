@@ -167,17 +167,12 @@ nni_http_client_init(nni_http_client **cp, const nni_url *url)
 	int              rv;
 	nni_http_client *c;
 	nng_url          my_url;
-	const char *     scheme;
 
-	if ((scheme = nni_http_stream_scheme(url->u_scheme)) == NULL) {
-		return (NNG_EADDRINVAL);
+	if ((rv = nni_http_stream_url(&my_url, url)) != 0) {
+		return (rv);
 	}
-	// Rewrite URLs to either TLS or TCP.
-	memcpy(&my_url, url, sizeof(my_url));
-	my_url.u_scheme = (char *) scheme;
-
-	if (strlen(url->u_hostname) == 0) {
-		// We require a valid hostname.
+	if ((strcmp(my_url.u_scheme, "ipc") != 0) &&
+	    ((url->u_hostname == NULL) || (url->u_hostname[0] == '\0'))) {
 		return (NNG_EADDRINVAL);
 	}
 

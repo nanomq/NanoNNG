@@ -20,7 +20,7 @@ nng_http_client_alloc - allocate HTTP client
 #include <nng/nng.h>
 #include <nng/supplemental/http/http.h>
 
-int nng_http_client_alloc(nng_http_client *clientp, const nng_url *url);
+int nng_http_client_alloc(nng_http_client **clientp, const nng_url *url);
 ----
 
 == DESCRIPTION
@@ -28,6 +28,10 @@ int nng_http_client_alloc(nng_http_client *clientp, const nng_url *url);
 The `nng_http_client_alloc()` allocates an HTTP client suitable for
 connecting to the server identified by _url_ and stores a pointer to
 it in the location referenced by _clientp_.
+
+For an `http+uds` URL, _url_ identifies the Unix socket.
+The request URI and Host header come from the request object.
+See xref:nng_uds.7.adoc[nng_uds(7)].
 
 == RETURN VALUES
 

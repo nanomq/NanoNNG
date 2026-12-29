@@ -240,6 +240,12 @@ test_conf_init(void)
 
 	// Verify default values are set
 	NUTS_TRUE(nmq_conf->enable == true);
+	NUTS_TRUE(!nmq_conf->uds_enable && !nmq_conf->uds_invalid);
+	NUTS_TRUE(nmq_conf->uds_url == NULL && nmq_conf->uds_list.count == 0);
+	NUTS_TRUE(nmq_conf->uds_permissions == 0600);
+	NUTS_TRUE(nmq_conf->http_server.uds_url == NULL);
+	NUTS_TRUE(nmq_conf->http_server.uds_permissions == 0600);
+	NUTS_TRUE(nmq_conf->web_hook.uds_url == NULL);
 	NUTS_TRUE(nmq_conf->parallel > 0);
 	NUTS_TRUE(nmq_conf->property_size > 0);
 
@@ -289,10 +295,166 @@ test_get_time_days(void)
 	// If not supported, should fail gracefully
 }
 
+#if defined(NNG_PLATFORM_POSIX) && !defined(__ZEPHYR__)
+#include <unistd.h>
+#endif
+#if defined(NNG_PLATFORM_POSIX) && !defined(__ZEPHYR__)
+// Exercise the HOCON parser, including quoted octal vs numeric permissions.
+static conf *
+parse_uds_config(const char *text)
+{
+	char path[] = "nmq-uds-XXXXXX";
+	int  fd     = mkstemp(path);
+	NUTS_ASSERT(fd >= 0);
+	NUTS_ASSERT(write(fd, text, strlen(text)) == (ssize_t) strlen(text));
+	NUTS_ASSERT(close(fd) == 0);
+
+	conf *cfg = get_test_conf(path);
+	NUTS_ASSERT(cfg != NULL);
+	conf_parse_ver2(cfg, false);
+	NUTS_ASSERT(unlink(path) == 0);
+	NUTS_ASSERT(cfg->ext_qos_db != NULL); // parse reached the listener section
+	return cfg;
+}
+
+static void
+test_conf_uds_listeners(void)
+{
+	conf *cfg = parse_uds_config(
+	    "listeners.tcp.enable = false\n"
+	    "listeners.uds.uds_url = \"/tmp/mqtt.sock\"\n"
+	    "listeners.uds.first.uds_url = \"unix:///tmp/one.sock\"\n"
+	    "listeners.uds.first.permissions = \"0660\"\n"
+	    "listeners.uds.off.enable = false\n"
+	    "http_server.uds_url = \"http+uds:///tmp/rest.sock\"\n"
+	    "http_server.permissions = 416\n"
+	    "webhook.url = \"http://localhost/events\"\n"
+	    "webhook.uds_url = \"ipc:///tmp/hook.sock\"\n");
+	NUTS_TRUE(!cfg->enable && cfg->url == NULL && cfg->tcp_list.count == 0);
+	NUTS_TRUE(!cfg->uds_invalid && cfg->uds_enable);
+	NUTS_ASSERT(cfg->uds_url != NULL);
+	NUTS_MATCH(cfg->uds_url, "nmq-uds:///tmp/mqtt.sock");
+	NUTS_TRUE(cfg->uds_permissions == 0600);
+	NUTS_ASSERT(cfg->uds_list.count == 2);
+	// HOCON merges dotted keys, so object order is not significant.
+	NUTS_ASSERT(cfg->uds_list.nodes[0]->enable !=
+	    cfg->uds_list.nodes[1]->enable);
+	conf_uds *first = cfg->uds_list.nodes[cfg->uds_list.nodes[0]->enable ? 0 : 1];
+	NUTS_TRUE(first->enable && first->permissions == 0660);
+	NUTS_ASSERT(first->uds_url != NULL);
+	NUTS_MATCH(first->uds_url, "nmq-uds:///tmp/one.sock");
+
+	NUTS_TRUE(cfg->http_server.enable && !cfg->http_server.uds_invalid);
+	NUTS_ASSERT(cfg->http_server.uds_url != NULL);
+	NUTS_MATCH(cfg->http_server.uds_url, "/tmp/rest.sock");
+	NUTS_TRUE(cfg->http_server.uds_permissions == 0640);
+	NUTS_TRUE(cfg->web_hook.enable);
+	NUTS_ASSERT(cfg->web_hook.uds_url != NULL && cfg->web_hook.url != NULL);
+	NUTS_MATCH(cfg->web_hook.uds_url, "/tmp/hook.sock");
+	NUTS_MATCH(cfg->web_hook.url, "http://localhost/events");
+	conf_fini(cfg);
+}
+
+#ifdef SUPP_PARQUET
+static void
+test_conf_exchange_uds(void)
+{
+	const char *endpoints[] = {
+		"exchange_client.raw.uds_url = \"/tmp/query.sock\"\n"
+		"exchange_client.raw.permissions = \"0660\"\n",
+		"exchange_client.raw.exchange_url = \"ipc:///tmp/query.sock\"\n",
+		"exchange_client.raw.uds_url = \"http+uds:///tmp/query.sock\"\n",
+	};
+	for (size_t i = 0; i < sizeof(endpoints) / sizeof(endpoints[0]); ++i) {
+		char text[512];
+		snprintf(text, sizeof(text),
+		    "%sexchange_client.raw.exchange {\n"
+		    " name = \"signal\"\n topic = \"raw/sample\"\n"
+		    " ringbus { name = \"rawbus\", cap = 8, fullOp = 2 }\n}\n",
+		    endpoints[i]);
+		conf *cfg = parse_uds_config(text);
+		NUTS_ASSERT(cfg->exchange.count == 1);
+		conf_exchange_node *node = cfg->exchange.nodes[0];
+		if (i == 2) {
+			NUTS_TRUE(cfg->uds_invalid && node->exchange_url == NULL);
+		} else {
+			NUTS_TRUE(!cfg->uds_invalid);
+			NUTS_ASSERT(node->exchange_url != NULL);
+			NUTS_MATCH(node->exchange_url, "ipc:///tmp/query.sock");
+			NUTS_TRUE(node->uds_permissions == (i == 0 ? 0660 : -1));
+		}
+		conf_fini(cfg);
+	}
+}
+#endif
+
+static void
+test_conf_uds_disabled(void)
+{
+	conf *cfg = parse_uds_config(
+	    "listeners.uds.enable = false\n"
+	    "listeners.tcp.primary.bind = \"127.0.0.1:1883\"\n"
+	    "listeners.tcp.other.bind = \"127.0.0.1:1884\"\n"
+	    "listeners.tcp.other.enable = false\n"
+	    "http_server.enable = false\n"
+	    "http_server.uds_url = \"/tmp/rest.sock\"\n"
+	    "http_server.permissions = \"0000\"\n");
+	NUTS_TRUE(!cfg->uds_invalid && !cfg->uds_enable);
+	NUTS_TRUE(cfg->enable);
+	NUTS_ASSERT(cfg->tcp_list.count == 2);
+	NUTS_ASSERT(cfg->tcp_list.nodes[0]->enable !=
+	    cfg->tcp_list.nodes[1]->enable);
+	conf_tcp *active = cfg->tcp_list.nodes[cfg->tcp_list.nodes[0]->enable ? 0 : 1];
+	NUTS_MATCH(active->url, "nmq-tcp://127.0.0.1:1883");
+	NUTS_TRUE(!cfg->http_server.enable && !cfg->http_server.uds_invalid);
+	NUTS_TRUE(cfg->http_server.uds_permissions == 0);
+	conf_fini(cfg);
+}
+
+static void
+test_conf_uds_invalid(void)
+{
+	const char *invalid[] = {
+		"listeners.uds.uds_url = \"nmq-uds://relative\"\n",
+		"listeners.uds.one.uds_url = \"/tmp/path?query\"\n",
+		"listeners.uds.uds_url = \"/tmp/mqtt.sock\"\n"
+		"listeners.uds.permissions = \"0688\"\n",
+		"listeners.uds.uds_url = \"/tmp/mqtt.sock\"\n"
+		"listeners.uds.permissions = 512\n",
+		"webhook.url = \"http://localhost/events\"\n"
+		"webhook.uds_url = \"\"\n",
+	};
+	for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		NUTS_CASE(invalid[i]);
+		conf *cfg = parse_uds_config(invalid[i]);
+		NUTS_TRUE(cfg->uds_invalid);
+		NUTS_TRUE(!cfg->web_hook.enable);
+		conf_fini(cfg);
+	}
+
+	// A bad REST endpoint must never activate the default TCP HTTP server.
+	conf *cfg = parse_uds_config(
+	    "listeners.uds.uds_url = \"nmq-uds:///tmp/mqtt.sock\"\n"
+	    "http_server.port = 8081\n"
+	    "http_server.uds_url = \"http+uds://\"\n");
+	NUTS_TRUE(cfg->uds_enable && !cfg->enable && !cfg->uds_invalid);
+	NUTS_TRUE(!cfg->http_server.enable && cfg->http_server.uds_invalid);
+	conf_fini(cfg);
+}
+#endif
+
 NUTS_TESTS = {
    {"get size", test_get_size},
    {"get time", test_get_time},
    {"conf parse v2", test_conf_parse_ver2},
+#if defined(NNG_PLATFORM_POSIX) && !defined(__ZEPHYR__)
+   {"UDS listeners", test_conf_uds_listeners},
+#ifdef SUPP_PARQUET
+   {"Exchange UDS", test_conf_exchange_uds},
+#endif
+   {"UDS disabled", test_conf_uds_disabled},
+   {"UDS invalid endpoints", test_conf_uds_invalid},
+#endif
    {"conf parse", test_conf_parse},
    {"get size edge cases", test_get_size_edge_cases},
    {"get size null params", test_get_size_null_params},
