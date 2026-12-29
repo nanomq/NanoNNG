@@ -1174,50 +1174,44 @@ nano_msg_set_dup(nng_msg *msg)
  * @brief compose a MQTT V5 DISCONNECT msg from server side
  *        ref & rstr is not effective yet
  * 
- * @param msgp msg pointer
  * @param code reason code
  * @param rstr reason string
  * @param ref  server reference
  * @param prop user property
- * @return nng_msg*
+ * @return the DISCONNECT message, or NULL on allocation failure
  */
 nng_msg *
-nano_dismsg_composer(reason_code code, char* rstr, uint8_t *ref, property *prop)
+nano_dismsg_composer(reason_code code, char *rstr, uint8_t *ref, property *prop)
 {
+	const uint8_t header[] = { CMD_DISCONNECT, 2 };
+	nni_msg      *msg;
+	uint8_t      *body;
+
 	NNI_ARG_UNUSED(rstr);
 	NNI_ARG_UNUSED(ref);
 	NNI_ARG_UNUSED(prop);
-	uint8_t  buf[5] = { 0x00 };
-	nni_msg *msg;
 
-	nni_msg_alloc(&msg, 0);
-
-	switch (code)
-	{
-	case PROTOCOL_ERROR:
-		buf[0] = (uint8_t)PROTOCOL_ERROR;
-		nng_msg_append(msg, buf, 1);
-		break;
-	case MALFORMED_PACKET:
-		buf[0] = (uint8_t)MALFORMED_PACKET;
-		nng_msg_append(msg, buf, 1);
-		break;
-	case NOT_AUTHORIZED:
-	case BANNED:
-		buf[0] = (uint8_t)NOT_AUTHORIZED;
-		nng_msg_append(msg, buf, 1);
-		break;
-	default:
-		buf[0] = (uint8_t)UNSPECIFIED_ERROR;
-		nng_msg_append(msg, buf, 1);
-		break;
+	if (nni_msg_alloc(&msg, 2) != 0) {
+		return NULL;
 	}
 
-	nng_msg_append(msg, buf+1, 1);
-	buf[0] = CMD_DISCONNECT;
-	buf[1] = 2;
-	nng_msg_header_append(msg, buf, 2);
-	nng_msg_set_cmd_type(msg, CMD_DISCONNECT);
+	body = nni_msg_body(msg);
+	switch (code) {
+	case PROTOCOL_ERROR:
+	case MALFORMED_PACKET:
+	case NOT_AUTHORIZED:
+		body[0] = (uint8_t) code;
+		break;
+	case BANNED:
+		body[0] = NOT_AUTHORIZED;
+		break;
+	default:
+		body[0] = UNSPECIFIED_ERROR;
+		break;
+	}
+	body[1] = 0; // Property Length
+	nni_msg_header_append(msg, header, sizeof(header));
+	nni_msg_set_cmd_type(msg, CMD_DISCONNECT);
 	return msg;
 }
 
@@ -1672,7 +1666,8 @@ nmq_parse_filters(nng_msg *msg, uint8_t ver, enum filter_action action,
 				}
 				break;
 			case SUBSCRIPTION_IDENTIFIER:
-				if (!subscribe) {
+				// A nonzero value means we already read the one allowed ID.
+				if (!subscribe || parsed_subid != 0) {
 					return -2;
 				}
 				if (read_variable_integer(&buf, &parsed_subid) !=

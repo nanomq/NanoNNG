@@ -114,6 +114,20 @@ test_valid_subscriptions_and_updates(void)
 			NUTS_ASSERT(info != NULL);
 			NUTS_TRUE(info->subid == 268435455);
 			nng_msg_free(msg);
+
+			// The same ID twice is invalid even with a User Property between.
+			const uint8_t duplicate[] = { SUBSCRIPTION_IDENTIFIER, 1,
+				USER_PROPERTY, 0, 1, 'k', 0, 1, 'v',
+				SUBSCRIPTION_IDENTIFIER, 1 };
+			msg = payload_message(ver, duplicate, sizeof(duplicate),
+			    update, sizeof(update));
+			queue = NULL;
+			NUTS_TRUE(nmq_subinfo_decode(msg, &list, ver) == -2);
+			NUTS_ASSERT(find_topic(&list, "keep") == info);
+			NUTS_TRUE(info->subid == 268435455);
+			NUTS_TRUE(nmq_subtopic_decode(msg, ver, &queue) == -2);
+			NUTS_NULL(queue);
+			nng_msg_free(msg);
 		}
 		nni_mqtt_subinfo_clear(&list);
 	}

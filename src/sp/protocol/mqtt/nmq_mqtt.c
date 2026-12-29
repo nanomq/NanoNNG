@@ -86,6 +86,7 @@ struct nano_pipe {
 	uint16_t 	ka_refresh; // ka_refresh count how many times the keepalive
 	                     	// timer has been triggered
 	bool          busy;
+	bool          disconnect_pending; // final reply queued or being sent
 	bool          event; // indicates if exposure disconnect event is valid
 	bool          connacked; // indicates if broker has replied CONNACK
 	bool          admitted; // session installed under the broker lock
@@ -112,64 +113,6 @@ nano_nni_lmq_flush(nni_lmq *lmq, bool cp)
 			conn_param_free(nni_msg_get_conn_param(msg));
 		nni_msg_free(msg);
 	}
-}
-
-
-// only use for sending lmq
-static int
-nano_nni_lmq_resize(nni_lmq *lmq, size_t cap)
-{
-	nng_msg  *msg;
-	nng_msg **newq;
-	size_t    alloc;
-	size_t    len;
-
-	alloc = 2;
-	while (alloc < cap) {
-		alloc *= 2;
-	}
-
-	newq = nni_alloc(sizeof(nng_msg *) * alloc);
-	if (newq == NULL) {
-		return (NNG_ENOMEM);
-	}
-
-	len = 0;
-	while ((len < cap) && (nni_lmq_get(lmq, &msg) == 0)) {
-		newq[len++] = msg;
-	}
-
-	// Flush anything left over.
-	nano_nni_lmq_flush(lmq, false);
-
-	nni_free(lmq->lmq_msgs, lmq->lmq_alloc * sizeof(nng_msg *));
-	lmq->lmq_msgs  = newq;
-	lmq->lmq_cap   = cap;
-	lmq->lmq_alloc = alloc;
-	lmq->lmq_mask  = alloc - 1;
-	lmq->lmq_len   = len;
-	lmq->lmq_put   = len;
-	lmq->lmq_get   = 0;
-
-	return (0);
-}
-
-void
-nano_nni_lmq_fini(nni_lmq *lmq)
-{
-	if (lmq == NULL) {
-		return;
-	}
-
-	/* Free any orphaned messages. */
-	while (lmq->lmq_len > 0) {
-		nng_msg *msg = lmq->lmq_msgs[lmq->lmq_get++];
-		lmq->lmq_get &= lmq->lmq_mask;
-		lmq->lmq_len--;
-		nni_msg_free(msg);
-	}
-
-	nni_free(lmq->lmq_msgs, lmq->lmq_alloc * sizeof(nng_msg *));
 }
 
 static void
@@ -244,7 +187,18 @@ nano_pipe_timer_cb(void *arg)
 		log_warn("pipe is already closed");
 		return;
 	}
-	// According to the MQTT protocol, when keepalive is 0, the server should not check the keepalive timeout.
+	// Bound a blocked final reply even when Keep Alive is disabled.
+	if (p->disconnect_pending) {
+		if (p->ka_refresh != 0) {
+			nni_mtx_unlock(&p->lk);
+			nni_pipe_close(npipe);
+			return;
+		}
+		p->ka_refresh++;
+		nni_sleep_aio(qos_duration * 1000, &p->aio_timer);
+		nni_mtx_unlock(&p->lk);
+		return;
+	}
 	if (p->keepalive != 0) {
 		float time_diff = p->ka_refresh * (qos_duration) * 1000 - p->keepalive * qos_backoff * 1000;
 		log_trace("check pipe keepalive interval %d backoff %f, ka %d",
@@ -423,7 +377,7 @@ nano_ctx_send(void *arg, nni_aio *aio)
 	if (nni_lmq_full(&p->rlmq)) {
 		// Make space for the new message.
 		if (nni_lmq_cap(&p->rlmq) <= NANO_MAX_QOS_PACKET) {
-			if ((rv = nano_nni_lmq_resize(
+			if ((rv = nni_lmq_resize(
 			         &p->rlmq, nni_lmq_cap(&p->rlmq) * 2)) != 0) {
 				log_warn("warning msg dropped!");
 				nni_msg *old;
@@ -581,7 +535,7 @@ nano_pipe_fini(void *arg)
 	nni_aio_fini(&p->aio_send);
 	nni_aio_fini(&p->aio_recv);
 	nni_aio_fini(&p->aio_timer);
-	nano_nni_lmq_fini(&p->rlmq);
+	nni_lmq_fini(&p->rlmq);
 }
 
 static int
@@ -1022,6 +976,59 @@ nano_pipe_close(void *arg)
 }
 
 static void
+nano_pipe_disconnect(nano_pipe *p, uint8_t reason)
+{
+	nni_msg *msg = NULL;
+
+	nni_mtx_lock(&p->lk);
+	if (p->disconnect_pending || nni_pipe_is_closed(p->pipe) ||
+	    nni_atomic_get_bool(&p->pipe->cache)) {
+		nni_mtx_unlock(&p->lk);
+		return;
+	}
+	nni_atomic_set(&p->reason_code, reason);
+	if (p->connacked && p->conn_param->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
+	    (!p->busy || !nni_lmq_full(&p->rlmq))) {
+		msg = nano_dismsg_composer(reason, NULL, NULL, NULL);
+	}
+	if (msg == NULL) {
+		nni_mtx_unlock(&p->lk);
+		nni_pipe_close(p->pipe);
+		return;
+	}
+
+	p->disconnect_pending = true;
+	p->ka_refresh = 0;
+	if (p->busy) {
+		// Keep the final reply behind the replies already in flight.
+		nni_lmq_put(&p->rlmq, msg);
+	} else {
+		p->busy = true;
+		nni_aio_set_msg(&p->aio_send, msg);
+		nni_pipe_send(p->pipe, &p->aio_send);
+	}
+	nni_mtx_unlock(&p->lk);
+}
+
+void
+nng_mqtt_broker_disconnect(nng_msg *request, uint8_t reason)
+{
+	conn_param *cp = nni_msg_get_conn_param(request);
+	nni_pipe   *pipe;
+
+	if (cp == NULL || nni_pipe_find(&pipe, nni_msg_get_pipe(request)) != 0) {
+		return;
+	}
+	// The ID can be reused on reconnect. Hold the matched pipe through
+	// the send or close so neither operation needs another lookup.
+	if (pipe->conn_param == cp &&
+	    pipe->p_proto_ops.pipe_close == nano_pipe_close) {
+		nano_pipe_disconnect(pipe->p_proto_data, reason);
+	}
+	nni_pipe_rele(pipe);
+}
+
+static void
 nano_pipe_send_cb(void *arg)
 {
 	nano_pipe *p = arg;
@@ -1035,9 +1042,13 @@ nano_pipe_send_cb(void *arg)
 		msg = nni_aio_get_msg(&p->aio_send);
 		nni_msg_free(msg);
 		nni_aio_set_msg(&p->aio_send, NULL);
-		nni_atomic_set(&p->reason_code, rv);
+		// DISCONNECT completes with ECLOSED. Keep the MQTT reason.
+		nni_atomic_cas(&p->reason_code, 0, rv);
 		nni_pipe_close(p->pipe);
-		return;
+		if (!nni_atomic_get_bool(&p->pipe->cache)) {
+			return;
+		}
+		// Cached sessions still need this sender for offline QoS.
 	}
 	nni_mtx_lock(&p->lk);
 
@@ -1200,25 +1211,26 @@ nano_pipe_recv_cb(void *arg)
 	nni_msg    *msg     = NULL;
 	nni_msg    *ack_msg = NULL;
 	nni_aio    *aio;
-	int         rv = 0;
+	int         rv = nni_aio_result(&p->aio_recv);
 
-	if ((rv = nni_aio_result(&p->aio_recv)) != 0) {
-		// unexpected disconnect
-		nni_atomic_set(&p->reason_code, rv);
-		nni_pipe_close(p->pipe);
+	if (rv != 0) {
+		if (rv == PROTOCOL_ERROR) {
+			nano_pipe_disconnect(p, rv);
+		} else {
+			nni_atomic_cas(&p->reason_code, 0, rv);
+			nni_pipe_close(p->pipe);
+		}
 		return;
 	}
 	log_trace(" ######### nano_pipe_recv_cb ######### ");
 	nni_mtx_lock(&p->lk);
-	p->ka_refresh = 0;
 	msg           = nni_aio_get_msg(&p->aio_recv);
 	ack_msg       = nni_aio_get_prov_data(&p->aio_recv);
 	nni_aio_set_prov_data(&p->aio_recv, NULL);
 	// Do not set aio_recv msg NULL here, breaks CI.
 	// nng_ctx_recv could get msg from aio_recv directly
-	if (nni_atomic_get_bool(&p->closed)) {
-		// If we are closed, then we can't return data.
-		// This drops DISCONNECT packet.
+	if (p->disconnect_pending || nni_atomic_get_bool(&p->closed)) {
+		// The application no longer accepts packets from this pipe.
 		if (msg) {
 			nni_aio_set_msg(&p->aio_recv, NULL);
 			nni_msg_free(msg);
@@ -1230,6 +1242,7 @@ nano_pipe_recv_cb(void *arg)
 		nni_mtx_unlock(&p->lk);
 		return;
 	}
+	p->ka_refresh = 0;
 	if (ack_msg  != NULL) {
 		if (!p->busy) {
 			p->busy = true;
