@@ -476,10 +476,27 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 				return;
 			}
 #endif
+			if (nni_mqtt_msg_get_packet_type(p->rxmsg) != NNG_MQTT_CONNACK) {
+				// AUTH is only valid inside an enhanced auth exchange
+				log_warn("Unexpected AUTH during connect!");
+				rv = MQTT_ERR_PROTOCOL;
+				ep->reason_code = rv;
+				goto mqtt_error;
+			}
 			property_free(ep->property);
 			ep->property = NULL;
 			property *prop = nni_mqtt_msg_get_connack_property(p->rxmsg);
-			if (property_dup((property **) &ep->property, prop) != 0) {
+#ifdef SUPP_SCRAM
+			if (prop == NULL && ep->scram_ctx) {
+				// We want a authenticate response. but not found
+				log_error("Enhanced Authentication failed");
+				rv = MQTT_ERR_PROTOCOL;
+				ep->reason_code = rv;
+				goto error;
+			}
+#endif
+			if (prop != NULL &&
+			    property_dup((property **) &ep->property, prop) != 0) {
 				log_warn("Malformed packet found in Property!");
 				rv = MQTT_ERR_PROTOCOL;
 				ep->reason_code = rv;
@@ -2074,10 +2091,12 @@ static const nni_option mqtts_tcptran_ep_opts[] = {
 	    .o_get  = mqtts_tcptran_ep_get_connmsg,
 	    .o_set  = mqtts_tcptran_ep_set_connmsg,
 	},
+#ifdef NNG_HAVE_MQTT_BROKER
 	{
 	    .o_name = NNG_OPT_MQTT_TLS_BRIDGE_CONF,
 	    .o_set  = mqtts_tcptran_ep_set_conf,
 	},
+#endif
 	{
 	    .o_name = NNG_OPT_MQTT_RECONNECT_BACKOFF_MAX,
 	    .o_set  = mqtts_tcptran_ep_set_reconnect_backoff,

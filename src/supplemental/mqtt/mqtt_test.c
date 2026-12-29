@@ -35,6 +35,38 @@ test_alloc(void)
 	nng_msg_free(msg);
 }
 
+// A disconnected bridge can return the request before it is encoded.
+static void
+test_unencoded_subscription_topics(void)
+{
+	nng_mqtt_topic_qos topic = {
+		.topic = { .buf = (uint8_t *) "a", .length = 1 }
+	};
+	nng_msg *msg, *copy;
+	uint32_t count;
+	uint8_t *buf, *dup;
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_SUBSCRIBE);
+	nng_mqtt_msg_set_subscribe_topics(msg, &topic, 1);
+	NUTS_PASS(nng_msg_dup(&copy, msg));
+	buf = nng_mqtt_msg_get_subscribe_topics(msg, &count)->topic.buf;
+	dup = nng_mqtt_msg_get_subscribe_topics(copy, &count)->topic.buf;
+	NUTS_TRUE(dup != buf && dup[0] == 'a');
+	nng_msg_free(msg);
+	nng_msg_free(copy);
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_UNSUBSCRIBE);
+	nng_mqtt_msg_set_unsubscribe_topics(msg, &topic.topic, 1);
+	NUTS_PASS(nng_msg_dup(&copy, msg));
+	buf = nng_mqtt_msg_get_unsubscribe_topics(msg, &count)->buf;
+	dup = nng_mqtt_msg_get_unsubscribe_topics(copy, &count)->buf;
+	NUTS_TRUE(dup != buf && dup[0] == 'a');
+	nng_msg_free(msg);
+	nng_msg_free(copy);
+}
+
 void
 test_dup(void)
 {
@@ -84,11 +116,11 @@ test_dup_unsub(void)
 	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_UNSUBSCRIBE);
 	NUTS_TRUE(nng_mqtt_msg_get_packet_type(msg) == NNG_MQTT_UNSUBSCRIBE);
 
-	nng_mqtt_topic_qos topic_qos[] = { { .qos = 0,
-	    .topic = { .buf = (uint8_t *) "/nanomq/mqtt/msg/0",
-		.length     = strlen("/nanomq/mqtt/msg/0") } } };
-	nng_mqtt_msg_set_subscribe_topics(
-	    msg, topic_qos, sizeof(topic_qos) / sizeof(nng_mqtt_topic_qos));
+	nng_mqtt_topic topic = {
+		.buf    = (uint8_t *) "/nanomq/mqtt/msg/0",
+		.length = strlen("/nanomq/mqtt/msg/0"),
+	};
+	nng_mqtt_msg_set_unsubscribe_topics(msg, &topic, 1);
 
 	NUTS_PASS(nng_mqtt_msg_encode(msg));
 
@@ -170,6 +202,101 @@ test_dup_publish(void)
 	nng_msg_free(msg);
 	nng_msg_free(msg2);
 }
+
+static void
+test_publish_topic_representations(void)
+{
+	nng_msg          *msg;
+	nng_msg          *other;
+	nni_proto_msg_ops other_ops = { 0 };
+	uint32_t          len       = 1;
+
+	NUTS_NULL(nng_mqtt_msg_get_publish_topic(NULL, &len));
+	NUTS_TRUE(len == 0);
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PUBLISH);
+	NUTS_PASS(nng_mqtt_msg_set_publish_topic(msg, "test"));
+	NUTS_PASS(nng_mqtt_msg_encode(msg));
+	const char *topic = nng_mqtt_msg_get_publish_topic(msg, &len);
+	NUTS_TRUE(topic != NULL && len == 4 && memcmp(topic, "test", 4) == 0);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_topic(msg, NULL) == topic);
+
+	// Even identical data belongs to a different protocol under other_ops.
+	NUTS_PASS(nng_msg_alloc(&other, 0));
+	nng_msg_set_proto_data(other, &other_ops, nng_msg_get_proto_data(msg));
+	NUTS_NULL(nng_mqtt_msg_get_publish_topic(other, &len));
+	NUTS_TRUE(len == 0);
+	nng_msg_free(other);
+
+	// Keep the MQTT operations but clear the protocol data.
+	nng_msg_set_proto_data(msg, (void *) nni_msg_get_proto_ops(msg), NULL);
+	len = 1;
+	NUTS_NULL(nng_mqtt_msg_get_publish_topic(msg, &len));
+	NUTS_TRUE(len == 0);
+	len = 1;
+	NUTS_NULL(nng_mqtt_msg_get_publish_payload(msg, &len));
+	NUTS_TRUE(len == 0);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_proto_version(msg) == 0);
+	nng_msg_free(msg);
+}
+
+static void
+test_publish_payload_representations(void)
+{
+	nng_msg *msg;
+	uint32_t len;
+	uint8_t *payload;
+
+	/* A typed client message may be edited after its wire form was built. */
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_PUBLISH);
+	NUTS_PASS(nng_mqtt_msg_set_publish_topic(msg, "test"));
+	NUTS_PASS(nng_mqtt_msg_set_publish_payload(msg, (uint8_t *) "old", 3));
+	NUTS_PASS(nng_mqtt_msg_encode(msg));
+	nng_msg_set_payload_ptr(msg, (uint8_t *) nng_msg_body(msg) + nng_msg_len(msg) - 3);
+	NUTS_PASS(nng_mqtt_msg_set_publish_payload(msg, (uint8_t *) "updated", 7));
+	payload = nng_mqtt_msg_get_publish_payload(msg, &len);
+	NUTS_TRUE(len == 7 && memcmp(payload, "updated", 7) == 0);
+	nng_msg_free(msg);
+
+	/* A broker message retains the wire slice and can carry a ring key. */
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_append(msg, "\0\1tdata", 7));
+	payload = (uint8_t *) nng_msg_body(msg) + 3;
+	nng_msg_set_payload_ptr(msg, payload);
+	nng_msg_set_proto_data(msg, NULL, (void *) (uintptr_t) 123);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, &len) == payload && len == 4);
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, NULL) == payload);
+	NUTS_PASS(nng_msg_chop(msg, 4));
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, &len) == payload && len == 0);
+	NUTS_PASS(nng_msg_chop(msg, 1));
+	NUTS_TRUE(nng_mqtt_msg_get_publish_payload(msg, &len) == NULL && len == 0);
+	nng_msg_free(msg);
+}
+
+#ifdef NNG_HAVE_MQTT_BROKER
+static void
+test_connect_fields(void)
+{
+	nng_msg *msg;
+	uint8_t  will[] = { 'a', 0, 'b' };
+
+	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
+	nng_mqtt_msg_set_packet_type(msg, NNG_MQTT_CONNECT);
+	nng_mqtt_msg_set_connect_will_topic(msg, "will");
+	nng_mqtt_msg_set_connect_will_msg(msg, will, sizeof(will));
+	NUTS_PASS(nng_mqtt_msg_encode(msg));
+	conn_param *cp = nng_get_conn_param_from_msg(msg);
+	nng_msg_free(msg);
+	NUTS_ASSERT(cp != NULL);
+	NUTS_TRUE(cp->username.len == 0 && cp->username.body != NULL &&
+	    cp->username.body[0] == '\0');
+	NUTS_TRUE(cp->will_msg.len == sizeof(will) &&
+	    memcmp(cp->will_msg.body, will, sizeof(will)) == 0);
+	conn_param_free(cp);
+}
+#endif
 
 void
 test_encode_connect(void)
@@ -1592,10 +1719,16 @@ TEST_LIST = {
 	// TODO: there is still some encode & decode functions should be
 	// tested.
 	{ "alloc message", test_alloc },
+	{ "unencoded subscription topics", test_unencoded_subscription_topics },
 	{ "dup message", test_dup },
 	{ "dup unsub message", test_dup_unsub },
 	{ "dup suback message", test_dup_suback },
 	{ "dup publish message", test_dup_publish },
+	{ "publish topic representations", test_publish_topic_representations },
+	{ "publish payload representations", test_publish_payload_representations },
+#ifdef NNG_HAVE_MQTT_BROKER
+	{ "CONNECT field copies", test_connect_fields },
+#endif
 	{ "encode connect", test_encode_connect },
 	{ "encode connect v5", test_encode_connect_v5 },
 	{ "encode conack", test_encode_connack },

@@ -449,14 +449,22 @@ test_remove_client_offline_msg(void)
 	nni_mqtt_qos_db_close(db);
 }
 
-void 
+void
 test_batch_insert_client_offline_msg(void)
 {
 	sqlite3 *db = NULL;
 	nni_mqtt_qos_db_init(&db, NULL, test_db, false);
 
+	int      before = sqlite3_total_changes(db);
 	nni_lmq lmq;
-	nni_lmq_init(&lmq, 10);
+	nni_msg *ack;
+	nni_lmq_init(&lmq, 11);
+
+	// The pipe also queues wire acknowledgments while a send is busy.
+	NUTS_PASS(nni_msg_alloc(&ack, 0));
+	NUTS_PASS(nni_mqtt_msgack_encode(ack, 1, 0, NULL, 4));
+	NUTS_PASS(nni_mqtt_pubres_header_encode(ack, CMD_PUBACK));
+	NUTS_PASS(nni_lmq_put(&lmq, ack));
 
 	for (int i = 0; i < 10; i++) {
 		nni_msg *msg;
@@ -472,6 +480,8 @@ test_batch_insert_client_offline_msg(void)
 
 	TEST_CHECK(
 	    nni_mqtt_qos_db_set_client_offline_msg_batch(db, &lmq, "emqx", 4) == 0);
+	NUTS_TRUE(nni_lmq_empty(&lmq));
+	NUTS_TRUE(sqlite3_total_changes(db) == before + 10);
 	nni_lmq_fini(&lmq);
 	nni_mqtt_qos_db_close(db);
 }

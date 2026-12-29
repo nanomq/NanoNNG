@@ -3473,6 +3473,7 @@ conf_bridge_node_init(conf_bridge_node *node)
 	node->will_retain  = false;
 
 	node->bridge_aio   = NULL;
+	node->bridge_aio_count = 0;
 	node->bridge_arg   = NULL;
 
 	node->sqlite       = NULL;
