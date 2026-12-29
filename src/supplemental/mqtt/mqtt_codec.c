@@ -2210,12 +2210,15 @@ nni_mqttv5_msg_decode_subscribe(nni_msg *msg)
 	}
 
 	/* Properties */
-	uint32_t pos = buf.curpos - &body[0];
+	uint32_t pos      = buf.curpos - body;
 	uint32_t prop_len = 0;
-	mqtt->var_header.subscribe.properties =
+	property *props =
 	    decode_buf_properties(body, length, &pos, &prop_len, true);
-	if (prop_len == (uint32_t)-1)
+	mqtt->var_header.subscribe.properties = props;
+	if (prop_len == UINT32_MAX ||
+	    (props != NULL && check_properties(props, msg) != NNG_MQTT_SUCCESS)) {
 		return MQTT_ERR_PROTOCOL;
+	}
 	buf.curpos = &body[0] + pos;
 
 	uint8_t *saved_current_pos = NULL;
@@ -4306,7 +4309,8 @@ check_properties(property *prop, nni_msg *msg)
 	for (property *p1 = prop->next; p1 != NULL; p1 = p1->next) {
 		uint8_t prop_id = p1->id;
 
-		if (prop_id != USER_PROPERTY && prop_id != SUBSCRIPTION_IDENTIFIER) {
+		if (prop_id != USER_PROPERTY &&
+		    (prop_id != SUBSCRIPTION_IDENTIFIER || type == CMD_SUBSCRIBE)) {
 			if (seen_properties[prop_id]) {
 				log_warn("Duplicated property ID: 0x%02X!", prop_id);
 				return PROTOCOL_ERROR;

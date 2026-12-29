@@ -1072,8 +1072,9 @@ test_decode_retry(void)
 	NUTS_NULL(nng_mqtt_msg_get_connack_property(msg));
 	nng_msg_free(msg);
 
-	// A failed bridge PUBLISH must still use downstream property checks.
-	uint8_t publish[] = { 0, 1, 't', 2, PAYLOAD_FORMAT_INDICATOR, 2 };
+	// A retried downstream PUBLISH may match multiple subscriptions.
+	uint8_t publish[] = { 0, 1, 't', 6, PAYLOAD_FORMAT_INDICATOR, 2,
+		SUBSCRIPTION_IDENTIFIER, 1, SUBSCRIPTION_IDENTIFIER, 2 };
 	header[0] = CMD_PUBLISH;
 	header[1] = sizeof(publish);
 	NUTS_PASS(nng_mqtt_msg_alloc(&msg, 0));
@@ -1409,6 +1410,18 @@ create_msg(uint8_t *packet, size_t sz, size_t header_sz)
 void
 test_packet_validate(void)
 {
+	uint8_t valid_sub[] = { 0x82, 19, 0, 1, 12, USER_PROPERTY, 0, 0, 0, 0,
+		SUBSCRIPTION_IDENTIFIER, 1, USER_PROPERTY, 0, 0, 0, 0, 0, 1, 't', 0 };
+	uint8_t duplicate_id[] = { 0x82, 11, 0, 1, 4,
+		SUBSCRIPTION_IDENTIFIER, 1, SUBSCRIPTION_IDENTIFIER, 2, 0, 1, 't', 0 };
+	NUTS_PASS(nni_mqtt_msg_packet_validate(
+	    valid_sub, sizeof(valid_sub), 2, MQTT_PROTOCOL_VERSION_v5));
+	NUTS_FAIL(nni_mqtt_msg_packet_validate(duplicate_id, sizeof(duplicate_id),
+	              2, MQTT_PROTOCOL_VERSION_v5), MQTT_ERR_PROTOCOL);
+	valid_sub[11] = 0; // A single identifier must also be nonzero.
+	NUTS_FAIL(nni_mqtt_msg_packet_validate(valid_sub, sizeof(valid_sub),
+	              2, MQTT_PROTOCOL_VERSION_v5), MQTT_ERR_PROTOCOL);
+
 	uint8_t invalid_packet1[] = { 0x10, 0x41, 0x00, 0x04, 0x4d, 0x51, 0x54,
 		0x04, 0x5c, 0x13, 0xc2, 0xb1, 0x19, 0x00, 0x0b, 0x66, 0x65,
 		0x72, 0x72, 0x4c, 0xd9, 0x45, 0x41, 0x5a, 0x66, 0xf8, 0x35,

@@ -37,6 +37,9 @@ typedef struct nng_mqtt_pipe_snapshot {
 
 // Free the snapshot array and reset both fields. A NULL argument is permitted.
 NNG_DECL void nng_mqtt_pipe_snapshot_free(nng_mqtt_pipe_snapshot *);
+// Borrow the received message and its connection parameters for this call.
+// A replacement connection with the same pipe ID is left alone.
+NNG_DECL void nng_mqtt_broker_disconnect(nng_msg *, uint8_t reason);
 NNG_DECL bool nmq_session_compare(conn_param *old_cp, conn_param *new_cp);
 #ifdef __cplusplus
 }
