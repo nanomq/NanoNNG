@@ -100,6 +100,9 @@ extern void nni_mqtt_qos_db_close(sqlite3 *);
 extern void     nni_mqtt_qos_db_set(sqlite3 *, uint32_t, uint16_t, nni_msg *);
 extern nni_msg *nni_mqtt_qos_db_get(sqlite3 *, uint32_t, uint16_t);
 extern nni_msg *nni_mqtt_qos_db_get_one(sqlite3 *, uint32_t, uint16_t *);
+typedef int (*nni_qos_db_id_cb)(void *, uint16_t);
+extern int nni_mqtt_qos_db_foreach_id(
+    sqlite3 *, uint32_t, nni_qos_db_id_cb, void *);
 extern void     nni_mqtt_qos_db_remove(sqlite3 *, uint32_t, uint16_t);
 extern void     nni_mqtt_qos_db_remove_oldest(sqlite3 *, uint64_t) NNG_DEPRECATED;
 extern void     nni_mqtt_qos_db_remove_by_pipe(sqlite3 *, uint32_t);

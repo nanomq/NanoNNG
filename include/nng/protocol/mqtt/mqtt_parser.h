@@ -111,6 +111,7 @@ NNG_DECL nng_msg *nano_encode_publish_msg(uint8_t proto_ver, uint8_t qos,
     property *prop, const char *topic, const char *topic_suffix);
 // TODO : check duplicated declaration
 NNG_DECL reason_code check_properties(property *prop, nng_msg *msg);
+NNG_DECL reason_code check_will_properties(property *prop);
 NNG_DECL reason_code check_downstream_pub_properties(property *prop);
 NNG_DECL void decode_pub_msg_expiry_property(nng_msg *msg);
 NNG_DECL reason_code sanitize_out_pub_properties(property *prop);
@@ -140,6 +141,11 @@ NNG_DECL property *property_set_value_strpair(uint8_t prop_id, const char *key,
     uint32_t key_len, const char *value, uint32_t value_len, bool copy_value);
 NNG_DECL void      property_append(property *prop_list, property *last);
 
+// Decode subscription state from the message body. Return a topic count on
+// success or a negative value on failure. MQTT v5 properties are validated
+// within their declared span before processing the topic payload.
+// nmq_subtopic_decode publishes an owned queue through ptq only on success.
+// nmq_subinfo_decode and nmq_unsubinfo_decode leave the list unchanged on error.
 NNG_DECL int  nmq_subtopic_decode(nng_msg *msg, uint8_t ver, topic_queue **ptq);
 NNG_DECL int  nmq_subinfo_decode(nng_msg *msg, void *l, uint8_t ver);
 NNG_DECL int  nmq_unsubinfo_decode(nng_msg *msg, void *l, uint8_t ver);
@@ -156,6 +162,10 @@ NNG_DECL int mqtt_get_remaining_length(uint8_t *, uint32_t, uint32_t *, uint8_t 
 
 NNG_DECL nng_msg *nng_sub0_msg_adapter(
     nng_msg *origin, conf_nng_sub_node *snode);
+// If no route matches, publish the entire body to default_topic. A NULL
+// default preserves the strict matching of the two-argument adapter.
+NNG_DECL nng_msg *nng_sub0_msg_adapter_with_default(
+    nng_msg *origin, conf_nng_sub_node *snode, const char *default_topic);
 NNG_DECL size_t str_append(char **dest, const char *str);
 
 NNG_DECL bool is_msg_expired(nng_msg *msg);

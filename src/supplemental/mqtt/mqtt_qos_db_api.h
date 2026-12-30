@@ -8,10 +8,12 @@
 #ifdef NNG_HAVE_MQTT_BROKER
 #include "nng/supplemental/nanolib/conf.h"
 #endif
-// Obj passing through aio cb as indication of its origins
+// A transport that tracks individual deliveries sets DUP on the wire.
+// Its shared source message must remain unchanged.
 typedef struct {
-    uint16_t packet_id;
-    nni_msg *msg;
+	uint16_t packet_id;
+	bool     transport_sets_dup;
+	nni_msg *msg;
 } nmq_req;
 
 #define nni_qos_db_init_sqlite(db, user_path, db_name, is_broker) \
@@ -41,8 +43,16 @@ extern nng_msg *nni_qos_db_get(
     bool is_sqlite, void *db, uint32_t pipe_id, uint16_t packet_id);
 extern nng_msg *nni_qos_db_get_one(
     bool is_sqlite, void *db, uint32_t pipe_id, uint16_t *packet_id);
+// Enumerate a session's packet IDs without fetching the message bodies.
+// The callback must not modify the cache.
+extern int nni_qos_db_foreach_id(
+    bool, void *, uint32_t, nni_qos_db_id_cb, void *);
 extern void nni_qos_db_remove(
     bool is_sqlite, void *db, uint32_t pipe_id, uint16_t packet_id);
+// Retire a single broker delivery. Pass the result of get/get_one if
+// already available. The cache reference or SQLite result is consumed.
+extern void nni_qos_db_remove_delivery(
+    bool, void *, uint32_t, uint16_t, nng_msg *);
 extern void nni_qos_db_remove_oldest(bool is_sqlite, void *db, uint64_t limit);
 
 extern void nni_qos_db_remove_by_pipe(

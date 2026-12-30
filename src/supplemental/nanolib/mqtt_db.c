@@ -174,12 +174,12 @@ topic_queue_free(char **topic_queue)
 	while (*topic_queue) {
 		t = *topic_queue;
 		topic_queue++;
-		free(t);
+		nni_free(t, 0);
 		t = NULL;
 	}
 
 	if (tt) {
-		free(tt);
+		nni_free(tt, 0);
 	}
 }
 
@@ -1034,7 +1034,7 @@ delete_dbtree_node(dbtree_node *node, size_t index)
 
 	if (cvector_empty(node_t->child) &&
 	    (cvector_empty(node_t->clients) && node_t->retain == NULL)) {
-		log_debug("Delete retain msg at node: [%s]", node_t->topic);
+
 		cvector_free(node_t->child);
 		cvector_free(node_t->clients);
 		cvector_erase(node->child, index);
@@ -1207,7 +1207,7 @@ collect_retain_well(void ***vec, dbtree_node *node, char ***expired_topics)
 		for (size_t i = 0; i < cvector_size(nodes); i++) {
 			if (nodes[i]->retain) {
 				if (is_msg_expired(nodes[i]->retain)) {
-					uint32_t    tlen = 0;
+					uint16_t    tlen = 0;
 					const char *ft =
 					    nni_msg_get_pub_topic(
 					        nodes[i]->retain, &tlen);
@@ -1232,7 +1232,7 @@ collect_retain_well(void ***vec, dbtree_node *node, char ***expired_topics)
 		for (size_t i = 0; i < cvector_size(nodes_t); i++) {
 			if (nodes_t[i]->retain) {
 				if (is_msg_expired(nodes_t[i]->retain)) {
-					uint32_t    tlen = 0;
+					uint16_t    tlen = 0;
 					const char *ft =
 					    nni_msg_get_pub_topic(
 					        nodes_t[i]->retain, &tlen);
@@ -1318,7 +1318,7 @@ collect_retains(void ***vec, dbtree_node **nodes,
 					node_t = child[i];
 					if (node_t->retain) {
 						if (is_msg_expired(node_t->retain)) {
-							uint32_t    tlen = 0;
+							uint16_t    tlen = 0;
 							const char *ft = nni_msg_get_pub_topic(
 									node_t->retain, &tlen);
 							if (ft != NULL && tlen > 0) {
@@ -1352,7 +1352,7 @@ collect_retains(void ***vec, dbtree_node **nodes,
 				if (*(topic_queue + 1) == NULL) {
 					if (t->retain) {
 						if (is_msg_expired(t->retain)) {
-							uint32_t    tlen = 0;
+							uint16_t    tlen = 0;
 							const char *ft = nni_msg_get_pub_topic(
 									t->retain, &tlen);
 							if (ft != NULL && tlen > 0) {
