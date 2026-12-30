@@ -278,8 +278,8 @@ test_tls_concurrent_sends(void)
  * server trusts their issuer. Checks rejection errors or bidirectional data
  * transfer and verification status after the handshake. */
 static void
-test_tls_peer_auth(nng_tls_auth_mode mode, bool client_cert, bool trust_client,
-    const char *server_name)
+test_tls_handshake(nng_tls_auth_mode mode, bool client_cert, bool trust_client,
+    const char *server_name, const char *server_chain)
 {
 	const nng_tls_version versions[] = { NNG_TLS_1_2, NNG_TLS_1_3 };
 
@@ -313,7 +313,7 @@ test_tls_peer_auth(nng_tls_auth_mode mode, bool client_cert, bool trust_client,
 		NUTS_PASS(rv);
 		NUTS_PASS(nng_tls_config_version(cc, versions[i], versions[i]));
 		NUTS_PASS(nng_tls_config_own_cert(
-		    sc, nuts_server_crt, nuts_server_key, NULL));
+		    sc, server_chain, nuts_server_key, NULL));
 		if (trust_client) {
 			NUTS_PASS(nng_tls_config_ca_chain(
 			    sc, nuts_server_crt, NULL));
@@ -398,6 +398,35 @@ test_tls_peer_auth(nng_tls_auth_mode mode, bool client_cert, bool trust_client,
 		nng_aio_free(dial);
 	}
 }
+
+static void
+test_tls_peer_auth(nng_tls_auth_mode mode, bool client_cert, bool trust_client,
+    const char *server_name)
+{
+	test_tls_handshake(mode, client_cert, trust_client, server_name,
+	    nuts_server_crt);
+}
+
+#ifdef NNG_TLS_ENGINE_OPENSSL
+// Force the server handshake flight past the transport's 16 KiB send buffer.
+static void
+test_tls_large_handshake(void)
+{
+	enum { CHAIN_CERTS = 32 };
+	size_t cert_len  = strlen(nuts_server_crt);
+	size_t chain_len = CHAIN_CERTS * cert_len + 1;
+	char  *chain     = nng_alloc(chain_len);
+
+	NUTS_ASSERT(chain != NULL);
+	for (size_t i = 0; i < CHAIN_CERTS; i++) {
+		memcpy(chain + i * cert_len, nuts_server_crt, cert_len);
+	}
+	chain[chain_len - 1] = '\0';
+	test_tls_handshake(NNG_TLS_AUTH_MODE_REQUIRED, true, true, "localhost",
+	    chain);
+	nng_free(chain, chain_len);
+}
+#endif
 
 /** Requires trusted client credentials and verifies both peers after exchange. */
 void
@@ -831,6 +860,9 @@ TEST_LIST = {
 	    test_tls_send_timeout_stalled_handshake },
 	{ "tls own cert trailing garbage", test_tls_own_cert_trailing_garbage },
 	{ "tls concurrent sends", test_tls_concurrent_sends },
+#ifdef NNG_TLS_ENGINE_OPENSSL
+	{ "tls large handshake", test_tls_large_handshake },
+#endif
 	{ "tls mutual auth", test_tls_mutual_auth },
 	{ "tls mutual auth missing cert", test_tls_mutual_auth_missing_cert },
 	{ "tls mutual auth untrusted cert", test_tls_mutual_auth_untrusted_cert },

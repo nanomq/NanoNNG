@@ -17,6 +17,7 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/crypto.h>
+#include <openssl/pem.h>
 #include <openssl/x509v3.h>
 
 #include "nng/supplemental/tls/tls.h"
@@ -368,7 +369,9 @@ open_ssl_error_is_established_close(unsigned long err)
 	int reason = ERR_GET_REASON(err);
 
 	return reason == SSL_R_WRONG_VERSION_NUMBER ||
+#ifdef SSL_R_SHUTDOWN_WHILE_IN_INIT
 	    reason == SSL_R_SHUTDOWN_WHILE_IN_INIT ||
+#endif
 	    reason == SSL_R_SSLV3_ALERT_BAD_CERTIFICATE;
 }
 
@@ -386,7 +389,6 @@ struct nng_tls_engine_conn {
 struct nng_tls_engine_config {
 	SSL_CTX     *ctx;
 	nng_tls_mode mode;
-	char        *pass;
 	char        *server_name;
 	char        *alpns;
 	int          auth_mode;
@@ -423,6 +425,8 @@ open_conn_init(nng_tls_engine_conn *ec, void *tls, nng_tls_engine_config *cfg)
 	ec->rbio = BIO_new(BIO_s_mem());
 	ec->wbio = BIO_new(BIO_s_mem());
 	if (!ec->rbio || !ec->wbio) {
+		BIO_free(ec->rbio);
+		BIO_free(ec->wbio);
 		log_error("NNG-TLS-CONN-INIT" "error in new BIO for connection");
 		return (NNG_ENOMEM); // most likely
 	}
@@ -833,9 +837,6 @@ open_config_fini(nng_tls_engine_config *cfg)
 	if (cfg->server_name != NULL) {
 		nng_strfree(cfg->server_name);
 	}
-	if (cfg->pass != NULL) {
-		nng_strfree(cfg->pass);
-	}
 	if (cfg->alpns)
 		nng_free(cfg->alpns, 0);
 	trace("end");
@@ -1069,27 +1070,21 @@ done:
 	return (0);
 }
 
-#if NNG_OPENSSL_HAVE_PASSWORD
+#ifndef TLS_EXTERN_PRIVATE_KEY
+// PEM_read_bio_PrivateKey calls this synchronously. Do not keep a copy
+// of the passphrase in the TLS config or prompt on a missing passphrase.
 static int
 open_get_password(char *passwd, int size, int rw, void *ctx)
 {
-	// password is *not* NUL terminated in wolf
-	trace("start");
-	nng_tls_engine_config *cfg = ctx;
-	size_t                 len;
+	const char *pass = ctx;
+	size_t      len;
 
 	(void) rw;
-
-	if (cfg->pass == NULL) {
-		return (0);
+	if (pass == NULL || size <= 0 || (len = strlen(pass)) >= (size_t) size) {
+		return (-1);
 	}
-	len = strlen(cfg->pass); // Our "ctx" is really the password.
-	if (len > (size_t) size) {
-		len = size;
-	}
-	memcpy(passwd, cfg->pass, len);
-	trace("end");
-	return (len);
+	memcpy(passwd, pass, len + 1);
+	return ((int) len);
 }
 #endif
 
@@ -1104,24 +1099,8 @@ open_config_own_cert(nng_tls_engine_config *cfg, const char *cert,
 	X509 *xcert = NULL;
 	EVP_PKEY *pkey = NULL;
 
-#if NNG_OPENSSL_HAVE_PASSWORD
-	char *dup = NULL;
-	if (pass != NULL) {
-		if ((dup = nng_strdup(pass)) == NULL) {
-			return (NNG_ENOMEM);
-		}
-	}
-	if (cfg->pass != NULL) {
-		nng_strfree(cfg->pass);
-	}
-	cfg->pass = dup;
-	SSL_CTX_set_default_passwd_cb_userdata(cfg->ctx, cfg);
-	SSL_CTX_set_default_passwd_cb(cfg->ctx, open_get_password);
-#else
-	(void) pass;
-#endif
-
 #ifdef TLS_EXTERN_PRIVATE_KEY
+	NNI_ARG_UNUSED(pass);
 	//int getCertificateFromKeystore(const char* alias, uint8_t* out, int outlen_chk);
 	// overwrite cert
 	NNI_ARG_UNUSED(cert);
@@ -1133,6 +1112,9 @@ open_config_own_cert(nng_tls_engine_config *cfg, const char *cert,
 		log_warn("open_config_ca_chain" "Failed to read Certs from keystore");
 	}
 #else
+	if (cert == NULL || key == NULL) {
+		return (NNG_EINVAL);
+	}
 	const char *cert1 = cert;
 	len = strlen(cert1);
 #endif // TLS_EXTERN_PRIVATE_KEY
@@ -1159,10 +1141,6 @@ open_config_own_cert(nng_tls_engine_config *cfg, const char *cert,
 			rv = NNG_ECRYPTO;
 			goto error;
 		}
-	}
-	// Print the certificate in PEM format to stdout
-	if (PEM_write_X509(stdout, xcert) != 1) {
-		log_error("Error writing PEM certificate: %s\n", ERR_error_string(ERR_get_error(), NULL));
 	}
 	rv = SSL_CTX_clear_mode(cfg->ctx, SSL_MODE_NO_AUTO_CHAIN);
 #else
@@ -1331,7 +1309,8 @@ open_config_own_cert(nng_tls_engine_config *cfg, const char *cert,
 		rv = NNG_ENOMEM;
 		goto error;
 	}
-	pkey = PEM_read_bio_PrivateKey(biokey, NULL, NULL, NULL);
+	pkey = PEM_read_bio_PrivateKey(
+	    biokey, NULL, open_get_password, (void *) pass);
 	if (!pkey) {
 		log_error("NNG-TLS-CFG-OWNCHAIN" "Failed to load key from buffer");
 		rv = NNG_ECRYPTO;

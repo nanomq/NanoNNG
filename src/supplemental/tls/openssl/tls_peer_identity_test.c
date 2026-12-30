@@ -1,6 +1,7 @@
 // This software is supplied under the MIT License (LICENSE.txt).
 
 #include <nuts.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 
 #include "tls_peer_identity_certs.h"
@@ -174,7 +175,43 @@ test_tls_psk_identity_length(void)
 }
 #endif
 
+static void
+test_tls_encrypted_private_key(void)
+{
+	unsigned char   pass[] = "test passphrase";
+	nng_tls_config *cfg;
+	BIO            *plain = BIO_new_mem_buf(peer_server_key, -1);
+	BIO            *pem   = BIO_new(BIO_s_mem());
+	EVP_PKEY       *key;
+	char           *encrypted;
+
+	NUTS_ASSERT(plain != NULL && pem != NULL);
+	key = PEM_read_bio_PrivateKey(plain, NULL, NULL, NULL);
+	NUTS_ASSERT(key != NULL);
+	BIO_free(plain);
+	NUTS_ASSERT(PEM_write_bio_PrivateKey(pem, key, EVP_aes_256_cbc(),
+	                pass, sizeof(pass) - 1, NULL, NULL) == 1);
+	EVP_PKEY_free(key);
+	NUTS_ASSERT(BIO_write(pem, "", 1) == 1);
+	NUTS_ASSERT(BIO_get_mem_data(pem, &encrypted) > 1);
+
+	NUTS_PASS(nng_tls_config_alloc(&cfg, NNG_TLS_MODE_SERVER));
+	NUTS_FAIL(nng_tls_config_own_cert(cfg, NULL, encrypted, NULL), NNG_EINVAL);
+	NUTS_FAIL(nng_tls_config_own_cert(cfg, peer_server_cert, NULL, NULL),
+	    NNG_EINVAL);
+	NUTS_FAIL(nng_tls_config_own_cert(cfg, peer_server_cert, encrypted, NULL),
+	    NNG_ECRYPTO);
+	NUTS_FAIL(nng_tls_config_own_cert(
+	              cfg, peer_server_cert, encrypted, "wrong"),
+	    NNG_ECRYPTO);
+	NUTS_PASS(nng_tls_config_own_cert(
+	    cfg, peer_server_cert, encrypted, (const char *) pass));
+	nng_tls_config_free(cfg);
+	BIO_free(pem);
+}
+
 TEST_LIST = {
+	{ "tls encrypted private key", test_tls_encrypted_private_key },
 	{ "tls peer identity", test_tls_peer_identity },
 	{ "tls peer identity auth modes", test_tls_peer_identity_auth_modes },
 #ifdef NNG_SUPP_TLS_PSK
