@@ -82,7 +82,7 @@ delivery_meta(nni_pipe *pipe, bool sqlite, uint16_t pid, uint32_t *meta,
 }
 
 static int
-store_delivery(nni_pipe *pipe, bool sqlite, uint16_t pid, nni_msg *msg,
+store_delivery(nni_pipe *pipe, conf *cfg, uint16_t pid, nni_msg *msg,
     uint32_t meta)
 {
 	void *db = pipe->nano_qos_db;
@@ -90,11 +90,12 @@ store_delivery(nni_pipe *pipe, bool sqlite, uint16_t pid, nni_msg *msg,
 		return NNG_ECLOSED;
 	}
 #ifdef NNG_SUPP_SQLITE
-	if (sqlite) {
-		return nni_mqtt_qos_db_store(db, pipe->p_id, pid, msg, meta);
+	if (cfg->sqlite.enable) {
+		return nni_mqtt_qos_db_store(db, pipe->p_id, pid, msg, meta,
+		    cfg->sqlite.disk_cache_size);
 	}
 #else
-	NNI_ARG_UNUSED(sqlite);
+	NNI_ARG_UNUSED(cfg);
 #endif
 	if (nni_id_get(db, pid) != NULL) {
 		return NNG_EEXIST;
@@ -130,27 +131,39 @@ remove_delivery(nni_pipe *pipe, bool sqlite, uint16_t pid)
 // The caller owns the source message. Store one reference for each PID.
 uint16_t
 nni_qos_publish(nni_pipe *pipe, conf *cfg, nni_msg *msg, uint8_t qos,
-    uint32_t subid, bool retain, uint32_t *quota, uint16_t *pending)
+    uint32_t subid, bool retain, uint16_t *quota, uint16_t *pending,
+    uint16_t *backlog)
 {
 	bool queued = pending == NULL ||
-	    (quota != NULL && (*quota == 0 || *pending != 0));
+	    (quota != NULL && (*quota == 0 || *backlog != 0));
+	// Receive Maximum limits in-flight packets. Bound unsent copies
+	// separately, before reserving a PID or retaining the payload.
+	if (queued && backlog != NULL) {
+		const conn_param *cp = pipe->conn_param;
+		unsigned in_flight = cp->rx_max - *quota;
+		if (*backlog >= cfg->msq_len || in_flight + *backlog >= UINT16_MAX) {
+			return 0;
+		}
+	}
 	uint32_t meta = (subid << 4) | (qos == 2 ? QOS_LEVEL2 : 0) |
 	    (retain ? QOS_RETAIN : 0) | (queued ? QOS_QUEUED : QOS_ACTIVE);
 
+	uint16_t previous = pipe->packet_id;
 	for (unsigned i = 0; i < UINT16_MAX; ++i) {
 		uint16_t pid = nni_pipe_inc_packetid(pipe);
-		int rv = store_delivery(pipe, cfg->sqlite.enable, pid, msg, meta);
+		int rv = store_delivery(pipe, cfg, pid, msg, meta);
 		if (rv == NNG_EEXIST) {
 			continue;
 		}
 		if (rv != 0) {
-			log_error("Cannot cache QoS delivery: %s", nng_strerror(rv));
+			pipe->packet_id = previous;
+			if (rv != NNG_ENOSPC) {
+				log_error("Cannot cache QoS delivery: %s", nng_strerror(rv));
+			}
 			return 0;
 		}
-		nni_qos_db_remove_oldest(cfg->sqlite.enable, pipe->nano_qos_db,
-		    cfg->sqlite.disk_cache_size);
 		if (queued) {
-			if (pending != NULL && *pending == 0) {
+			if (backlog != NULL && (*backlog)++ == 0) {
 				*pending = pid;
 			}
 			return 0;
@@ -166,8 +179,9 @@ nni_qos_publish(nni_pipe *pipe, conf *cfg, nni_msg *msg, uint8_t qos,
 
 bool
 nni_qos_ack(nni_pipe *pipe, bool sqlite, uint16_t pid, uint8_t cmd,
-    uint32_t *quota, uint16_t maximum)
+    uint16_t *quota, uint16_t *backlog)
 {
+	const conn_param *cp = pipe->conn_param;
 	uint32_t meta;
 	if (delivery_meta(pipe, sqlite, pid, &meta, false) != 0 || meta == 0 ||
 	    (meta & QOS_STATE_MASK) == QOS_QUEUED ||
@@ -175,46 +189,69 @@ nni_qos_ack(nni_pipe *pipe, bool sqlite, uint16_t pid, uint8_t cmd,
 	    !remove_delivery(pipe, sqlite, pid)) {
 		return false;
 	}
-	if ((meta & QOS_STATE_MASK) == QOS_ACTIVE && *quota < maximum) {
+	if ((meta & QOS_STATE_MASK) == QOS_ACTIVE && *quota < cp->rx_max) {
 		(*quota)++;
+	} else if ((meta & QOS_STATE_MASK) == QOS_RESUME && *backlog != 0) {
+		(*backlog)--;
 	}
 	return true;
 }
 
-// Keep the packet identity across transports. A resumed connection starts
-// with a fresh Receive Maximum and must count each replay only once.
-void
-nni_qos_suspend(nni_pipe *pipe, bool sqlite)
+// The protocol has moved the verified session to this transport. Before
+// sending CONNACK, mark its active PIDs for replay and rebuild the MQTT 5
+// waiting count in the same pass. No slot is used on the new connection yet.
+int
+nni_qos_resume(nni_pipe *pipe, bool sqlite, nni_msg *connack,
+    uint16_t *first, uint16_t *count)
 {
+	if (nni_msg_len(connack) == 0 || *(uint8_t *) nni_msg_body(connack) == 0) {
+		return 0; // Session Present is clear.
+	}
 	if (pipe->nano_qos_db == NULL) {
-		return;
+		return NNG_ECLOSED;
 	}
 #ifdef NNG_SUPP_SQLITE
 	if (sqlite) {
-		nni_mqtt_qos_db_suspend(pipe->nano_qos_db, pipe->p_id);
-		return;
+		return nni_mqtt_qos_db_resume(
+		    pipe->nano_qos_db, pipe->p_id, first, count);
 	}
 #else
 	NNI_ARG_UNUSED(sqlite);
 #endif
 	nni_id_map *db = pipe->nano_qos_db;
 	uint32_t cursor = 0;
+	uint16_t waiting = 0;
 	uint64_t key;
-	void *value;
+	void    *value;
 	while (nni_id_visit(db, &key, &value, &cursor)) {
 		uintptr_t v = (uintptr_t) value;
 		if ((v & QOS_STATE_MASK) == QOS_ACTIVE) {
 			uint32_t cap = db->id_cap;
 			v = (v & ~(uintptr_t) QOS_STATE_MASK) | QOS_RESUME;
-			if (nni_id_set(db, key, (void *) v) != 0) {
-				log_error("Failed to mark QoS delivery for replay");
-				return;
+			int rv = nni_id_set(db, key, (void *) v);
+			if (rv != 0) {
+				return rv;
 			}
 			if (db->id_cap != cap) {
 				cursor = 0;
+				waiting = 0;
+				continue;
 			}
 		}
+		// Skip extended attribute keys and unbound preset messages.
+		if (count == NULL || key > UINT16_MAX || MQTT_DB_GET_QOS_BITS(value) == 0) {
+			continue;
+		}
+		if (waiting == 0 || (uint16_t) (pipe->packet_id - key) >
+		        (uint16_t) (pipe->packet_id - *first)) {
+			*first = (uint16_t) key;
+		}
+		waiting++;
 	}
+	if (count != NULL) {
+		*count = waiting;
+	}
+	return 0;
 }
 
 static bool
@@ -249,7 +286,7 @@ nni_qos_offline(nni_pipe *pipe, conf *cfg, nni_msg *msg, const char *mount)
 			    (info->rap || nni_mqtt_msg_get_sub_retain_bool(msg));
 			nni_qos_publish(pipe, cfg, msg,
 			    qos < info->qos ? qos : info->qos, info->subid,
-			    retain, NULL, NULL);
+			    retain, NULL, NULL, NULL);
 		}
 	}
 }
@@ -258,13 +295,15 @@ nni_qos_offline(nni_pipe *pipe, conf *cfg, nni_msg *msg, const char *mount)
 // Use the original match even if the client has since resubscribed.
 bool
 nni_qos_replay(nni_pipe *pipe, bool sqlite, uint16_t pid, nni_msg *msg,
-    const char *topic, size_t len, subinfo *saved, bool *dup, uint32_t *quota)
+    const char *topic, size_t len, subinfo *saved, bool *dup, uint16_t *quota,
+    uint16_t *backlog)
 {
 	uint32_t meta;
 	if (delivery_meta(pipe, sqlite, pid, &meta, false) != 0) {
 		return false;
 	}
-	if (meta == 0) {
+	bool preset = meta == 0;
+	if (preset) {
 		// Preset sessions and old SQLite rows have no saved match.
 		subinfo *info;
 		NNI_LIST_FOREACH (pipe->subinfol, info) {
@@ -293,6 +332,9 @@ nni_qos_replay(nni_pipe *pipe, bool sqlite, uint16_t pid, nni_msg *msg,
 		}
 		if (quota != NULL) {
 			(*quota)--;
+			if (!preset && *backlog != 0) {
+				(*backlog)--;
+			}
 		}
 	}
 	saved->qos = (meta & QOS_LEVEL2) ? 2 : 1;
@@ -305,16 +347,16 @@ nni_qos_replay(nni_pipe *pipe, bool sqlite, uint16_t pid, nni_msg *msg,
 // The normal retry cursor is independent of the IOV continuation pointer.
 int
 nni_qos_next(nni_pipe *pipe, conf *cfg, nmq_req *req, uint16_t *pending,
-    uint32_t quota)
+    uint16_t quota, uint16_t *backlog)
 {
 	bool sqlite = cfg->sqlite.enable;
 	void *db = pipe->nano_qos_db;
 	uint16_t pid = req->packet_id;
-	if (db == NULL || (req->pending_only && (*pending == 0 || quota == 0))) {
+	if (db == NULL || (req->pending_only && (*backlog == 0 || quota == 0))) {
 		return NNG_ENOENT;
 	}
 	for (;;) {
-		bool drain = *pending != 0 && quota != 0;
+		bool drain = *backlog != 0 && quota != 0 && *pending != 0;
 		if (drain) {
 			pid = *pending;
 		}
@@ -334,8 +376,9 @@ nni_qos_next(nni_pipe *pipe, conf *cfg, nmq_req *req, uint16_t *pending,
 		}
 		nni_msg *msg = MQTT_DB_GET_MSG_POINTER(raw);
 		bool queued = (meta & QOS_STATE_MASK) == QOS_QUEUED;
-		if (drain && !queued) {
-			// Eviction may have removed all the deferred rows.
+		bool waiting = queued || (meta & QOS_STATE_MASK) == QOS_RESUME;
+		if (drain && !waiting) {
+			// A late ACK may already have retired this cursor.
 			*pending = 0;
 		}
 		nni_time now = nni_clock();
@@ -350,9 +393,12 @@ nni_qos_next(nni_pipe *pipe, conf *cfg, nmq_req *req, uint16_t *pending,
 			if (!remove_delivery(pipe, sqlite, pid)) {
 				return NNG_EINTERNAL;
 			}
+			if (queued && *backlog != 0) {
+				(*backlog)--;
+			}
 			continue;
 		}
-		if ((req->pending_only && !queued) ||
+		if ((req->pending_only && !waiting) ||
 		    ((meta & QOS_STATE_MASK) == QOS_ACTIVE &&
 		        now - ts < (nni_time) cfg->qos_duration * 1250)) {
 			if (sqlite) {
@@ -360,8 +406,8 @@ nni_qos_next(nni_pipe *pipe, conf *cfg, nmq_req *req, uint16_t *pending,
 			}
 			return NNG_ENOENT;
 		}
-		if (drain && queued) {
-			*pending = pid == pipe->packet_id ? 0 :
+		if (drain && waiting) {
+			*pending = *backlog == 1 ? 0 :
 			    (pid == UINT16_MAX ? 1 : pid + 1);
 		}
 		if (!sqlite) {
@@ -376,7 +422,7 @@ nni_qos_next(nni_pipe *pipe, conf *cfg, nmq_req *req, uint16_t *pending,
 
 void
 nni_qos_db_set(bool is_sqlite, void *db, uint32_t pipe_id, uint16_t packet_id,
-    nng_msg *msg)
+    nng_msg *msg, uint64_t limit)
 {
 	if (db == NULL) {
 		nni_msg_free(msg);
@@ -384,12 +430,13 @@ nni_qos_db_set(bool is_sqlite, void *db, uint32_t pipe_id, uint16_t packet_id,
 	}
 	if (is_sqlite) {
 #if defined(NNG_SUPP_SQLITE) && defined(NNG_HAVE_MQTT_BROKER)
-		nni_mqtt_qos_db_set((sqlite3 *) (db), pipe_id, packet_id, msg);
+		(void) nni_mqtt_qos_db_store(db, pipe_id, packet_id, msg, 0, limit);
 		nni_msg_free(msg);
 #else
 		NNI_ARG_UNUSED(pipe_id);
 		NNI_ARG_UNUSED(packet_id);
 		NNI_ARG_UNUSED(msg);
+		NNI_ARG_UNUSED(limit);
 #endif
 	} else {
 		if (nni_id_set((nni_id_map *) (db), packet_id, msg) != 0) {
@@ -449,19 +496,6 @@ nni_qos_db_remove(
 	} else {
 		NNI_ARG_UNUSED(pipe_id);
 		nni_id_remove((nni_id_map *) (db), packet_id);
-	}
-}
-
-void
-nni_qos_db_remove_oldest(bool is_sqlite, void *db, uint64_t limit)
-{
-	if (is_sqlite) {
-#ifdef NNG_SUPP_SQLITE
-		nni_mqtt_qos_db_remove_oldest_and_unused((sqlite3 *) (db), limit);
-#endif
-	} else if (db != NULL) {
-		NNI_ARG_UNUSED(db);
-		NNI_ARG_UNUSED(limit);
 	}
 }
 
@@ -528,7 +562,7 @@ nni_qos_db_reset_pipe(bool is_sqlite, void *db)
 {
 	if (is_sqlite) {
 #ifdef NNG_SUPP_SQLITE
-		nni_mqtt_qos_db_update_all_pipe((sqlite3 *) (db), 0);
+		nni_mqtt_qos_db_reset(db);
 #endif
 	} else if (db != NULL) {
 		NNI_ARG_UNUSED(db);

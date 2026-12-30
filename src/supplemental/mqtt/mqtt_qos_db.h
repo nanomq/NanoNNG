@@ -101,18 +101,20 @@ extern void nni_mqtt_qos_db_close(sqlite3 *);
 // Broker deliveries keep the two legacy QoS bits intact in t_main.qos.
 // SQLite stores the per-PID wire attributes above those bits.
 extern int nni_mqtt_qos_db_store(
-    sqlite3 *, uint32_t, uint16_t, nni_msg *, uint32_t);
+    sqlite3 *, uint32_t, uint16_t, nni_msg *, uint32_t, uint64_t);
 extern int nni_mqtt_qos_db_meta(sqlite3 *, uint32_t, uint16_t, uint32_t *, bool);
-extern void nni_mqtt_qos_db_suspend(sqlite3 *, uint32_t);
+extern void nni_mqtt_qos_db_reset(sqlite3 *);
 extern nni_msg *nni_mqtt_qos_db_next(
     sqlite3 *, uint32_t, uint16_t *, uint32_t *);
 extern void     nni_mqtt_qos_db_set(sqlite3 *, uint32_t, uint16_t, nni_msg *);
 extern nni_msg *nni_mqtt_qos_db_get(sqlite3 *, uint32_t, uint16_t);
 extern nni_msg *nni_mqtt_qos_db_get_one(sqlite3 *, uint32_t, uint16_t *);
 extern bool     nni_mqtt_qos_db_remove(sqlite3 *, uint32_t, uint16_t);
-extern void nni_mqtt_qos_db_remove_oldest_and_unused(
-    sqlite3 *db, uint64_t limit);
+extern int nni_mqtt_qos_db_resume(
+    sqlite3 *, uint32_t, uint16_t *, uint16_t *);
 extern void     nni_mqtt_qos_db_remove_oldest(sqlite3 *, uint64_t) NNG_DEPRECATED;
+extern int      nni_mqtt_qos_db_new_session(
+    sqlite3 *, uint32_t, const char *, bool);
 extern void     nni_mqtt_qos_db_remove_by_pipe(sqlite3 *, uint32_t);
 extern void     nni_mqtt_qos_db_remove_msg(sqlite3 *, nni_msg *);
 extern void     nni_mqtt_qos_db_remove_unused_msg(sqlite3 *);

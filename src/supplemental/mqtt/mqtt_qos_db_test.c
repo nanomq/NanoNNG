@@ -982,9 +982,9 @@ test_overlapping_deliveries(void)
 	NUTS_PASS(nni_msg_append(msg, "\0\1a\0\1ok", 7));
 	// One payload, two different wire deliveries across PID wrap.
 	// The second has the largest Subscription Identifier, QoS 2 and RAP.
-	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, UINT16_MAX, msg, 1));
-	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, 1, msg, 0xfffffffdU));
-	TEST_CHECK(nni_mqtt_qos_db_store(db, pipe, 1, msg, 1) == NNG_EEXIST);
+	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, UINT16_MAX, msg, 1, 2));
+	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, 1, msg, 0xfffffffdU, 2));
+	TEST_CHECK(nni_mqtt_qos_db_store(db, pipe, 1, msg, 1, 2) == NNG_EEXIST);
 	nni_msg_free(msg);
 	check_delivery_counts(db, 2, 1);
 	msg = MQTT_DB_GET_MSG_POINTER(nni_mqtt_qos_db_next(db, pipe, &pid, &meta));
@@ -993,7 +993,7 @@ test_overlapping_deliveries(void)
 	nni_msg_free(msg);
 	nni_mqtt_qos_db_remove(db, pipe, UINT16_MAX);
 	check_delivery_counts(db, 1, 1);
-	nni_mqtt_qos_db_suspend(db, pipe);
+	NUTS_PASS(nni_mqtt_qos_db_resume(db, pipe, NULL, NULL));
 	nni_mqtt_qos_db_set_pipe(db, --pipe, "overlap");
 	NUTS_PASS(nni_mqtt_qos_db_meta(db, pipe, 1, &meta, false));
 	TEST_CHECK(meta == 0xfffffffeU);
@@ -1005,31 +1005,65 @@ test_overlapping_deliveries(void)
 	nni_mqtt_qos_db_remove(db, pipe, 1);
 	check_delivery_counts(db, 0, 0);
 
-	// Trimming a full cache cannot consume the only Receive Maximum
-	// slot forever. First drop queued copies, then retain just the
-	// ACK identity if an active payload must also be evicted.
-	NUTS_PASS(nni_msg_alloc(&msg, 0));
-	NUTS_PASS(nni_msg_header_append(msg, "\x32\x07", 2));
-	NUTS_PASS(nni_msg_append(msg, "\0\1a\0\1ok", 7));
-	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, 1, msg, 1));
-	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, 2, msg, 3));
-	nni_mqtt_qos_db_remove_oldest_and_unused(db, 1);
-	check_delivery_counts(db, 1, 1);
-	NUTS_PASS(nni_mqtt_qos_db_meta(db, pipe, 1, &meta, false));
-	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, 3, msg, 1));
-	nni_msg_free(msg);
-	nni_mqtt_qos_db_remove_oldest_and_unused(db, 1);
-	TEST_CHECK(nni_mqtt_qos_db_get(db, pipe, 1) == NULL);
-	NUTS_PASS(nni_mqtt_qos_db_meta(db, pipe, 1, &meta, false));
-	nni_mqtt_qos_db_suspend(db, pipe);
-	check_delivery_counts(db, 1, 1);
-	nni_mqtt_qos_db_remove(db, pipe, 3);
-	check_delivery_counts(db, 0, 0);
 	nni_mqtt_qos_db_close(db);
 	remove("test-overlap.db");
 }
 
+static void
+test_session_bound_deliveries(void)
+{
+	sqlite3 *db = NULL;
+	nni_msg *msg;
+	uint32_t meta;
+	uint16_t first, count;
+	const char *name = "test-qos-session.db";
+	remove(name);
+	nni_mqtt_qos_db_init(&db, NULL, name, true);
+	NUTS_PASS(nni_mqtt_qos_db_new_session(db, 1, "a", false));
+	NUTS_PASS(nni_mqtt_qos_db_new_session(db, 2, "b", false));
+	NUTS_PASS(nni_msg_alloc(&msg, 0));
+	NUTS_PASS(nni_msg_header_append(msg, "\x32\x07", 2));
+	NUTS_PASS(nni_msg_append(msg, "\0\1a\0\1ok", 7));
+	// A full database rejects B's excess delivery before it can
+	// evict A's queued copy or replace either payload.
+	NUTS_PASS(nni_mqtt_qos_db_store(db, 1, 7, msg, 3, 2));
+	NUTS_PASS(nni_mqtt_qos_db_store(db, 2, 8, msg, 1, 2));
+	TEST_CHECK(nni_mqtt_qos_db_store(db, 2, 9, msg, 3, 2) == NNG_ENOSPC);
+	NUTS_PASS(nni_mqtt_qos_db_resume(db, 1, &first, &count));
+	TEST_CHECK(first == 7 && count == 1);
+	check_delivery_counts(db, 2, 1);
+	nni_mqtt_qos_db_close(db);
+
+	// A fresh session cannot claim a previous owner's delivery.
+	nni_mqtt_qos_db_init(&db, NULL, name, true);
+	nni_mqtt_qos_db_update_all_pipe(db, 0);
+	NUTS_PASS(nni_mqtt_qos_db_new_session(db, 3, "a", false));
+	TEST_CHECK(nni_mqtt_qos_db_meta(db, 3, 7, &meta, false) == NNG_ENOENT);
+	check_delivery_counts(db, 1, 1);
+	// Startup also frees capacity for clients that never reconnect.
+	nni_mqtt_qos_db_set_pipe(db, 4, "b");
+	nni_mqtt_qos_db_set(db, 4, 10, msg);
+	nni_mqtt_qos_db_reset(db);
+	check_delivery_counts(db, 1, 1);
+	// A configured preset may inherit unbound publications only.
+	nni_mqtt_qos_db_set_pipe(db, 4, "b");
+	NUTS_PASS(nni_mqtt_qos_db_store(db, 4, 8, msg, 1, 2));
+	NUTS_PASS(nni_mqtt_qos_db_new_session(db, 4, "b", true));
+	TEST_CHECK(nni_mqtt_qos_db_meta(db, 4, 8, &meta, false) == NNG_ENOENT);
+	NUTS_PASS(nni_mqtt_qos_db_meta(db, 4, 10, &meta, false));
+	TEST_CHECK(meta == 0);
+	NUTS_PASS(nni_mqtt_qos_db_new_session(db, 4, "b", false));
+	check_delivery_counts(db, 0, 0);
+	// A disabled disk limit must still allow a normal online delivery.
+	NUTS_PASS(nni_mqtt_qos_db_store(db, 4, 1, msg, 1, 0));
+	check_delivery_counts(db, 1, 1);
+	nni_msg_free(msg);
+	nni_mqtt_qos_db_close(db);
+	remove(name);
+}
+
 TEST_LIST = {
+	{ "session_bound_deliveries", test_session_bound_deliveries },
 	{ "overlapping_deliveries", test_overlapping_deliveries },
 	{ "db_init", test_db_init },
 	{ "db_pipe_set", test_pipe_set },

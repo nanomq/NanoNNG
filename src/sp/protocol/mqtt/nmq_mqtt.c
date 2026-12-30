@@ -380,7 +380,7 @@ nano_ctx_send(void *arg, nni_aio *aio)
 			    nni_msg_get_pub_qos(msg) > 0) {
 				nni_msg_clone(msg);
 				nni_qos_db_set(is_sqlite, qos_db,
-				    pipe, tmp_id, msg);
+				    pipe, tmp_id, msg, s->conf->sqlite.disk_cache_size);
 				tmp_id = tmp_id == UINT16_MAX ? 1 : tmp_id + 1;
 				log_info("msg cached for preset session %u", pipe);
 			}
@@ -624,13 +624,13 @@ static int
 nano_pipe_start(void *arg)
 {
 	bool       cert_auth; // credentials replaced by the client certificate
+	bool       resume = false;
 	char      *clientid;
 	nano_pipe *p = arg;
 	nano_pipe *old = NULL;
 	nano_sock *s = p->broker;
 	nni_msg   *msg;
 	uint8_t    rv; // reason code of CONNACK
-	uint32_t   clientid_key;
 	nni_pipe  *npipe = p->pipe;
 
 	bool is_sqlite = s->conf->sqlite.enable;
@@ -724,7 +724,7 @@ auth_verify:
 	// pipe id cannot be used in connected_cb
 	if (rv == 0) {
 		// Must set pid after ACL/Auth & before s->lock!
-		clientid_key = nanomq_siphash_32(
+		uint32_t clientid_key = nanomq_siphash_32(
 			clientid, conn_param_get_clientid_len(p->conn_param), NULL);
 		int err = nni_pipe_set_pid(npipe, clientid_key);
 		if (err != 0) {
@@ -763,12 +763,26 @@ auth_verify:
 		goto end;
 	}
 
-	log_debug("change p_id by hashing %d rv %d", clientid_key, rv);
-	bool swap = false;
-	old = nni_id_get(&s->cached_sessions, p->pipe->p_id);
-	if (old != NULL)
-		swap = nmq_session_compare(old->conn_param, p->conn_param);
-	if (p->conn_param->clean_start == 0 && swap == true) {
+	log_debug("change p_id by hashing %u rv %d", p->id, rv);
+	old = nni_id_get(&s->cached_sessions, p->id);
+	resume = !p->conn_param->clean_start && old != NULL &&
+	    nmq_session_compare(old->conn_param, p->conn_param) &&
+	    strcmp(conn_param_get_clientid(old->conn_param), clientid) == 0;
+	void *qos_db = s->conf->ext_qos_db == NULL ? NULL :
+	    nng_id_get(s->conf->ext_qos_db, p->id);
+#ifdef NNG_SUPP_SQLITE
+	// A Client ID can outlive its owner. Only a verified handoff can
+	// inherit bound deliveries. Fail before admission if isolation fails.
+	if (is_sqlite && !resume &&
+	    nni_mqtt_qos_db_new_session(s->sqlite_db, p->id, clientid,
+	        qos_db != NULL) != 0) {
+		nni_mtx_unlock(&s->lk);
+		conn_param_free(p->conn_param);
+		nni_msg_free(msg);
+		return NNG_EINTERNAL;
+	}
+#endif
+	if (resume) {
 		// The transport moves the subscription list and QoS state together
 		// under its lock. The new pipe has not started receiving yet.
 		void *empty_db = npipe->nano_qos_db;
@@ -802,14 +816,6 @@ auth_verify:
 		// clean previous session
 		old->event = true;
 		nni_atomic_swap_bool(&old->pipe->cache, false);
-#ifdef NNG_SUPP_SQLITE
-		nni_qos_db_remove_by_pipe(
-			is_sqlite, old->nano_qos_db, old->pipe->p_id);
-		nni_qos_db_remove_pipe(
-			is_sqlite, old->nano_qos_db, old->pipe->p_id);
-		nni_qos_db_remove_unused_msg(
-			is_sqlite, old->nano_qos_db);
-#endif
 		nni_id_remove(&s->cached_sessions, p->pipe->p_id);
 		log_info("cleaning session %u from cache", p->pipe->p_id);
 	}
@@ -821,21 +827,6 @@ auth_verify:
 	p->nano_qos_db             = p->pipe->nano_qos_db;
 
 	// Recover preset sessions
-	void *qos_db = NULL;
-	if (s->conf->ext_qos_db)
-		qos_db = nng_id_get(s->conf->ext_qos_db, p->pipe->p_id);
-#ifdef NNG_SUPP_SQLITE
-	if (is_sqlite) {
-		nni_qos_db_set_pipe(true, p->nano_qos_db, p->id, clientid);
-		// The database can outlive the broker. Only a resumed session
-		// or a configured preset may reuse its old packet identifiers.
-		if (p->conn_param->clean_start && qos_db == NULL) {
-			nni_qos_db_remove_by_pipe(true, p->nano_qos_db, p->id);
-		} else if (old == NULL) {
-			nni_qos_suspend(npipe, true);
-		}
-	}
-#endif
 	// Dont need to manage id_map while enable SQLite.
 	if (qos_db != NULL && !s->conf->sqlite.enable) {
 		// check sqlite compatibility
@@ -858,8 +849,7 @@ end:
 		nni_sleep_aio(s->conf->qos_duration * 1500, &p->aio_timer);
 	}
 	nni_msg_set_cmd_type(msg, CMD_CONNACK);
-	if (p->event == false) {
-		// set session present in connack
+	if (rv == 0 && resume) {
 		nmq_connack_session(msg, true);
 	}
 	nni_msg_set_conn_param(msg, p->conn_param);

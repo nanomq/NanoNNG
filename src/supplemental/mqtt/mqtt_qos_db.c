@@ -130,13 +130,7 @@ create_main_table(sqlite3 *db)
 	             " WHEN OLD.m_id > 0 AND NEW.m_id != OLD.m_id BEGIN "
 	             "DELETE FROM " table_msg " WHERE id = OLD.m_id "
 	             "AND NOT EXISTS (SELECT 1 FROM " table_main
-	             " WHERE m_id = OLD.m_id); END;"
-	             // An evicted in-flight PID still owns a window slot until
-	             // its ACK or a connection change. No payload is retained.
-	             "CREATE TEMP TRIGGER IF NOT EXISTS qos_drop_evicted "
-	             "AFTER UPDATE OF m_id, qos ON main." table_main
-	             " WHEN NEW.m_id = 0 AND (NEW.qos & 12) != 4 BEGIN "
-	             "DELETE FROM " table_main " WHERE id = NEW.id; END;";
+	             " WHERE m_id = OLD.m_id); END;";
 
 	return sqlite3_exec(db, sql, 0, 0, 0);
 }
@@ -413,38 +407,6 @@ nni_mqtt_qos_db_remove_unused_msg(sqlite3 *db)
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
 }
 
-void
-nni_mqtt_qos_db_remove_oldest_and_unused(sqlite3 *db, uint64_t limit)
-{
-	// Most publishes fit. Avoid sorting the entire queue and scanning
-	// every message on each insert. The delete trigger retires the blobs.
-	sqlite3_stmt *stmt;
-	if (sqlite3_prepare_v2(db, "SELECT count(*) FROM " table_main,
-	        -1, &stmt, NULL) != SQLITE_OK) {
-		return;
-	}
-	bool trim = sqlite3_step(stmt) == SQLITE_ROW &&
-	    (uint64_t) sqlite3_column_int64(stmt, 0) > limit;
-	sqlite3_finalize(stmt);
-	if (!trim) {
-		return;
-	}
-
-	// Prefer outstanding PUBLISHes over unsent copies. A zero m_id
-	// excludes an evicted payload from both the limit and replay.
-	const char sql[] = "UPDATE " table_main " SET m_id = 0 WHERE id IN ("
-	    "SELECT id FROM " table_main " WHERE m_id > 0 "
-	    "ORDER BY ((qos & 12) = 4) DESC, ts DESC, id DESC LIMIT -1 OFFSET ?)";
-	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
-		return;
-	}
-	sqlite3_bind_int64(stmt, 1, (sqlite3_int64) limit);
-	if (sqlite3_step(stmt) != SQLITE_DONE) {
-		log_error("Failed to trim QoS deliveries: %s", sqlite3_errmsg(db));
-	}
-	sqlite3_finalize(stmt);
-}
-
 // Look up or insert a shared payload within the delivery savepoint.
 static int64_t
 store_payload(sqlite3 *db, const uint8_t *blob, size_t len)
@@ -482,14 +444,15 @@ void
 nni_mqtt_qos_db_set(
     sqlite3 *db, uint32_t pipe_id, uint16_t packet_id, nni_msg *msg)
 {
-	(void) nni_mqtt_qos_db_store(db, pipe_id, packet_id, msg, 0);
+	(void) nni_mqtt_qos_db_store(db, pipe_id, packet_id, msg, 0, UINT64_MAX);
 }
 
 int
 nni_mqtt_qos_db_store(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id,
-    nni_msg *msg, uint32_t meta)
+    nni_msg *msg, uint32_t meta, uint64_t limit)
 {
-	const char lookup[] = "SELECT p.id, d.id FROM " table_pipe_client
+	const char lookup[] = "SELECT p.id, d.id, (SELECT count(*) FROM "
+	    table_main ") FROM " table_pipe_client
 	    " p LEFT JOIN " table_main " d ON d.p_id = p.id AND d.packet_id = ?"
 	    " WHERE p.pipe_id = ?";
 	const char insert[] = "INSERT INTO " table_main
@@ -502,12 +465,9 @@ nni_mqtt_qos_db_store(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id,
 	bool           exists;
 	int            rv  = NNG_EINTERNAL;
 	sqlite3_int64  qos = ((sqlite3_int64) meta << 2) | MQTT_DB_GET_QOS_BITS(msg);
-	size_t         len;
-	uint8_t *blob = nni_msg_serialize(MQTT_DB_GET_MSG_POINTER(msg), &len);
+	size_t         len  = 0;
+	uint8_t       *blob = NULL;
 
-	if (blob == NULL) {
-		return NNG_ENOMEM;
-	}
 	// All pipes share this connection. An ACK must not retire a payload
 	// between its lookup and the addition of another reference.
 	sqlite3_mutex_enter(mtx);
@@ -523,11 +483,23 @@ nni_mqtt_qos_db_store(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id,
 	}
 	p_id   = sqlite3_column_int64(stmt, 0);
 	exists = sqlite3_column_type(stmt, 1) != SQLITE_NULL;
+	// Enforce the shared limit inside the savepoint. The producer of
+	// the overflow loses its new copy, never another session's payload.
+	if (!exists && limit != 0 &&
+	    (uint64_t) sqlite3_column_int64(stmt, 2) >= limit) {
+		rv = NNG_ENOSPC;
+		goto rollback;
+	}
 	sqlite3_finalize(stmt);
 	stmt = NULL;
 	// Packet identifiers can wrap while an older publication is unacked.
 	if (exists && meta != 0) {
 		rv = NNG_EEXIST;
+		goto rollback;
+	}
+	blob = nni_msg_serialize(MQTT_DB_GET_MSG_POINTER(msg), &len);
+	if (blob == NULL) {
+		rv = NNG_ENOMEM;
 		goto rollback;
 	}
 	m_id = store_payload(db, blob, len);
@@ -666,19 +638,39 @@ nni_mqtt_qos_db_meta(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id,
 	return rv == (update ? SQLITE_DONE : SQLITE_ROW) ? 0 : NNG_ENOENT;
 }
 
-void
-nni_mqtt_qos_db_suspend(sqlite3 *db, uint32_t pipe_id)
+int
+nni_mqtt_qos_db_resume(sqlite3 *db, uint32_t pipe_id, uint16_t *first,
+    uint16_t *count)
 {
 	// Active (01) becomes awaiting replay (10) on the next connection.
-	const char sql[] = "UPDATE " table_main " SET qos = qos + 4 WHERE "
+	const char suspend[] = "UPDATE " table_main " SET qos = qos + 4 WHERE "
 	    "(qos & 12) = 4 AND p_id = (SELECT id FROM " table_pipe_client
 	    " WHERE pipe_id = ?)";
-	sqlite3_stmt *stmt;
-	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
-		sqlite3_bind_int64(stmt, 1, pipe_id);
-		sqlite3_step(stmt);
+	// SQLite selects the packet_id from the row with the smallest id.
+	const char backlog[] = "SELECT packet_id, count(*), min(id) FROM " table_main
+	    " WHERE p_id = (SELECT id FROM " table_pipe_client
+	    " WHERE pipe_id = ?) AND m_id > 0 AND qos >= 4";
+	sqlite3_stmt *stmt = NULL;
+	if (sqlite3_prepare_v2(db, suspend, -1, &stmt, NULL) != SQLITE_OK ||
+	    sqlite3_bind_int64(stmt, 1, pipe_id) != SQLITE_OK ||
+	    sqlite3_step(stmt) != SQLITE_DONE) {
 		sqlite3_finalize(stmt);
+		return NNG_EINTERNAL;
 	}
+	sqlite3_finalize(stmt);
+	if (count == NULL) {
+		return 0;
+	}
+	if (sqlite3_prepare_v2(db, backlog, -1, &stmt, NULL) != SQLITE_OK ||
+	    sqlite3_bind_int64(stmt, 1, pipe_id) != SQLITE_OK ||
+	    sqlite3_step(stmt) != SQLITE_ROW) {
+		sqlite3_finalize(stmt);
+		return NNG_EINTERNAL;
+	}
+	*first = (uint16_t) sqlite3_column_int(stmt, 0);
+	*count = (uint16_t) sqlite3_column_int(stmt, 1);
+	sqlite3_finalize(stmt);
+	return 0;
 }
 
 bool
@@ -698,22 +690,50 @@ nni_mqtt_qos_db_remove(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id)
 	return ok;
 }
 
+static int
+clear_deliveries(sqlite3 *db, uint32_t pipe_id, bool keep_preset)
+{
+	// Only unbound preset publications may wait for a fresh matching
+	// subscription. The upper bits hold delivery state for an old owner.
+	const char sql[] = "DELETE FROM " table_main " WHERE p_id IN "
+	    "(SELECT id FROM " table_pipe_client " WHERE pipe_id = ?1)"
+	    " AND (?2 = 0 OR qos >> 2 != 0)";
+	sqlite3_stmt *stmt = NULL;
+	int rv = NNG_EINTERNAL;
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+	    sqlite3_bind_int64(stmt, 1, pipe_id) == SQLITE_OK &&
+	    sqlite3_bind_int(stmt, 2, keep_preset) == SQLITE_OK &&
+	    sqlite3_step(stmt) == SQLITE_DONE) {
+		rv = 0;
+	}
+	sqlite3_finalize(stmt);
+	return rv;
+}
+
+void
+nni_mqtt_qos_db_reset(sqlite3 *db)
+{
+	// The broker has no authenticated sessions after a restart. Release
+	// their capacity even if the clients never reconnect. Preserve presets.
+	nni_mqtt_qos_db_update_all_pipe(db, 0);
+	if (sqlite3_exec(db, "DELETE FROM " table_main " WHERE qos >= 4",
+	        NULL, NULL, NULL) != SQLITE_OK) {
+		log_error("Failed to clear stale QoS deliveries: %s", sqlite3_errmsg(db));
+	}
+}
+
 void
 nni_mqtt_qos_db_remove_by_pipe(sqlite3 *db, uint32_t pipe_id)
 {
-	sqlite3_stmt *stmt;
-	char *sql = "DELETE FROM " table_main " AS main WHERE main.p_id = "
-	            "(SELECT pipe.id FROM " table_pipe_client ""
-	            " AS pipe where  pipe.pipe_id = ?)";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
+	(void) clear_deliveries(db, pipe_id, false);
+}
 
-	sqlite3_bind_int64(stmt, 1, pipe_id);
-	sqlite3_step(stmt);
-
-	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+int
+nni_mqtt_qos_db_new_session(sqlite3 *db, uint32_t pipe_id,
+    const char *client_id, bool preset)
+{
+	nni_mqtt_qos_db_set_pipe(db, pipe_id, client_id);
+	return clear_deliveries(db, pipe_id, preset);
 }
 
 void

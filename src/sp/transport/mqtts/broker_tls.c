@@ -62,7 +62,8 @@ struct tlstran_pipe {
 	// MQTT V5
 	uint16_t qrecv_quota;
 	uint16_t pending; // first PID deferred by Receive Maximum
-	uint32_t qsend_quota;
+	uint16_t backlog; // waiting for a send slot on this connection
+	uint16_t qsend_quota;
 };
 
 struct tlstran_ep {
@@ -811,7 +812,7 @@ tlstran_pipe_recv_cb(void *arg)
 		// Only a matching, outstanding delivery can replenish the window
 		// or trigger batch resend. Keep the receive AIO live on duplicates.
 		if (!nni_qos_ack(p->npipe, p->conf->sqlite.enable, packet_id,
-		        type, &p->qsend_quota, p->tcp_cparam->rx_max)) {
+		        type, &p->qsend_quota, &p->backlog)) {
 			nni_msg_free(msg);
 			tlstran_pipe_recv_start(p);
 			nni_mtx_unlock(&p->mtx);
@@ -960,7 +961,7 @@ tlstran_pipe_send_start_v4(tlstran_pipe *p, nni_msg *msg, nni_aio *aio)
 	bool     dup = false;
 	if (retry_pid != 0) {
 		info = nni_qos_replay(p->npipe, is_sqlite, retry_pid, msg,
-		    eff_topic, eff_tlen, &retry, &dup, NULL) ? &retry : NULL;
+		    eff_topic, eff_tlen, &retry, &dup, NULL, NULL) ? &retry : NULL;
 	} else {
 		info = nni_list_first(p->npipe->subinfol);
 	}
@@ -1041,7 +1042,7 @@ tlstran_pipe_send_start_v4(tlstran_pipe *p, nni_msg *msg, nni_aio *aio)
 		pid = retry_pid;
 		if (qos > 0 && pid == 0) {
 			pid = nni_qos_publish(p->npipe, p->conf, msg, qos, 0,
-			    fixheader & 1, NULL, &p->pending);
+			    fixheader & 1, NULL, &p->pending, NULL);
 			if (pid == 0) {
 				continue;
 			}
@@ -1243,7 +1244,8 @@ tlstran_pipe_send_start_v5(tlstran_pipe *p, nni_msg *msg, nni_aio *aio)
 	bool     dup = false;
 	if (retry_pid != 0) {
 		info = nni_qos_replay(p->npipe, is_sqlite, retry_pid, msg,
-		    eff_topic, eff_tlen, &retry, &dup, &p->qsend_quota) ? &retry : NULL;
+		    eff_topic, eff_tlen, &retry, &dup, &p->qsend_quota,
+		    &p->backlog) ? &retry : NULL;
 	} else {
 		info = nni_list_first(p->npipe->subinfol);
 	}
@@ -1311,7 +1313,8 @@ tlstran_pipe_send_start_v5(tlstran_pipe *p, nni_msg *msg, nni_aio *aio)
 			pid = retry_pid;
 			if (qos > 0 && pid == 0) {
 				pid = nni_qos_publish(pipe, p->conf, msg, qos, sub_id,
-				    fixheader & 1, &p->qsend_quota, &p->pending);
+				    fixheader & 1, &p->qsend_quota, &p->pending,
+				    &p->backlog);
 				if (pid == 0) {
 					continue;
 				}
@@ -1516,6 +1519,13 @@ tlstran_pipe_send(void *arg, nni_aio *aio)
 		nni_aio_finish(aio, NNG_ECANCELED, 0);
 		return;
 	}
+	if (nni_msg_cmd_type(msg) == CMD_CONNACK &&
+	    nni_qos_resume(p->npipe, p->conf->sqlite.enable, msg,
+	        &p->pending, p->qsend_quota ? &p->backlog : NULL) != 0) {
+		nni_mtx_unlock(&p->mtx);
+		nni_aio_finish_error(aio, NNG_EINTERNAL);
+		return;
+	}
 	if (nni_atomic_get_bool(&p->npipe->cache)) {
 		nni_qos_offline(p->npipe, p->conf, msg, p->mount_point);
 		nni_msg_free(msg);
@@ -1601,7 +1611,7 @@ tlstran_pipe_getopt(
 		}
 		nni_mtx_lock(&p->mtx);
 		int result = nni_qos_next(p->npipe, p->conf, buf,
-		    &p->pending, p->qsend_quota);
+		    &p->pending, p->qsend_quota, &p->backlog);
 		nni_mtx_unlock(&p->mtx);
 		return result;
 	}
@@ -2128,7 +2138,6 @@ tlstran_pipe_peer(void *arg)
 		nni_mtx_unlock(&p->mtx);
 		return NNG_ECLOSED;
 	}
-	nni_qos_suspend(cpipe, p->conf->sqlite.enable);
 	nni_mqtt_subinfo_move(&npipe->subinfol, &cpipe->subinfol);
 
 	// replace nano_qos_db and pid with old one.

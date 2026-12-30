@@ -18,13 +18,16 @@ typedef struct {
 #ifdef NNG_HAVE_MQTT_BROKER
 // Serialized by the MQTT transport lock. No delivery-specific allocation.
 extern uint16_t nni_qos_publish(nni_pipe *, conf *, nni_msg *, uint8_t,
-    uint32_t, bool, uint32_t *, uint16_t *);
+    uint32_t, bool, uint16_t *, uint16_t *, uint16_t *);
 extern void nni_qos_offline(nni_pipe *, conf *, nni_msg *, const char *);
-extern bool nni_qos_ack(nni_pipe *, bool, uint16_t, uint8_t, uint32_t *, uint16_t);
+extern bool nni_qos_ack(nni_pipe *, bool, uint16_t, uint8_t, uint16_t *,
+    uint16_t *);
 extern bool nni_qos_replay(nni_pipe *, bool, uint16_t, nni_msg *, const char *,
-    size_t, subinfo *, bool *, uint32_t *);
-extern int nni_qos_next(nni_pipe *, conf *, nmq_req *, uint16_t *, uint32_t);
-extern void nni_qos_suspend(nni_pipe *, bool);
+    size_t, subinfo *, bool *, uint16_t *, uint16_t *);
+extern int nni_qos_next(nni_pipe *, conf *, nmq_req *, uint16_t *, uint16_t,
+    uint16_t *);
+extern int nni_qos_resume(
+    nni_pipe *, bool, nni_msg *, uint16_t *, uint16_t *);
 #endif
 
 #define nni_qos_db_init_sqlite(db, user_path, db_name, is_broker) \
@@ -49,14 +52,13 @@ extern void nni_qos_suspend(nni_pipe *, bool);
 	}
 
 extern void     nni_qos_db_set(bool is_sqlite, void *db, uint32_t pipe_id,
-        uint16_t packet_id, nng_msg *msg);
+        uint16_t packet_id, nng_msg *msg, uint64_t limit);
 extern nng_msg *nni_qos_db_get(
     bool is_sqlite, void *db, uint32_t pipe_id, uint16_t packet_id);
 extern nng_msg *nni_qos_db_get_one(
     bool is_sqlite, void *db, uint32_t pipe_id, uint16_t *packet_id);
 extern void nni_qos_db_remove(
     bool is_sqlite, void *db, uint32_t pipe_id, uint16_t packet_id);
-extern void nni_qos_db_remove_oldest(bool is_sqlite, void *db, uint64_t limit);
 
 extern void nni_qos_db_remove_by_pipe(
     bool is_sqlite, void *db, uint32_t pipe_id);
