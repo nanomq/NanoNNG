@@ -167,6 +167,21 @@ test_connect_versions(void)
 }
 
 static void
+test_will_delay(void)
+{
+	uint8_t pkt[] = { 0x10, 26, 0, 4, 'M', 'Q', 'T', 'T', 5, 6, 0, 60,
+		0, 0, 1, 'x', 5, WILL_DELAY_INTERVAL, 0xff, 0xff, 0xff, 0xff,
+		0, 1, 't', 0, 1, 'x' };
+	conn_param *cp;
+
+	NUTS_PASS(conn_param_alloc(&cp));
+	NUTS_PASS(conn_handler(pkt, cp, sizeof(pkt)));
+	NUTS_TRUE(cp->will_delay_seconds == UINT32_MAX);
+	NUTS_TRUE(conn_param_get_will_delay_timestamp(cp) == 0);
+	conn_param_free(cp);
+}
+
+static void
 check_connack_limits(uint8_t *pkt, size_t len, uint32_t client_max,
     uint32_t configured, uint32_t advertised)
 {
@@ -400,6 +415,7 @@ NUTS_TESTS = {
 	{ "mqtt_parser ASCII and UTF-8 boundaries", test_utf8_ascii_boundaries },
 	{ "mqtt_parser CONNECT credential lengths", test_connect_credential_lengths },
 	{ "mqtt_parser CONNECT versions", test_connect_versions },
+	{ "mqtt_parser Will has no deadline before disconnect", test_will_delay },
 	{ "mqtt_parser CONNACK limits", test_connack_limits },
 	{ "mqtt_parser username replacement", test_username_replacement },
 	{ "mqtt_parser pub_extras", test_pub_extra },

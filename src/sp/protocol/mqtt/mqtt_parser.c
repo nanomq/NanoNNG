@@ -481,8 +481,8 @@ conn_param_set_will_property(conn_param *cparam, property *prop)
 	property_data *prop_data;
 	prop_data = property_get_value(prop, WILL_DELAY_INTERVAL);
 	if (prop_data) {
-		// Convert this duration to a deadline only when the wire closes.
-		cparam->will_delay_interval = (nng_time) prop_data->p_value.u32 * 1000;
+		// The Will deadline is only known once the connection closes.
+		cparam->will_delay_seconds = prop_data->p_value.u32;
 	}
 	prop_data = property_get_value(prop, PAYLOAD_FORMAT_INDICATOR);
 	if (prop_data) {
@@ -865,6 +865,7 @@ conn_param_init(conn_param *cparam)
 
 	// MQTT_v5 Will property ralation
 	cparam->will_delay_interval      = 0;
+	cparam->will_delay_seconds       = 0;
 	cparam->payload_format_indicator = 0;
 	cparam->msg_expiry_interval      = 0;
 	cparam->content_type             = NULL;

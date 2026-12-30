@@ -93,6 +93,20 @@ nni_pipe_find(nni_pipe **pp, uint32_t id)
 	return (p == NULL ? NNG_ENOENT : 0);
 }
 
+// Snapshot the wire state without retaining a pipe for a later send.
+bool
+nni_pipe_is_online(uint32_t id)
+{
+	nni_pipe *p;
+	bool      online;
+
+	nni_mtx_lock(&pipes_lk);
+	p = nni_id_get(&pipes, id);
+	online = p != NULL && !nni_pipe_is_closed(p) && !nni_pipe_get_status(p);
+	nni_mtx_unlock(&pipes_lk);
+	return online;
+}
+
 void
 nni_pipe_rele(nni_pipe *p)
 {
