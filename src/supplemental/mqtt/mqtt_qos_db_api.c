@@ -177,24 +177,53 @@ nni_qos_publish(nni_pipe *pipe, conf *cfg, nni_msg *msg, uint8_t qos,
 	return 0;
 }
 
+// Only an active delivery occupies a slot on this connection. A resumed
+// or queued copy still occupies waiting capacity until its first send.
+static bool
+retire_delivery(nni_pipe *pipe, bool sqlite, uint16_t pid, uint32_t meta,
+    uint16_t *quota, uint16_t *backlog)
+{
+	const conn_param *cp = pipe->conn_param;
+	uint32_t state = meta & QOS_STATE_MASK;
+	if (!remove_delivery(pipe, sqlite, pid)) {
+		return false;
+	}
+	if (state == QOS_ACTIVE && *quota < cp->rx_max) {
+		(*quota)++;
+	} else if ((state == QOS_RESUME || state == QOS_QUEUED) && *backlog != 0) {
+		(*backlog)--;
+	}
+	return true;
+}
+
 bool
 nni_qos_ack(nni_pipe *pipe, bool sqlite, uint16_t pid, uint8_t cmd,
     uint16_t *quota, uint16_t *backlog)
 {
-	const conn_param *cp = pipe->conn_param;
 	uint32_t meta;
 	if (delivery_meta(pipe, sqlite, pid, &meta, false) != 0 || meta == 0 ||
 	    (meta & QOS_STATE_MASK) == QOS_QUEUED ||
-	    ((meta & QOS_LEVEL2) != 0) != (cmd == CMD_PUBCOMP) ||
-	    !remove_delivery(pipe, sqlite, pid)) {
+	    ((meta & QOS_LEVEL2) != 0) != (cmd == CMD_PUBCOMP)) {
 		return false;
 	}
-	if ((meta & QOS_STATE_MASK) == QOS_ACTIVE && *quota < cp->rx_max) {
-		(*quota)++;
-	} else if ((meta & QOS_STATE_MASK) == QOS_RESUME && *backlog != 0) {
-		(*backlog)--;
+	return retire_delivery(pipe, sqlite, pid, meta, quota, backlog);
+}
+
+int
+nni_qos_drop(nni_pipe *pipe, bool sqlite, uint16_t pid, uint16_t *quota,
+    uint16_t *backlog)
+{
+	if (pid == 0) {
+		return 0; // A fresh publication has no cached delivery.
 	}
-	return true;
+	uint32_t meta;
+	int rv = delivery_meta(pipe, sqlite, pid, &meta, false);
+	if (rv != 0) {
+		// An ACK can retire the PID between selection and the send lock.
+		return rv == NNG_ENOENT ? 0 : rv;
+	}
+	return retire_delivery(pipe, sqlite, pid, meta, quota, backlog)
+	    ? 0 : NNG_EINTERNAL;
 }
 
 // The protocol has moved the verified session to this transport. Before

@@ -37,7 +37,6 @@ static void    remove_oldest_msg(
        sqlite3 *db, const char *table_name, const char *col_name, uint64_t limit) NNG_DEPRECATED;
 static void    remove_oldest_client_msg(sqlite3 *db, const char *table_name,
        uint64_t limit, int info_id);
-static int64_t get_id_by_client_id(sqlite3 *db, const char *client_id);
 static int
 create_client_msg_table(sqlite3 *db)
 {
@@ -221,28 +220,6 @@ nni_mqtt_qos_db_close(sqlite3 *db)
 	sqlite3_close(db);
 }
 
-static int64_t
-get_id_by_client_id(sqlite3 *db, const char *client_id)
-{
-	int64_t       id = 0;
-	sqlite3_stmt *stmt;
-	char          sql[] =
-	    "SELECT id FROM " table_pipe_client " WHERE client_id = ?";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-
-	sqlite3_bind_text(
-	    stmt, 1, client_id, strlen(client_id), SQLITE_TRANSIENT);
-	if (SQLITE_ROW == sqlite3_step(stmt)) {
-		id = sqlite3_column_int64(stmt, 0);
-	}
-
-	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-	return id;
-}
-
 static void
 remove_oldest_msg(
     sqlite3 *db, const char *table_name, const char *col_name, uint64_t limit)
@@ -272,24 +249,6 @@ nni_mqtt_qos_db_remove_oldest(sqlite3 *db, uint64_t limit)
 }
 
 void
-nni_mqtt_qos_db_insert_pipe(
-    sqlite3 *db, uint32_t pipe_id, const char *client_id)
-{
-	sqlite3_stmt *stmt;
-	char *        sql = "INSERT INTO " table_pipe_client ""
-	            " (pipe_id, client_id) VALUES (?, ?)";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-	sqlite3_bind_int64(stmt, 1, pipe_id);
-	sqlite3_bind_text(
-	    stmt, 2, client_id, strlen(client_id), SQLITE_TRANSIENT);
-	sqlite3_step(stmt);
-	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-}
-
-void
 nni_mqtt_qos_db_remove_pipe(sqlite3 *db, uint32_t pipe_id)
 {
 	sqlite3_stmt *stmt;
@@ -304,35 +263,43 @@ nni_mqtt_qos_db_remove_pipe(sqlite3 *db, uint32_t pipe_id)
 	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
 }
 
-void
-nni_mqtt_qos_db_update_pipe_by_clientid(
-    sqlite3 *db, uint32_t pipe_id, const char *client_id)
-{
-	sqlite3_stmt *stmt;
-	char *        sql = "UPDATE " table_pipe_client " SET pipe_id = ?"
-	            " where client_id = ?";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-	sqlite3_bind_int64(stmt, 1, pipe_id);
-	sqlite3_bind_text(
-	    stmt, 2, client_id, strlen(client_id), SQLITE_TRANSIENT);
-	sqlite3_step(stmt);
-	sqlite3_finalize(stmt);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
-}
-
-void
+int
 nni_mqtt_qos_db_set_pipe(sqlite3 *db, uint32_t pipe_id, const char *client_id)
 {
-	int64_t id = get_id_by_client_id(db, client_id);
-	if (id == 0) {
-		nni_mqtt_qos_db_insert_pipe(db, pipe_id, client_id);
-	} else {
-		// TODO: now clientid always match with pipe_id
-		nni_mqtt_qos_db_update_pipe_by_clientid(
-		    db, pipe_id, client_id);
+	const char lookup[] = "SELECT 1 FROM " table_pipe_client
+	    " WHERE client_id = ?";
+	const char insert[] = "INSERT INTO " table_pipe_client
+	    " (pipe_id, client_id) VALUES (?, ?)";
+	const char update[] = "UPDATE " table_pipe_client
+	    " SET pipe_id = ? WHERE client_id = ?";
+	sqlite3_stmt  *stmt = NULL;
+	sqlite3_mutex *mtx  = sqlite3_db_mutex(db);
+	int            rv   = NNG_EINTERNAL;
+	int            rc;
+
+	// Keep the lookup, write and change count together on the shared DB.
+	sqlite3_mutex_enter(mtx);
+	if (sqlite3_prepare_v2(db, lookup, -1, &stmt, NULL) != SQLITE_OK ||
+	    sqlite3_bind_text(stmt, 1, client_id, -1, SQLITE_STATIC) != SQLITE_OK) {
+		goto out;
 	}
+	rc = sqlite3_step(stmt);
+	if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+		goto out;
+	}
+	sqlite3_finalize(stmt);
+	stmt = NULL;
+	if (sqlite3_prepare_v2(db, rc == SQLITE_ROW ? update : insert, -1,
+	        &stmt, NULL) == SQLITE_OK &&
+	    sqlite3_bind_int64(stmt, 1, pipe_id) == SQLITE_OK &&
+	    sqlite3_bind_text(stmt, 2, client_id, -1, SQLITE_STATIC) == SQLITE_OK &&
+	    sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db) > 0) {
+		rv = 0;
+	}
+out:
+	sqlite3_finalize(stmt);
+	sqlite3_mutex_leave(mtx);
+	return rv;
 }
 
 void
@@ -635,7 +602,10 @@ nni_mqtt_qos_db_meta(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id,
 		*meta = (uint32_t) (sqlite3_column_int64(stmt, 0) >> 2);
 	}
 	sqlite3_finalize(stmt);
-	return rv == (update ? SQLITE_DONE : SQLITE_ROW) ? 0 : NNG_ENOENT;
+	if (!update && rv == SQLITE_DONE) {
+		return NNG_ENOENT;
+	}
+	return rv == (update ? SQLITE_DONE : SQLITE_ROW) ? 0 : NNG_EINTERNAL;
 }
 
 int
@@ -732,7 +702,10 @@ int
 nni_mqtt_qos_db_new_session(sqlite3 *db, uint32_t pipe_id,
     const char *client_id, bool preset)
 {
-	nni_mqtt_qos_db_set_pipe(db, pipe_id, client_id);
+	int rv = nni_mqtt_qos_db_set_pipe(db, pipe_id, client_id);
+	if (rv != 0) {
+		return rv;
+	}
 	return clear_deliveries(db, pipe_id, preset);
 }
 

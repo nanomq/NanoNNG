@@ -22,6 +22,7 @@ extern uint16_t nni_qos_publish(nni_pipe *, conf *, nni_msg *, uint8_t,
 extern void nni_qos_offline(nni_pipe *, conf *, nni_msg *, const char *);
 extern bool nni_qos_ack(nni_pipe *, bool, uint16_t, uint8_t, uint16_t *,
     uint16_t *);
+extern int nni_qos_drop(nni_pipe *, bool, uint16_t, uint16_t *, uint16_t *);
 extern bool nni_qos_replay(nni_pipe *, bool, uint16_t, nni_msg *, const char *,
     size_t, subinfo *, bool *, uint16_t *, uint16_t *);
 extern int nni_qos_next(nni_pipe *, conf *, nmq_req *, uint16_t *, uint16_t,

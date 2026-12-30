@@ -120,11 +120,8 @@ extern void     nni_mqtt_qos_db_remove_msg(sqlite3 *, nni_msg *);
 extern void     nni_mqtt_qos_db_remove_unused_msg(sqlite3 *);
 extern void     nni_mqtt_qos_db_remove_all_msg(sqlite3 *);
 extern void     nni_mqtt_qos_db_foreach(sqlite3 *, nni_idhash_cb);
-extern void     nni_mqtt_qos_db_set_pipe(sqlite3 *, uint32_t, const char *);
-extern void     nni_mqtt_qos_db_insert_pipe(sqlite3 *, uint32_t, const char *);
+extern int      nni_mqtt_qos_db_set_pipe(sqlite3 *, uint32_t, const char *);
 extern void     nni_mqtt_qos_db_remove_pipe(sqlite3 *, uint32_t);
-extern void     nni_mqtt_qos_db_update_pipe_by_clientid(
-        sqlite3 *, uint32_t, const char *);
 extern void nni_mqtt_qos_db_update_all_pipe(sqlite3 *, uint32_t);
 extern void nni_mqtt_qos_db_check_remove_msg(sqlite3 *, nni_msg *);
 

@@ -86,6 +86,7 @@ struct nano_pipe {
 	uint16_t 	ka_refresh; // ka_refresh count how many times the keepalive
 	                     	// timer has been triggered
 	bool          busy;
+	bool          drain_pending; // resume or ACK while the send AIO is busy
 	bool          event; // indicates if exposure disconnect event is valid
 	bool          connacked; // indicates if broker has replied CONNACK
 	bool          admitted; // session installed under the broker lock
@@ -112,64 +113,6 @@ nano_nni_lmq_flush(nni_lmq *lmq, bool cp)
 			conn_param_free(nni_msg_get_conn_param(msg));
 		nni_msg_free(msg);
 	}
-}
-
-
-// only use for sending lmq
-static int
-nano_nni_lmq_resize(nni_lmq *lmq, size_t cap)
-{
-	nng_msg  *msg;
-	nng_msg **newq;
-	size_t    alloc;
-	size_t    len;
-
-	alloc = 2;
-	while (alloc < cap) {
-		alloc *= 2;
-	}
-
-	newq = nni_alloc(sizeof(nng_msg *) * alloc);
-	if (newq == NULL) {
-		return (NNG_ENOMEM);
-	}
-
-	len = 0;
-	while ((len < cap) && (nni_lmq_get(lmq, &msg) == 0)) {
-		newq[len++] = msg;
-	}
-
-	// Flush anything left over.
-	nano_nni_lmq_flush(lmq, false);
-
-	nni_free(lmq->lmq_msgs, lmq->lmq_alloc * sizeof(nng_msg *));
-	lmq->lmq_msgs  = newq;
-	lmq->lmq_cap   = cap;
-	lmq->lmq_alloc = alloc;
-	lmq->lmq_mask  = alloc - 1;
-	lmq->lmq_len   = len;
-	lmq->lmq_put   = len;
-	lmq->lmq_get   = 0;
-
-	return (0);
-}
-
-void
-nano_nni_lmq_fini(nni_lmq *lmq)
-{
-	if (lmq == NULL) {
-		return;
-	}
-
-	/* Free any orphaned messages. */
-	while (lmq->lmq_len > 0) {
-		nng_msg *msg = lmq->lmq_msgs[lmq->lmq_get++];
-		lmq->lmq_get &= lmq->lmq_mask;
-		lmq->lmq_len--;
-		nni_msg_free(msg);
-	}
-
-	nni_free(lmq->lmq_msgs, lmq->lmq_alloc * sizeof(nng_msg *));
 }
 
 // The transport knows whether a cached PID has been sent before. Leave
@@ -422,7 +365,7 @@ nano_ctx_send(void *arg, nni_aio *aio)
 	if (nni_lmq_full(&p->rlmq)) {
 		// Make space for the new message.
 		if (nni_lmq_cap(&p->rlmq) <= NANO_MAX_QOS_PACKET) {
-			if ((rv = nano_nni_lmq_resize(
+			if ((rv = nni_lmq_resize(
 			         &p->rlmq, nni_lmq_cap(&p->rlmq) * 2)) != 0) {
 				log_warn("warning msg dropped!");
 				nni_msg *old;
@@ -580,7 +523,7 @@ nano_pipe_fini(void *arg)
 	nni_aio_fini(&p->aio_send);
 	nni_aio_fini(&p->aio_recv);
 	nni_aio_fini(&p->aio_timer);
-	nano_nni_lmq_fini(&p->rlmq);
+	nni_lmq_fini(&p->rlmq);
 }
 
 static int
@@ -851,6 +794,7 @@ end:
 	nni_msg_set_cmd_type(msg, CMD_CONNACK);
 	if (rv == 0 && resume) {
 		nmq_connack_session(msg, true);
+		p->drain_pending = p->conn_param->pro_ver == MQTT_PROTOCOL_VERSION_v5;
 	}
 	nni_msg_set_conn_param(msg, p->conn_param);
 	conn_param_free(p->conn_param);
@@ -893,9 +837,7 @@ close_pipe(nano_pipe *p)
 #ifdef NNG_SUPP_SQLITE
 		// Cached sessions return before close_pipe. Never clear rows
 		// already handed off to a replacement connection.
-		if (s->conf->sqlite.enable && p->conn_param->clean_start &&
-		    (p->conn_param->pro_ver != MQTT_PROTOCOL_VERSION_v5 ||
-		        p->conn_param->session_expiry_interval == 0) &&
+		if (s->conf->sqlite.enable &&
 		    (s->conf->ext_qos_db == NULL ||
 		        nng_id_get(s->conf->ext_qos_db, p->id) == NULL)) {
 			nni_qos_db_remove_by_pipe(true, p->nano_qos_db, p->id);
@@ -1054,19 +996,22 @@ nano_pipe_send_cb(void *arg)
 	nni_mtx_lock(&p->lk);
 
 	nni_aio_set_prov_data(&p->aio_send, 0);
-	if (p->connacked)
-		if (nni_lmq_get(&p->rlmq, &msg) == 0) {
-			nni_aio_set_msg(&p->aio_send, msg);
-			log_trace("rlmq msg resending! %ld msgs left\n",
-				nni_lmq_len(&p->rlmq));
-			nni_pipe_send(p->pipe, &p->aio_send);
-			nni_mtx_unlock(&p->lk);
-			return;
-		}
-
 	p->busy = false;
+	if (p->drain_pending) {
+		p->drain_pending = false;
+		if (!nni_atomic_get_bool(&p->closed) &&
+		    !nni_atomic_get_bool(&p->pipe->cache)) {
+			nano_pipe_resend(p, true);
+		}
+	}
+	if (!p->busy && p->connacked && nni_lmq_get(&p->rlmq, &msg) == 0) {
+		p->busy = true;
+		nni_aio_set_msg(&p->aio_send, msg);
+		log_trace("rlmq msg resending! %ld msgs left\n",
+		    nni_lmq_len(&p->rlmq));
+		nni_pipe_send(p->pipe, &p->aio_send);
+	}
 	nni_mtx_unlock(&p->lk);
-	return;
 }
 
 static void
@@ -1330,11 +1275,12 @@ nano_pipe_recv_cb(void *arg)
 		// rid marks packet ID of resend QoS msg
 		NNI_GET16(ptr, ackid);
 		p->rid = ackid == UINT16_MAX ? 1 : ackid + 1;
-		// A returned slot can release a deferred first transmission even
-		// when periodic retries are not batched.
-		if (s->conf->batch_resend ||
-		    (cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
-		        cparam->rx_max < UINT16_MAX)) {
+		// A resumed MQTT 5 session can have waiting PIDs even with
+		// the default Receive Maximum. Preserve an ACK racing a send.
+		if (p->busy && cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+			p->drain_pending = true;
+		} else if (s->conf->batch_resend ||
+		    cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
 			nano_pipe_resend(p, !s->conf->batch_resend);
 		}
 		nni_mtx_unlock(&p->lk);

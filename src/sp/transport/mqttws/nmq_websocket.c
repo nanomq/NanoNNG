@@ -1151,15 +1151,18 @@ wstran_pipe_send_start_v5(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 		eff_tlen  = tlen - strip_len;
 	}
 
+	uint16_t retry_pid = (uint16_t) (uintptr_t) nni_aio_get_prov_data(aio);
 	uint32_t total_len = mlen + hlen;
 	if (total_len > p->ws_param->max_packet_size) {
+		int rv = nni_qos_drop(pipe, is_sqlite, retry_pid,
+		    &p->qsend_quota, &p->backlog);
 		log_warn("msg dropped due to exceed max packet size %ld %ld!",
 		    total_len, p->ws_param->max_packet_size);
 		nni_msg_free(msg);
 		nni_aio_set_msg(aio, NULL);
 		nni_aio_list_remove(aio);
 		p->user_txaio = NULL;
-		nni_aio_finish(aio, 0, 0);
+		nni_aio_finish(aio, rv, 0);
 		return;
 	}
 
@@ -1178,7 +1181,6 @@ wstran_pipe_send_start_v5(ws_pipe *p, nni_msg *msg, nni_aio *aio)
 	subinfo *info = NULL;
 	nni_msg_alloc(&smsg, 0);
 
-	uint16_t retry_pid = (uint16_t) (uintptr_t) nni_aio_get_prov_data(aio);
 	subinfo  retry = { 0 };
 	bool     dup = false;
 	if (retry_pid != 0) {
