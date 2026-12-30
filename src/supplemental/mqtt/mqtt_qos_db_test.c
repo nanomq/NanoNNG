@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <string.h>
 
 #include "mqtt_msg.h"
@@ -388,6 +389,8 @@ test_set_client_offline_msg(void)
 {
 	sqlite3 *db = NULL;
 	nni_mqtt_qos_db_init(&db, NULL, test_db, false);
+	// The batch test leaves messages for this client on a repeated run.
+	NUTS_PASS(nni_mqtt_qos_db_remove_all_client_offline_msg(db, "emqx"));
 
 	nni_time ts = 1650944298;
 
@@ -445,7 +448,11 @@ test_remove_client_offline_msg(void)
 {
 	sqlite3 *db = NULL;
 	nni_mqtt_qos_db_init(&db, NULL, test_db, false);
-	nni_mqtt_qos_db_remove_client_offline_msg(db, 1);
+	int64_t row_id = 0;
+	nni_msg *msg = nni_mqtt_qos_db_get_client_offline_msg(db, &row_id, "emqx");
+	NUTS_ASSERT(msg != NULL);
+	nni_msg_free(msg);
+	NUTS_PASS(nni_mqtt_qos_db_remove_client_offline_msg(db, row_id));
 	nni_mqtt_qos_db_close(db);
 }
 
@@ -486,13 +493,62 @@ test_batch_insert_client_offline_msg(void)
 	nni_mqtt_qos_db_close(db);
 }
 
+static void
+check_bridge_cache(sqlite3 *db, int first_id)
+{
+	sqlite3_stmt *stmt = NULL;
+	// Both queues should keep the same interleaved sequence of rows.
+	const char *queries[] = {
+		"SELECT id FROM t_client_offline_msg ORDER BY id",
+		"SELECT id FROM t_client_msg ORDER BY id",
+	};
+	for (size_t i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
+		int id = first_id;
+		int rv;
+		NUTS_ASSERT(sqlite3_prepare_v2(db, queries[i], -1, &stmt,
+		                NULL) == SQLITE_OK);
+		while ((rv = sqlite3_step(stmt)) == SQLITE_ROW) {
+			NUTS_TRUE(sqlite3_column_int(stmt, 0) == id);
+			id++;
+		}
+		NUTS_TRUE(rv == SQLITE_DONE);
+		NUTS_TRUE(id == 7);
+		sqlite3_finalize(stmt);
+	}
+}
+
 void
 test_remove_oldest_client_offline_msg(void)
 {
 	sqlite3 *db = NULL;
-	nni_mqtt_qos_db_init(&db, NULL, test_db, false);
-	nni_mqtt_qos_db_remove_oldest_client_offline_msg(db, 0, "emqx");
+	char     name[64];
+	snprintf(name, sizeof(name), "test_bridge_cache_%08x.db",
+	    (unsigned) nng_random());
+	nni_mqtt_qos_db_init(&db, NULL, name, false);
+
+	// Each bridge queues three messages in the same second. The timestamp
+	// cannot distinguish the oldest row from its two newer neighbours.
+	const char *sql =
+	    "INSERT INTO t_client_info (id, config_name)"
+	    " VALUES (1, 'hub'), (2, 'cloud');"
+	    "INSERT INTO t_client_offline_msg (info_id, ts)"
+	    " VALUES (1, 10), (2, 9), (1, 10), (2, 9), (1, 10), (2, 9);"
+	    "INSERT INTO t_client_msg (id, packet_id, pipe_id, info_id, ts)"
+	    " SELECT id, id, 1, info_id, ts FROM t_client_offline_msg;";
+	NUTS_ASSERT(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+
+	// Zero means unlimited for both queues.
+	nni_mqtt_qos_db_remove_oldest_client_offline_msg(db, 0, "hub");
+	nni_mqtt_qos_db_remove_oldest_client_msg(db, 0, "hub");
+	check_bridge_cache(db, 1);
+
+	// Drop only the oldest hub message (id 1), keeping all cloud rows.
+	nni_mqtt_qos_db_remove_oldest_client_offline_msg(db, 2, "hub");
+	nni_mqtt_qos_db_remove_oldest_client_msg(db, 2, "hub");
+	check_bridge_cache(db, 2);
+
 	nni_mqtt_qos_db_close(db);
+	NUTS_TRUE(remove(name) == 0);
 }
 
 void 
