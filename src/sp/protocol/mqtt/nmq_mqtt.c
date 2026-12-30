@@ -89,6 +89,7 @@ struct nano_pipe {
 	bool          busy;
 	bool          disconnect_pending; // packet rejected, no more input
 	bool          event; // indicates if exposure disconnect event is valid
+	bool          offline_posted; // Cached connection already reported offline.
 	bool          connacked; // indicates if broker has replied CONNACK
 	bool          admitted; // session installed under the broker lock
 	void         *tree;  // root node of db tree
@@ -128,13 +129,18 @@ nano_event_deliver(nni_aio *aio, nni_msg *msg)
 	nni_aio_finish(aio, 0, nni_msg_len(msg));
 }
 
-// Caller holds broker->lk. On failure the caller keeps the reference.
+// Caller holds broker->lk. Wills and cached disconnects need their own
+// reference. Both terminal events transfer the session on success.
 static bool
 nano_event_post(nano_pipe *p, nni_msg *msg, uint8_t type)
 {
 	nano_sock *s = p->broker;
 	nano_ctx  *ctx;
+	bool       clone = type == CMD_LASTWILL || type == CMD_CACHED_DISCONNECT;
 
+	if (clone) {
+		conn_param_clone(p->conn_param);
+	}
 	nni_msg_set_conn_param(msg, p->conn_param);
 	nni_msg_set_cmd_type(msg, type);
 	nni_msg_set_pipe(msg, p->id);
@@ -148,6 +154,9 @@ nano_event_post(nano_pipe *p, nni_msg *msg, uint8_t type)
 	if ((nni_lmq_full(&s->waitlmq) &&
 	        nni_lmq_resize(&s->waitlmq, nni_lmq_cap(&s->waitlmq) * 2) != 0) ||
 	    nni_lmq_put(&s->waitlmq, msg) != 0) {
+		if (clone) {
+			conn_param_free(p->conn_param);
+		}
 		nni_msg_free(msg);
 		log_error("Failed to queue broker event");
 		return false;
@@ -175,11 +184,9 @@ nano_will_due(nano_pipe *p, nni_time now)
 		log_error("Failed to encode Will event");
 		return;
 	}
-	conn_param_clone(cp);
 	cp->will_flag = 0;
 	if (!nano_event_post(p, msg, CMD_LASTWILL)) {
 		cp->will_flag = 1;
-		conn_param_free(cp);
 	}
 }
 
@@ -225,9 +232,7 @@ nano_pipe_timer_cb(void *arg)
 		}
 		nni_time now = nni_clock();
 		if (p->expires_at <= now) {
-			// The terminal event also publishes any still-delayed Will.
 			nano_session_retire(p);
-			nni_atomic_set(&p->reason_code, 0x8E);
 			nni_mtx_unlock(&sock->lk);
 			nni_pipe_close(npipe);
 			return;
@@ -941,6 +946,29 @@ close_pipe(nano_pipe *p)
 	nano_nni_lmq_flush(&p->rlmq, false);
 }
 
+// Listener shutdown closes its pipes before the protocol socket. Never
+// keep a cached pipe on a retiring listener, even for an infinite session.
+static bool
+nano_listener_closed(nni_listener *listener)
+{
+	if (listener == NULL) {
+		return false;
+	}
+	if (nni_listener_hold(listener) != 0) {
+		return true;
+	}
+	nni_listener_rele(listener);
+	return false;
+}
+
+static bool
+nano_post_offline(nano_pipe *p, uint8_t type)
+{
+	nni_msg *msg = nano_msg_notify(p->conn_param,
+	    (uint8_t) nni_atomic_get(&p->reason_code), 0, false);
+	return msg != NULL && nano_event_post(p, msg, type);
+}
+
 static int
 nano_pipe_close(void *arg)
 {
@@ -951,8 +979,7 @@ nano_pipe_close(void *arg)
 
 	nni_mtx_lock(&s->lk);
 	nni_mtx_lock(&p->lk);
-	if (!p->admitted || nni_sock_is_closing(npipe->p_sock)) {
-		// No session can resume once the broker socket starts closing.
+	if (!p->admitted || nano_listener_closed(npipe->p_listener)) {
 		if (nni_atomic_get_bool(&npipe->cache)) {
 			nni_id_remove(&s->cached_sessions, p->id);
 			nni_atomic_set_bool(&npipe->cache, false);
@@ -968,9 +995,11 @@ nano_pipe_close(void *arg)
 		p->expires_at = (expiry == 0 || expiry == UINT32_MAX)
 		    ? NNI_TIME_NEVER : now + (nni_time) expiry * 1000;
 		nni_atomic_set_bool(&npipe->cache, true);
+		if (cp->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+			p->offline_posted = nano_post_offline(p, CMD_CACHED_DISCONNECT);
+		}
 		if (cp->will_flag) {
-			cp->will_delay_interval =
-			    now + (nni_time) cp->will_delay_seconds * 1000;
+			cp->will_delay_interval += now;
 			nano_will_due(p, now);
 		}
 		// Reuse the live timer and choose the next session deadline now.
@@ -987,11 +1016,15 @@ nano_pipe_close(void *arg)
 	nni_aio_close(&p->aio_recv);
 	nni_aio_close(&p->aio_timer);
 
-	if (p->event) {
-		nni_msg *msg = nano_msg_notify(cp,
-		    (uint8_t) nni_atomic_get(&p->reason_code), 0, false);
-		// If posting fails, pipe_fini still owns the session reference.
-		p->event = msg != NULL && nano_event_post(p, msg, CMD_DISCONNECT_EV);
+	if (p->event && p->offline_posted) {
+		// The connection was already reported offline. Session end
+		// makes any remaining delayed Will due immediately.
+		nni_msg *msg;
+		nano_will_due(p, NNI_TIME_NEVER);
+		p->event = nni_msg_alloc(&msg, 0) == 0 &&
+		    nano_event_post(p, msg, CMD_SESSION_END);
+	} else if (p->event) {
+		p->event = nano_post_offline(p, CMD_DISCONNECT_EV);
 	}
 	nni_mtx_unlock(&p->lk);
 	nni_mtx_unlock(&s->lk);
@@ -1319,15 +1352,20 @@ nano_pipe_recv_cb(void *arg)
 				    mqtt->var_header.disconnect.properties;
 				property_data *prop_data = property_get_value(
 				    prop, SESSION_EXPIRY_INTERVAL);
-				if (prop_data) {
-					p->conn_param
-					    ->session_expiry_interval =
-					    prop_data->p_value.u32;
+				if (prop_data != NULL) {
+					uint32_t expiry = prop_data->p_value.u32;
+					// MQTT 5 §3.14.2.2.2. An invalid DISCONNECT
+					// must not extend the session or cancel its Will.
+					if (expiry != 0 &&
+					    cparam->session_expiry_interval == 0) {
+						rv = PROTOCOL_ERROR;
+					} else {
+						cparam->session_expiry_interval = expiry;
+					}
 				}
-				if(mqtt->var_header.disconnect.reason_code == 0) {
-					p->conn_param->will_flag = 0;
-					if (p->conn_param->session_expiry_interval == 0)
-						p->conn_param->clean_start = 1;
+				if (rv == 0 &&
+				    mqtt->var_header.disconnect.reason_code == 0) {
+					cparam->will_flag = 0;
 				}
 			} else {
 				nni_atomic_set(
@@ -1348,7 +1386,11 @@ nano_pipe_recv_cb(void *arg)
 		nni_aio_set_msg(&p->aio_recv, NULL);
 		nni_mtx_unlock(&p->lk);
 		nni_msg_free(msg);
-		nni_pipe_close(p->pipe);
+		if (rv == PROTOCOL_ERROR) {
+			nano_pipe_disconnect(p, PROTOCOL_ERROR);
+		} else {
+			nni_pipe_close(p->pipe);
+		}
 		return;
 	case CMD_CONNACK:
 	case CMD_PUBLISH:

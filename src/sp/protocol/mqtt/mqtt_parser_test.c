@@ -167,7 +167,8 @@ test_connect_versions(void)
 }
 
 static void
-check_connack_limits(uint8_t *pkt, size_t len, uint32_t client_max)
+check_connack_limits(uint8_t *pkt, size_t len, uint32_t client_max,
+    uint32_t configured, uint32_t advertised)
 {
 	conn_param *cp;
 	nng_msg    *msg;
@@ -175,7 +176,7 @@ check_connack_limits(uint8_t *pkt, size_t len, uint32_t client_max)
 	property   *prop;
 	uint32_t    pos = 2, prop_len = 0;
 
-	cfg.max_packet_size        = 4096;
+	cfg.max_packet_size        = configured;
 	cfg.client_max_packet_size = 2048;
 	cfg.max_topic_alias        = 7;
 
@@ -193,7 +194,7 @@ check_connack_limits(uint8_t *pkt, size_t len, uint32_t client_max)
 	    NANO_MAX_QOS_PACKET);
 	NUTS_ASSERT(property_get_value(prop, MAXIMUM_PACKET_SIZE) != NULL);
 	NUTS_TRUE(property_get_value(prop, MAXIMUM_PACKET_SIZE)->p_value.u32 ==
-	    4096);
+	    advertised);
 	NUTS_ASSERT(property_get_value(prop, TOPIC_ALIAS_MAXIMUM) != NULL);
 	NUTS_TRUE(
 	    property_get_value(prop, TOPIC_ALIAS_MAXIMUM)->p_value.u16 == 7);
@@ -216,8 +217,10 @@ test_connack_limits(void)
 	uint8_t none[]   = { 0x10, 13, 0, 4, 'M', 'Q', 'T', 'T', 5, 2, 0, 60,
 		0, 0, 0 };
 
-	check_connack_limits(limits, sizeof(limits), 100);
-	check_connack_limits(none, sizeof(none), 2048);
+	check_connack_limits(limits, sizeof(limits), 100, 4096, 4096);
+	check_connack_limits(none, sizeof(none), 2048, 4096, 4096);
+	check_connack_limits(limits, sizeof(limits), 100, 256u << 20, 268435455);
+	check_connack_limits(none, sizeof(none), 2048, 256u << 20, 268435455);
 }
 
 static void

@@ -1553,8 +1553,11 @@ tcptran_pipe_send(void *arg, nni_aio *aio)
 
 		if (p->npipe->subinfol != NULL) {
 			NNI_LIST_FOREACH(p->npipe->subinfol, info) {
-				if (!info)
+				// SQLite does not store the publisher's pipe ID.
+				if (info->no_local &&
+				    p->npipe->p_id == nni_msg_get_pipe(msg)) {
 					continue;
+				}
 				if (topic_filtern(shared_filter_skip(info->topic),
 				        pld_pac, tlen_pac)) {
 					// keep the strongest matching subscription:

@@ -349,6 +349,15 @@ test_shared_session(void)
 		src->recv     = NULL;
 		nni_aio_finish_sync(recv, NNG_ECLOSED, 0);
 		NUTS_ASSERT(nni_pipe_get_status(src->pipe));
+		// The offline notification owns one reference. The cached
+		// session remains available for shared dispatch and resumption.
+		nng_msg *event;
+		NUTS_PASS(nng_recvmsg(sock, &event, 0));
+		NUTS_ASSERT(nng_msg_cmd_type(event) == CMD_CACHED_DISCONNECT);
+		NUTS_TRUE(nng_msg_get_conn_param(event) == src->cp);
+		conn_param_free(nng_msg_get_conn_param(event));
+		nng_msg_free(event);
+		NUTS_TRUE(conn_param_ref(src->cp) == 2);
 		unsigned hits[3] = { 0 };
 		for (unsigned j = 0; j < 6; j++) {
 			uint32_t *ids =

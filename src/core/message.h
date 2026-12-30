@@ -114,7 +114,6 @@ struct conn_param {
 	// per-listener topic prefix, NULL when the listener is unmounted
 	char              *mount_point;
 	uint32_t           session_expiry_interval;
-	uint32_t           will_delay_seconds;
 	uint32_t           max_packet_size;
 	uint16_t           rx_max;
 	uint16_t           keepalive_mqtt;
