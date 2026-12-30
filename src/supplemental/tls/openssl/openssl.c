@@ -931,6 +931,8 @@ open_config_init(nng_tls_engine_config *cfg, enum nng_tls_mode mode)
 		log_error("NNG-TLS-CFG-INIT" "error in new ctx");
 		return (NNG_ENOMEM);
 	}
+#endif
+
 #ifdef NNG_SUPP_TLS_PSK
 	if (SSL_CTX_set_app_data(cfg->ctx, cfg) != 1) {
 		SSL_CTX_free(cfg->ctx);
@@ -938,8 +940,6 @@ open_config_init(nng_tls_engine_config *cfg, enum nng_tls_mode mode)
 		return (NNG_ENOMEM);
 	}
 #endif
-#endif
-	// Set max/min version TODO
 
 	SSL_CTX_set_verify(cfg->ctx, auth_mode, NULL);
 	//SSL_CTX_set_mode(cfg->ctx, SSL_MODE_AUTO_RETRY);
@@ -1180,23 +1180,6 @@ open_config_own_cert(nng_tls_engine_config *cfg, const char *cert,
 	NNI_ARG_UNUSED(pass);
 	log_info("NNG-TLS-CFG-OWN-CERT" "config but skip");
 	return (0);
-#endif
-
-#if NNG_OPENSSL_HAVE_PASSWORD
-	char *dup = NULL;
-	if (pass != NULL) {
-		if ((dup = nng_strdup(pass)) == NULL) {
-			return (NNG_ENOMEM);
-		}
-	}
-	if (cfg->pass != NULL) {
-		nng_strfree(cfg->pass);
-	}
-	cfg->pass = dup;
-	SSL_CTX_set_default_passwd_cb_userdata(cfg->ctx, cfg);
-	SSL_CTX_set_default_passwd_cb(cfg->ctx, open_get_password);
-#else
-	(void) pass;
 #endif
 
 #ifdef TLS_EXTERN_PRIVATE_KEY
