@@ -669,12 +669,166 @@ open_conn_verified(nng_tls_engine_conn *ec)
 	return (SSL_get_verify_result(ec->ssl) == X509_V_OK);
 }
 
+/** Returns an owned peer-certificate reference, or NULL if none was supplied.
+ * The caller must release a returned reference with X509_free(). */
+static X509 *
+open_conn_get_peer_cert(nng_tls_engine_conn *ec)
+{
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+	return (SSL_get_peer_certificate(ec->ssl));
+#else
+	return (SSL_get1_peer_certificate(ec->ssl));
+#endif
+}
+
+// Returns the first commonName attribute of the peer certificate subject. As
+// in the mbedTLS engine, only string types whose bytes are already
+// ASCII/UTF-8 are accepted and values containing NUL are refused, so both
+// engines give the same result for the same certificate and the value is
+// never truncated.
+static char *
+open_conn_peer_cn(nng_tls_engine_conn *ec)
+{
+	X509 *cert = open_conn_get_peer_cert(ec);
+	if (cert == NULL) {
+		return (NULL);
+	}
+
+	X509_NAME *name = X509_get_subject_name(cert);
+	int idx = X509_NAME_get_index_by_NID(name, NID_commonName, -1);
+	char *rv = NULL;
+	if (idx >= 0) {
+		ASN1_STRING *val =
+		    X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, idx));
+#if OPENSSL_VERSION_NUMBER < 0x10100000L || defined(TLS_EXTERN_PRIVATE_KEY)
+		const unsigned char *data = ASN1_STRING_data(val);
+#else
+		const unsigned char *data = ASN1_STRING_get0_data(val);
+#endif
+		int                  len  = ASN1_STRING_length(val);
+		int                  type = ASN1_STRING_type(val);
+		if (len > 0 &&
+		    (type == V_ASN1_UTF8STRING ||
+		        type == V_ASN1_PRINTABLESTRING ||
+		        type == V_ASN1_IA5STRING) &&
+		    memchr(data, '\0', (size_t) len) == NULL &&
+		    (rv = malloc((size_t) len + 1)) != NULL) {
+			memcpy(rv, data, (size_t) len);
+			rv[len] = '\0';
+		}
+	}
+	X509_free(cert);
+	return (rv);
+}
+
+/** Returns the peer certificate subject in RFC 2253 form, allocated with
+ * malloc for the caller, or NULL without a peer certificate. */
+static char *
+open_conn_peer_subject(nng_tls_engine_conn *ec)
+{
+	X509 *cert = open_conn_get_peer_cert(ec);
+	if (cert == NULL) {
+		return (NULL);
+	}
+
+	BIO *bio = BIO_new(BIO_s_mem());
+	if (bio == NULL) {
+		X509_free(cert);
+		return (NULL);
+	}
+
+	char *rv = NULL;
+	if (X509_NAME_print_ex(bio, X509_get_subject_name(cert), 0,
+	        XN_FLAG_RFC2253) > 0) {
+		char *data;
+		long  len = BIO_get_mem_data(bio, &data);
+		if (len > 0 && (rv = malloc((size_t) len + 1)) != NULL) {
+			memcpy(rv, data, (size_t) len);
+			rv[len] = '\0';
+		}
+	}
+	BIO_free(bio);
+	X509_free(cert);
+	return (rv);
+}
+
 /************************* SSL Configuration ***********************/
+
+// open_psk holds an identity and preshared key, as in the mbedTLS engine.
+typedef struct {
+	char         *identity;
+	uint8_t      *key;
+	size_t        keylen;
+	nni_list_node node;
+} open_psk;
+
+/** Releases an unlinked PSK entry and its owned identity and key storage. */
+static void
+open_psk_free(open_psk *p)
+{
+	if (p != NULL) {
+		NNI_ASSERT(!nni_list_node_active(&p->node));
+		if (p->identity != NULL) {
+			nni_strfree(p->identity);
+		}
+		if (p->key != NULL && p->keylen != 0) {
+			OPENSSL_cleanse(p->key, p->keylen);
+			nni_free(p->key, p->keylen);
+		}
+		NNI_FREE_STRUCT(p);
+	}
+}
+
+#ifdef NNG_SUPP_TLS_PSK
+/** Client side: offers the most recently configured identity and key. */
+static unsigned int
+open_psk_client_cb(SSL *ssl, const char *hint, char *identity,
+    unsigned int max_identity_len, unsigned char *key, unsigned int max_key_len)
+{
+	nng_tls_engine_config *cfg = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
+	open_psk              *psk = nni_list_last(&cfg->psks);
+
+	NNI_ARG_UNUSED(hint);
+	if (psk == NULL || strlen(psk->identity) >= max_identity_len ||
+	    psk->keylen > max_key_len) {
+		return (0);
+	}
+	memcpy(identity, psk->identity, strlen(psk->identity) + 1);
+	memcpy(key, psk->key, psk->keylen);
+	return ((unsigned int) psk->keylen);
+}
+
+/** Server side: selects the key that belongs to the client's identity. */
+static unsigned int
+open_psk_server_cb(SSL *ssl, const char *identity, unsigned char *key,
+    unsigned int max_key_len)
+{
+	nng_tls_engine_config *cfg = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
+	open_psk              *psk;
+
+	if (identity == NULL) {
+		return (0);
+	}
+	NNI_LIST_FOREACH (&cfg->psks, psk) {
+		if (strcmp(identity, psk->identity) == 0 &&
+		    psk->keylen <= max_key_len) {
+			memcpy(key, psk->key, psk->keylen);
+			return ((unsigned int) psk->keylen);
+		}
+	}
+	return (0);
+}
+#endif
 
 static void
 open_config_fini(nng_tls_engine_config *cfg)
 {
 	trace("start cfg %p ctx %p", cfg, cfg->ctx);
+	open_psk *psk;
+	while ((psk = nni_list_first(&cfg->psks)) != NULL) {
+		nni_list_remove(&cfg->psks, psk);
+		open_psk_free(psk);
+	}
 	SSL_CTX_free(cfg->ctx);
 	if (cfg->server_name != NULL) {
 		nng_strfree(cfg->server_name);
@@ -696,7 +850,7 @@ open_config_init(nng_tls_engine_config *cfg, enum nng_tls_mode mode)
 	trace("start");
 
 	cfg->mode = mode;
-	// TODO NNI_LIST_INIT(&cfg->psks, psk, node);
+	NNI_LIST_INIT(&cfg->psks, open_psk, node);
 	if (mode == NNG_TLS_MODE_SERVER) {
 		method    = SSLv23_server_method();
 		auth_mode = SSL_VERIFY_NONE;
@@ -712,7 +866,13 @@ open_config_init(nng_tls_engine_config *cfg, enum nng_tls_mode mode)
 		log_error("NNG-TLS-CFG-INIT" "error in new ctx");
 		return (NNG_ENOMEM);
 	}
-	// Set max/min version TODO
+#ifdef NNG_SUPP_TLS_PSK
+	if (SSL_CTX_set_app_data(cfg->ctx, cfg) != 1) {
+		SSL_CTX_free(cfg->ctx);
+		cfg->ctx = NULL;
+		return (NNG_ENOMEM);
+	}
+#endif
 
 	SSL_CTX_set_verify(cfg->ctx, auth_mode, NULL);
 	//SSL_CTX_set_mode(cfg->ctx, SSL_MODE_AUTO_RETRY);
@@ -745,11 +905,50 @@ static int
 open_config_psk(nng_tls_engine_config *cfg, const char *identity,
     const uint8_t *key, size_t key_len)
 {
+#ifndef NNG_SUPP_TLS_PSK
 	NNI_ARG_UNUSED(cfg);
 	NNI_ARG_UNUSED(identity);
 	NNI_ARG_UNUSED(key);
 	NNI_ARG_UNUSED(key_len);
 	return (NNG_ENOTSUP);
+#else
+	open_psk *srch;
+	open_psk *newpsk;
+	size_t    max_identity = PSK_MAX_IDENTITY_LEN;
+
+	// A client offers the identity through open_psk_client_cb, which
+	// has to fit the terminator into the same PSK_MAX_IDENTITY_LEN bytes.
+	if (cfg->mode != NNG_TLS_MODE_SERVER) {
+		max_identity--;
+	}
+	if (key_len > PSK_MAX_PSK_LEN || strlen(identity) > max_identity) {
+		return (NNG_ECRYPTO);
+	}
+	if (((newpsk = NNI_ALLOC_STRUCT(newpsk)) == NULL) ||
+	    ((newpsk->identity = nni_strdup(identity)) == NULL) ||
+	    ((newpsk->key = nni_alloc(key_len)) == NULL)) {
+		open_psk_free(newpsk);
+		return (NNG_ENOMEM);
+	}
+	newpsk->keylen = key_len;
+	memcpy(newpsk->key, key, key_len);
+
+	if (cfg->mode == NNG_TLS_MODE_SERVER) {
+		SSL_CTX_set_psk_server_callback(cfg->ctx, open_psk_server_cb);
+	} else {
+		SSL_CTX_set_psk_client_callback(cfg->ctx, open_psk_client_cb);
+	}
+
+	NNI_LIST_FOREACH (&cfg->psks, srch) {
+		if (strcmp(srch->identity, identity) == 0) {
+			nni_list_remove(&cfg->psks, srch);
+			open_psk_free(srch);
+			break;
+		}
+	}
+	nni_list_append(&cfg->psks, newpsk);
+	return (0);
+#endif
 }
 
 static int
@@ -1275,6 +1474,8 @@ static nng_tls_engine_conn_ops open_conn_ops = {
 	.send      = open_conn_send,
 	.handshake = open_conn_handshake,
 	.verified  = open_conn_verified,
+	.peer_cn   = open_conn_peer_cn,
+	.peer_subject = open_conn_peer_subject,
 };
 
 static nng_tls_engine open_engine = {

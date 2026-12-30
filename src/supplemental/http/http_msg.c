@@ -801,6 +801,7 @@ http_req_parse_line(nni_http_req *req, void *line)
 	char *method;
 	char *uri;
 	char *version;
+	char *canon_uri;
 
 	method = line;
 	if ((uri = strchr(method, ' ')) == NULL) {
@@ -815,11 +816,31 @@ http_req_parse_line(nni_http_req *req, void *line)
 	*version = '\0';
 	version++;
 
-	if (((rv = nni_http_req_set_method(req, method)) != 0) ||
-	    ((rv = nni_http_req_set_uri(req, uri)) != 0) ||
-	    ((rv = nni_http_req_set_version(req, version)) != 0)) {
+	// This server supports origin-form request targets only.  Reject targets
+	// that do not start with '/' before canonicalization: in particular, a
+	// leading '?' must not be treated as a root path by routing and then be
+	// mistaken for its separator by a directory handler.  Fragments are only
+	// meaningful in URI references, and a backslash can become a directory
+	// separator on Windows.
+	if ((uri[0] != '/') || (strchr(uri, '#') != NULL) ||
+	    (strchr(uri, '\\') != NULL)) {
+		return (NNG_EPROTO);
+	}
+
+	if ((rv = nni_url_canonify_uri(&canon_uri, uri)) != 0) {
 		return (rv);
 	}
+	if (canon_uri[0] != '/') {
+		nni_strfree(canon_uri);
+		return (NNG_EPROTO);
+	}
+	if (((rv = nni_http_req_set_method(req, method)) != 0) ||
+	    ((rv = nni_http_req_set_uri(req, canon_uri)) != 0) ||
+	    ((rv = nni_http_req_set_version(req, version)) != 0)) {
+		nni_strfree(canon_uri);
+		return (rv);
+	}
+	nni_strfree(canon_uri);
 	req->parsed = true;
 	return (0);
 }

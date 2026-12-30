@@ -479,9 +479,11 @@ mqtt_sock_close(void *arg)
 	mqtt_sock_t *s = arg;
 	mqtt_ctx_t * ctx;
 	nni_aio *    aio;
+	nni_list     pending;
 	uint32_t     cursor = 0;
 	void        *entry;
 
+	nni_aio_list_init(&pending);
 	nni_mtx_lock(&s->mtx);
 	nni_atomic_set_bool(&s->closed, true);
 	nni_cv_wake(&s->send_ready);
@@ -505,14 +507,20 @@ mqtt_sock_close(void *arg)
 		// there should be no msg waiting
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 	}
-	// Shutdown holds the core socket lock. Defer callbacks as for queued sends.
+	// Detach pending sends under the same lock as ACK and cancellation.
+	// Removing individual IDs while visiting could resize the map.
 	while (nni_id_visit(&s->sent_unack, NULL, &entry, &cursor)) {
 		aio = entry;
 		nni_aio_set_prov_data(aio, NULL);
-		mqtt_finish_send_error(aio, NNG_ECLOSED);
+		nni_aio_list_append(&pending, aio);
 	}
 	nni_id_map_fini(&s->sent_unack);
 	nni_mtx_unlock(&s->mtx);
+
+	while ((aio = nni_list_first(&pending)) != NULL) {
+		nni_aio_list_remove(aio);
+		mqtt_finish_send_error(aio, NNG_ECLOSED);
+	}
 }
 
 static void

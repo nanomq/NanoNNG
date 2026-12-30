@@ -8,6 +8,7 @@
 //
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <nng/mqtt/mqtt_client.h>
@@ -24,6 +25,12 @@
 #endif
 
 #include <nuts.h>
+
+#include "mqtt/transport/mqtt_close_test.h"
+#include "mqtt/transport/mqtt_io_test.h"
+
+extern bool  nni_mqtt_tcptran_test_has_pipe(void *, bool);
+extern void *nni_mqtt_tcptran_test_pipe(void *, nng_stream *, uint8_t);
 
 #define MQTT_V311_NOT_AUTHORIZED 0x05
 
@@ -73,7 +80,7 @@ connack_server_accept_cb(void *arg)
 }
 
 static void
-connack_server_open(connack_server *server, uint8_t version)
+connack_server_open(connack_server *server, uint8_t version, bool scram)
 {
 	nng_msg *connmsg;
 	char     url[64];
@@ -99,6 +106,12 @@ connack_server_open(connack_server *server, uint8_t version)
 	nng_mqtt_msg_set_packet_type(connmsg, NNG_MQTT_CONNECT);
 	nng_mqtt_msg_set_connect_proto_version(connmsg, version);
 	nng_mqtt_msg_set_connect_clean_session(connmsg, true);
+	if (scram) {
+		nng_mqtt_msg_set_connect_user_name(connmsg, "user");
+		nng_mqtt_msg_set_connect_password(connmsg, "pass");
+		NUTS_PASS(nng_dialer_set_bool(
+		    server->dialer, NNG_OPT_MQTT_ENABLE_SCRAM, true));
+	}
 	NUTS_PASS(nng_dialer_set_ptr(
 	    server->dialer, NNG_OPT_MQTT_CONNMSG, connmsg));
 
@@ -132,13 +145,76 @@ test_rejected_connack_fails_negotiation(void)
 	};
 	int reason;
 
-	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
 	NUTS_FAIL(nng_dialer_start(server.dialer, 0), NNG_ECONNREFUSED);
 	NUTS_PASS(nng_dialer_get_int(
 	    server.dialer, NNG_OPT_MQTT_CONNECT_REASON, &reason));
 	NUTS_TRUE(reason == MQTT_V311_NOT_AUTHORIZED);
 	connack_server_close(&server);
 }
+
+// Connect an MQTT 5 client to a server that answers with the given bytes,
+// and return the reason code the dialer recorded. scram turns on SCRAM for
+// the CONNECT, which needs a user name and password.
+static int
+v5_negotiate(const uint8_t *reply, size_t reply_len, bool scram)
+{
+	connack_server server = { 0 };
+	int            reason;
+
+	NUTS_ASSERT(reply_len <= sizeof(server.connack));
+	memcpy(server.connack, reply, reply_len);
+	server.connack_len = reply_len;
+
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v5, scram);
+	// A rejected handshake may fail the dial or close the pipe right
+	// after it; either way the reason code tells the outcome.
+	(void) nng_dialer_start(server.dialer, 0);
+	NUTS_PASS(nng_dialer_get_int(
+	    server.dialer, NNG_OPT_MQTT_CONNECT_REASON, &reason));
+
+	connack_server_close(&server);
+	return (reason);
+}
+
+// MQTT 5 allows a CONNACK with a Property Length of 0.
+void
+test_v5_connack_without_properties(void)
+{
+	const uint8_t connack[] = { 0x20, 0x03, 0x00, 0x00, 0x00 };
+	NUTS_TRUE(v5_negotiate(connack, sizeof(connack), false) == 0);
+}
+
+void
+test_v5_connack_with_properties(void)
+{
+	// Receive Maximum = 65534
+	const uint8_t connack[] = { 0x20, 0x06, 0x00, 0x00, 0x03, 0x21, 0xff,
+		0xfe };
+	NUTS_TRUE(v5_negotiate(connack, sizeof(connack), false) == 0);
+}
+
+// Without enhanced authentication the server must not send AUTH, and an
+// AUTH must never complete the handshake as if it were a CONNACK.
+void
+test_v5_auth_instead_of_connack(void)
+{
+	const uint8_t auth[]       = { 0xf0, 0x02, 0x18, 0x00 };
+	const uint8_t auth_props[] = { 0xf0, 0x05, 0x18, 0x03, 0x1f, 0x00,
+		0x00 };
+	NUTS_TRUE(v5_negotiate(auth, sizeof(auth), false) != 0);
+	NUTS_TRUE(v5_negotiate(auth_props, sizeof(auth_props), false) != 0);
+}
+
+#ifdef SUPP_SCRAM
+// With SCRAM the CONNACK must carry the server-final message.
+void
+test_v5_scram_connack_without_properties(void)
+{
+	const uint8_t connack[] = { 0x20, 0x03, 0x00, 0x00, 0x00 };
+	NUTS_TRUE(v5_negotiate(connack, sizeof(connack), true) != 0);
+}
+#endif
 
 static nng_msg *
 publish_msg(uint8_t qos, uint8_t payload)
@@ -274,7 +350,7 @@ test_qos0_sends_in_order_after_connect(void)
 		0x30, 11, 0, 8, 'o', 'u', 't', '/', 't', 'e', 's', 't', 0,
 	};
 
-	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
 	sender.sock = server.socket;
 	sender.msg  = publish_msg(0, 0);
 	NUTS_PASS(nng_atomic_alloc(&sender.state));
@@ -337,7 +413,7 @@ test_ack_results(uint8_t version)
 		{ .topic = topics[0], .qos = 1 }, { .topic = topics[1], .qos = 2 },
 	};
 	nng_aio *aio, *wire;
-	connack_server_open(&server, version);
+	connack_server_open(&server, version, false);
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
 	nng_aio_set_timeout(aio, 3000);
@@ -430,7 +506,7 @@ test_offline_subscriptions(void)
 	nng_ctx  ctx;
 	nng_msg *msg;
 
-	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
 	nng_aio_set_timeout(wire, 3000);
@@ -520,7 +596,7 @@ test_recv_on_disconnect(void)
 	nni_aio         notify;
 	nng_msg        *msg;
 
-	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
 	NUTS_PASS(nng_ctx_open(&receiver.ctx, server.socket));
 	NUTS_ASSERT(nng_dialer_start(server.dialer, 0) == 0);
 	nng_aio_wait(server.accept_aio);
@@ -565,13 +641,16 @@ wake_on_disconnect(nng_pipe pipe, nng_pipe_ev ev, void *arg)
 static void
 test_qos1_timeout_preserves_queued_send(void)
 {
-	connack_server server = { .connack = { 0x20, 0x02, 0, 0 } };
+	connack_server server = {
+		.connack     = { 0x20, 0x02, 0, 0 },
+		.connack_len = 4,
+	};
 	nng_aio *unacked, *queued, *wire;
 	uint8_t publish[15]; // Header, "out/test", packet ID and one payload byte.
 	uint8_t ack[] = { 0x40, 2, 0, 0 };
 	int rv;
 
-	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
 	NUTS_PASS(nng_aio_alloc(&unacked, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&queued, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
@@ -579,6 +658,9 @@ test_qos1_timeout_preserves_queued_send(void)
 	NUTS_PASS(nng_dialer_set_ms(server.dialer, NNG_OPT_RECONNMINT, 20));
 	NUTS_PASS(nng_dialer_start(server.dialer, 0));
 	nng_aio_wait(server.accept_aio);
+	NUTS_ASSERT(nng_aio_result(server.accept_aio) == 0 && server.stream != NULL);
+	nng_aio_wait(server.send_aio);
+	NUTS_PASS(nng_aio_result(server.send_aio));
 	read_connect(&server, wire);
 
 	nng_aio_set_timeout(unacked, 1500);
@@ -607,6 +689,8 @@ test_qos1_timeout_preserves_queued_send(void)
 	}
 	NUTS_ASSERT(!nng_aio_busy(unacked));
 	NUTS_TRUE(nng_aio_result(unacked) == NNG_ECANCELED);
+	NUTS_TRUE(nng_aio_get_msg(unacked) == NULL);
+	NUTS_TRUE(nng_aio_get_prov_data(unacked) == NULL);
 	NUTS_ASSERT(nng_aio_busy(queued));
 
 	nng_aio_set_timeout(server.accept_aio, 3000);
@@ -628,6 +712,8 @@ test_qos1_timeout_preserves_queued_send(void)
 	    nuts_stream_send_start(server.stream, ack, sizeof(ack))));
 	nng_aio_wait(queued);
 	NUTS_PASS(nng_aio_result(queued));
+	NUTS_TRUE(nng_aio_get_msg(queued) == NULL);
+	NUTS_TRUE(nng_aio_get_prov_data(queued) == NULL);
 
 done:
 	connack_server_close(&server);
@@ -635,6 +721,35 @@ done:
 	nng_aio_free(unacked);
 	nng_aio_free(queued);
 	nng_aio_free(wire);
+}
+
+static void
+test_close_during_io(void)
+{
+	mqtt_test_close_io("mqtt-tcp://127.0.0.1:1883",
+	    nni_mqtt_tcptran_test_pipe);
+}
+
+static const mqtt_close_config tcp_config = {
+	.has_pipe = nni_mqtt_tcptran_test_has_pipe,
+};
+
+static void
+test_close_while_receiving(void)
+{
+	close_while_receiving(&tcp_config, 200);
+}
+
+static void
+test_close_while_negotiating(void)
+{
+	close_while_negotiating(&tcp_config, false);
+}
+
+static void
+test_close_unmatched_pipe(void)
+{
+	close_while_negotiating(&tcp_config, true);
 }
 
 #ifdef NNG_SUPP_SQLITE
@@ -712,7 +827,7 @@ test_sendmsg_errors(void)
 	nng_msg *msg;
 	nni_aio  pending, async_send;
 
-	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
 	NUTS_PASS(nng_socket_set_ms(
 	    server.socket, NNG_OPT_MQTT_RETRY_INTERVAL, 60000));
 
@@ -811,7 +926,7 @@ test_cancel_and_reuse_send(void)
 		.topic = { .buf = (uint8_t *) "out/test", .length = 8 }, .qos = 1
 	};
 
-	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311, false);
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
 	nng_aio_set_timeout(wire, 3000);
@@ -922,7 +1037,7 @@ test_fragmented_connack(void)
 		.fragment = true,
 	};
 	int reason;
-	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v5);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v5, false);
 	NUTS_PASS(nng_dialer_start(server.dialer, 0));
 	NUTS_PASS(nng_dialer_get_int(
 	    server.dialer, NNG_OPT_MQTT_CONNECT_REASON, &reason));
@@ -931,6 +1046,17 @@ test_fragmented_connack(void)
 }
 
 NUTS_TESTS = {
+	{ "v5 CONNACK without properties", test_v5_connack_without_properties },
+	{ "v5 CONNACK with properties", test_v5_connack_with_properties },
+	{ "v5 AUTH instead of CONNACK", test_v5_auth_instead_of_connack },
+#ifdef SUPP_SCRAM
+	{ "v5 SCRAM CONNACK without properties",
+	    test_v5_scram_connack_without_properties },
+#endif
+	{ "close during I/O completion", test_close_during_io },
+	{ "close while receiving", test_close_while_receiving },
+	{ "close while negotiating", test_close_while_negotiating },
+	{ "close unmatched pipe", test_close_unmatched_pipe },
 	{ "client ACK results", test_client_ack_results },
 	{ "fragmented CONNACK", test_fragmented_connack },
 	{ "rejected CONNACK fails negotiation",
