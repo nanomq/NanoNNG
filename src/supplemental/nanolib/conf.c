@@ -8,6 +8,7 @@
 
 #include "nng/supplemental/nanolib/conf.h"
 #include "core/nng_impl.h"
+#include "conf_impl.h"
 #include "conf_uds.h"
 #include "nng/nng.h"
 #include "nng/supplemental/nanolib/cJSON.h"
@@ -688,6 +689,13 @@ void
 conf_parse(conf *nanomq_conf)
 {
 	log_add_console(NNG_LOG_INFO, NULL);
+	(void) nni_conf_parse_legacy(nanomq_conf);
+	log_clear_callback();
+}
+
+int
+nni_conf_parse_legacy(conf *nanomq_conf)
+{
 	const char *conf_path = nanomq_conf->conf_file;
 
 	if (conf_path == NULL || !nano_file_exists(conf_path)) {
@@ -695,7 +703,7 @@ conf_parse(conf *nanomq_conf)
 			log_warn("Configure file [%s] or [%s] not found or "
 			          "unreadable",
 			    conf_path, CONF_PATH_NAME);
-			return;
+			return NNG_ENOENT;
 		} else {
 			conf_path = CONF_PATH_NAME;
 		}
@@ -723,9 +731,7 @@ conf_parse(conf *nanomq_conf)
 
 	conf_auth_parse(&config->auths, conf_path);
 	conf_auth_http_parse(&config->auth_http, conf_path);
-
-	log_clear_callback();
-
+	return 0;
 }
 
 #if defined(ENABLE_LOG)

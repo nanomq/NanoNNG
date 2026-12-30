@@ -1,4 +1,5 @@
 #include "nng/supplemental/nanolib/conf.h"
+#include "nng/supplemental/nanolib/nanolib.h"
 
 #include "nuts.h"
 
@@ -295,13 +296,43 @@ test_get_time_days(void)
 	// If not supported, should fail gracefully
 }
 
+static void
+test_bridge_send_queue(void)
+{
+	const struct {
+		const char *value;
+		size_t      initial;
+		size_t      expected;
+	} cases[] = {
+		{ "0", 24, 0 }, { "32", 24, 32 }, { NULL, 24, 24 },
+		{ NULL, 8, 8 }, { "0", 8, 0 }, { "-1", 8, 8 }, { "1.5", 8, 8 },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		conf_bridge_node node = { 0 };
+		conf_sqlite defaults = { 0 };
+		cJSON *obj = cJSON_Parse(
+		    "{\"test\":{\"server\":\"mqtt-tcp://localhost:1883\"}}");
+		NUTS_ASSERT(obj != NULL);
+		cJSON *bridge = cJSON_GetObjectItem(obj, "test");
+		if (cases[i].value != NULL) {
+			NUTS_ASSERT(cJSON_AddItemToObject(bridge, "max_send_queue_len",
+			    cJSON_Parse(cases[i].value)));
+		}
+		conf_bridge_node_init(&node);
+		node.max_send_queue_len = cases[i].initial;
+		conf_bridge_node_parse(&node, &defaults, bridge);
+		NUTS_ASSERT(node.ctx_msgs != NULL);
+		NUTS_TRUE(nng_lmq_cap(node.ctx_msgs) == cases[i].expected);
+		conf_bridge_node_destroy(&node);
+		cJSON_Delete(obj);
+	}
+}
+
 #if defined(NNG_PLATFORM_POSIX) && !defined(__ZEPHYR__)
 #include <unistd.h>
-#endif
-#if defined(NNG_PLATFORM_POSIX) && !defined(__ZEPHYR__)
-// Exercise the HOCON parser, including quoted octal vs numeric permissions.
+
 static conf *
-parse_uds_config(const char *text)
+temp_config(const char *text)
 {
 	char path[] = "nmq-uds-XXXXXX";
 	int  fd     = mkstemp(path);
@@ -311,8 +342,44 @@ parse_uds_config(const char *text)
 
 	conf *cfg = get_test_conf(path);
 	NUTS_ASSERT(cfg != NULL);
+	return cfg;
+}
+
+static void
+count_reload_log(log_event *ev)
+{
+	if (strcmp(ev->fmt, "reload marker") == 0) {
+		(*(int *) ev->udata)++;
+	}
+}
+
+static void
+test_conf_reload(void)
+{
+	int logged = 0;
+	NUTS_PASS(log_add_callback(
+	    count_reload_log, &logged, NNG_LOG_WARN, NULL, NULL));
+	for (int i = 0; i < 2; ++i) {
+		bool hocon = i != 0;
+		conf *cfg = temp_config(hocon ? "mqtt.property_size = 85\n"
+		                              : "property_size = 85\n");
+		NUTS_PASS(conf_parse_reload(cfg, hocon));
+		NUTS_TRUE(cfg->property_size == 85);
+		log_log(NNG_LOG_WARN, __FILE__, __LINE__, __func__, "reload marker");
+		NUTS_TRUE(logged == i + 1);
+		NUTS_ASSERT(unlink(cfg->conf_file) == 0);
+		conf_fini(cfg);
+	}
+	log_clear_callback();
+}
+
+// Exercise the HOCON parser, including quoted octal vs numeric permissions.
+static conf *
+parse_uds_config(const char *text)
+{
+	conf *cfg = temp_config(text);
 	conf_parse_ver2(cfg, false);
-	NUTS_ASSERT(unlink(path) == 0);
+	NUTS_ASSERT(unlink(cfg->conf_file) == 0);
 	NUTS_ASSERT(cfg->ext_qos_db != NULL); // parse reached the listener section
 	return cfg;
 }
@@ -359,29 +426,40 @@ test_conf_uds_listeners(void)
 static void
 test_conf_exchange_uds(void)
 {
-	const char *endpoints[] = {
-		"exchange_client.raw.uds_url = \"/tmp/query.sock\"\n"
-		"exchange_client.raw.permissions = \"0660\"\n",
-		"exchange_client.raw.exchange_url = \"ipc:///tmp/query.sock\"\n",
-		"exchange_client.raw.uds_url = \"http+uds:///tmp/query.sock\"\n",
+	const struct {
+		const char *endpoint;
+		int         mode;
+		bool        invalid;
+	} cases[] = {
+		{ "uds_url = \"/tmp/query.sock\"\n"
+		  "exchange_client.raw.permissions = \"0660\"", 0660, false },
+		{ "uds_url = \"/tmp/query.sock\"", 0600, false },
+		{ "uds_url = \"http+uds:///tmp/query.sock\"", -1, true },
+		{ "exchange_url = \"ipc:///tmp/query.sock\"", -1, false },
+		{ "exchange_url = \"ipc:///tmp/query.sock\"\n"
+		  "exchange_client.raw.permissions = \"0660\"", 0660, false },
+		{ "exchange_url = \"ipc:///tmp/query.sock\"\n"
+		  "exchange_client.raw.permissions = \"0688\"", -1, true },
 	};
-	for (size_t i = 0; i < sizeof(endpoints) / sizeof(endpoints[0]); ++i) {
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
 		char text[512];
 		snprintf(text, sizeof(text),
-		    "%sexchange_client.raw.exchange {\n"
+		    "exchange_client.raw.%s\nexchange_client.raw.exchange {\n"
 		    " name = \"signal\"\n topic = \"raw/sample\"\n"
 		    " ringbus { name = \"rawbus\", cap = 8, fullOp = 2 }\n}\n",
-		    endpoints[i]);
+		    cases[i].endpoint);
 		conf *cfg = parse_uds_config(text);
 		NUTS_ASSERT(cfg->exchange.count == 1);
 		conf_exchange_node *node = cfg->exchange.nodes[0];
-		if (i == 2) {
-			NUTS_TRUE(cfg->uds_invalid && node->exchange_url == NULL);
+		NUTS_TRUE(cfg->uds_invalid == cases[i].invalid);
+		if (cases[i].invalid) {
+			if (strncmp(cases[i].endpoint, "uds_url", 7) == 0) {
+				NUTS_TRUE(node->exchange_url == NULL);
+			}
 		} else {
-			NUTS_TRUE(!cfg->uds_invalid);
 			NUTS_ASSERT(node->exchange_url != NULL);
 			NUTS_MATCH(node->exchange_url, "ipc:///tmp/query.sock");
-			NUTS_TRUE(node->uds_permissions == (i == 0 ? 0660 : -1));
+			NUTS_TRUE(node->uds_permissions == cases[i].mode);
 		}
 		conf_fini(cfg);
 	}
@@ -447,7 +525,9 @@ NUTS_TESTS = {
    {"get size", test_get_size},
    {"get time", test_get_time},
    {"conf parse v2", test_conf_parse_ver2},
+   {"Bridge send queue", test_bridge_send_queue},
 #if defined(NNG_PLATFORM_POSIX) && !defined(__ZEPHYR__)
+   {"Reload preserves log callbacks", test_conf_reload},
    {"UDS listeners", test_conf_uds_listeners},
 #ifdef SUPP_PARQUET
    {"Exchange UDS", test_conf_exchange_uds},

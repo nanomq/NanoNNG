@@ -1,4 +1,5 @@
 #include "core/nng_impl.h"
+#include "conf_impl.h"
 #include "conf_uds.h"
 
 #include "nng/supplemental/nanolib/nanolib.h"
@@ -15,6 +16,7 @@
 #include "nng/supplemental/nanolib/ringbuffer.h"
 #include "supplemental/base64/base64.h"
 #include <ctype.h>
+#include <limits.h>
 #include <string.h>
 
 
@@ -1889,7 +1891,18 @@ conf_bridge_node_parse(
 	update_bridge_node_vin(node, CONF_NODE_SUBSCRIPTION);
 	update_bridge_node_vin(node, CONF_NODE_FORWARD);
 	hocon_read_num(node, max_recv_queue_len, obj);
-	hocon_read_num(node, max_send_queue_len, obj);
+	// Explicit zero disables the node queue. Omission retains the default
+	// or the previous value inherited by a bridge reload candidate.
+	cJSON *queue_len = cJSON_GetObjectItem(obj, "max_send_queue_len");
+	if (queue_len != NULL) {
+		double count = queue_len->valuedouble;
+		if (cJSON_IsNumber(queue_len) && count >= 0 && count <= INT_MAX &&
+		    count <= SIZE_MAX / sizeof(void *) / 2 && count == (size_t) count) {
+			node->max_send_queue_len = (size_t) count;
+		} else {
+			log_error("max_send_queue_len must be a non-negative integer within range");
+		}
+	}
 	if (node->ctx_msgs == NULL)
 		nng_lmq_alloc(&node->ctx_msgs, node->max_send_queue_len);
 	hocon_read_num(node, resend_interval, obj);
@@ -2433,6 +2446,14 @@ conf_exchange_parse_ver2(conf *config, cJSON *jso)
 			}
 		} else {
 			hocon_read_str(node, exchange_url, node_item);
+			// Legacy IPC endpoints use the platform default unless a
+			// mode is explicitly requested.
+			if (node->exchange_url != NULL &&
+			    strncmp(node->exchange_url, "ipc://", 6) == 0 &&
+			    cJSON_GetObjectItem(node_item, "permissions") != NULL &&
+			    !uds_permissions(node_item, &node->uds_permissions)) {
+				config->uds_invalid = true;
+			}
 		}
 		hocon_read_num(node, limit_frequency, node_item);
 
@@ -3102,14 +3123,27 @@ conf_parse_ver2(conf *config, bool is_reload)
 {
 	if (!is_reload)
 		log_add_console(NNG_LOG_INFO, NULL);
+	(void) conf_parse_reload(config, true);
+	if (!is_reload)
+		log_clear_callback();
+}
+
+int
+conf_parse_reload(conf *config, bool hocon)
+{
+	if (config == NULL) {
+		return NNG_EINVAL;
+	}
+	if (!hocon) {
+		return nni_conf_parse_legacy(config);
+	}
 	const char *conf_path = config->conf_file;
 	if (conf_path == NULL || !nano_file_exists(conf_path)) {
 		if (!nano_file_exists(CONF_PATH_NAME)) {
 			log_error("Configure file [%s] or [%s] not found or "
 			          "unreadable",
 			    conf_path, CONF_PATH_NAME);
-			log_clear_callback();
-			return;
+			return NNG_ENOENT;
 		} else {
 			conf_path = CONF_PATH_NAME;
 		}
@@ -3150,11 +3184,9 @@ conf_parse_ver2(conf *config, bool is_reload)
 #endif
 
 		cJSON_Delete(jso);
+		return 0;
 	}
-	if (!is_reload)
-		log_clear_callback();
-
-	return;
+	return NNG_EINVAL;
 }
 
 #if defined(SUPP_ZMQ_GATEWAY)
