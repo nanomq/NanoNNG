@@ -367,9 +367,6 @@ tlstran_pipe_nego_cb(void *arg)
 		         p->conn_buf, p->tcp_cparam, p->wantrxhead)) == 0) {
 			nng_free(p->conn_buf, p->wantrxhead);
 			p->conn_buf = NULL;
-			nni_list_remove(&ep->negopipes, p);
-			nni_list_append(&ep->waitpipes, p);
-			tlstran_ep_match(ep);
 			// connection packet handled successfully. clone it for protocol or app layer
 			conn_param_clone(p->tcp_cparam);
 			// Connection is accepted.
@@ -380,6 +377,10 @@ tlstran_pipe_nego_cb(void *arg)
 					p->tcp_cparam->properties = property_alloc();
 				}
 			}
+			// Matching can start CONNACK on another thread immediately.
+			nni_list_remove(&ep->negopipes, p);
+			nni_list_append(&ep->waitpipes, p);
+			tlstran_ep_match(ep);
 			nni_mtx_unlock(&ep->mtx);
 			return;
 		} else {
@@ -1568,12 +1569,6 @@ tlstran_pipe_getopt(
 				    is_sqlite, p->npipe->nano_qos_db, rmsg);
 				nni_qos_db_remove(is_sqlite,
 				    p->npipe->nano_qos_db, p->npipe->p_id, pid);
-				// sqlite get_one returns a solely-owned deserialized
-				// msg; free it on the expired path like the sibling
-				// branch below does, otherwise it leaks
-				if (is_sqlite) {
-					nni_msg_free(rmsg);
-				}
 				continue;
 
 			} else if ((ntime - mtime) >= (long unsigned) qos_duration * 1250) {

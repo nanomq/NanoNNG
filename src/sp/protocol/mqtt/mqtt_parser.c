@@ -812,7 +812,7 @@ nmq_connack_encode(nng_msg *msg, conf *conf, conn_param *cparam, uint8_t reason)
 	nni_msg_append(msg, &reason, 1);
 
 	if (cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5 && cparam->properties != NULL) {
-		property *prop = property_get(cparam->properties,
+		property *prop = mqtt_property_get(cparam->properties,
 						TOPIC_ALIAS_MAXIMUM);
 		if (prop != NULL) {
 			// reuse client property to advertise max topic alias
@@ -822,7 +822,7 @@ nmq_connack_encode(nng_msg *msg, conf *conf, conn_param *cparam, uint8_t reason)
 				conf->max_topic_alias);
 			property_append(cparam->properties, prop_alias);
 		}
-		prop = property_get(cparam->properties, MAXIMUM_PACKET_SIZE);
+		prop = mqtt_property_get(cparam->properties, MAXIMUM_PACKET_SIZE);
 		if (cparam->max_packet_size == 0) {
 			// set default max packet size for client
 			cparam->max_packet_size = conf == NULL
@@ -1378,11 +1378,13 @@ nano_msg_notify(conn_param *cparam, uint8_t code, uint8_t retain, bool online)
 		snprintf(buff, 256, CONNECT_MSG, username, nni_timestamp(),
 		    proto_name, cparam->keepalive_mqtt, code, cparam->pro_ver,
 		    clientid, cparam->clean_start, ip_addr);
-		log_warn("%s online!", clientid);
+		log_warn("*** online!");
+		log_debug("%s online!", clientid);
 	} else {
 		snprintf(buff, 256, DISCONNECT_MSG, username, nni_timestamp(),
 		    code, clientid, ip_addr);
-		log_warn("%s offline!", clientid);
+		log_warn("*** offline!");
+		log_debug("%s offline!", clientid);
 	}
 
     string.body = buff;

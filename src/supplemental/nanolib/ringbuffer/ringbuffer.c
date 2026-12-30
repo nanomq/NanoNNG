@@ -29,10 +29,10 @@ static inline int ringBuffer_get_msgs(ringBuffer_t *rb, unsigned int *count, nng
 
 	for (i = rb->head; i < rb->size; i++) {
 		i = i % rb->cap;
-		nng_msg *msg = rb->msgs[i].data;
-		nng_msg_set_proto_data(msg, NULL, (void *)(uintptr_t)rb->msgs[i].key);
-
-		newList[j] = msg;
+		/* Leave MQTT proto_data on the message. The ring key is
+		 * nng_msg_get_timestamp(); overwriting proto_data frees the
+		 * publish payload and makes stream_msg_payload() crash. */
+		newList[j] = rb->msgs[i].data;
 
 		j++;
 		if (j == *count) {
@@ -915,6 +915,13 @@ int ringBuffer_set_fullOp(ringBuffer_t *rb, enum fullOption fullOp)
 	return 0;
 }
 
+/* Logical slot i lives at (head + i) % cap, including after the ring wraps. */
+static unsigned int
+ring_logical_index(const ringBuffer_t *rb, unsigned int logical)
+{
+	return (rb->head + logical) % rb->cap;
+}
+
 int ringBuffer_enqueue(ringBuffer_t *rb,
 					   uint64_t key,
 					   void *data,
@@ -961,6 +968,20 @@ int ringBuffer_enqueue(ringBuffer_t *rb,
 				return -1;
 			}
 		}
+	}
+
+	/* Key-range searches rely on keys being non-decreasing along the
+	 * logical sequence. Reject a key that would break that order, equal
+	 * keys are allowed. Checked after full handling on purpose: the
+	 * RB_FULL_RETURN/RB_FULL_FILE paths drain the ring first, which
+	 * legitimately restarts the key sequence. */
+	if (rb->size > 0 &&
+	    key < rb->msgs[ring_logical_index(rb, rb->size - 1)].key) {
+		log_error("Ring buffer key %llu is smaller than the last key %llu, enqueue rejected\n",
+		    (unsigned long long) key,
+		    (unsigned long long) rb->msgs[ring_logical_index(rb, rb->size - 1)].key);
+		nng_mtx_unlock(rb->ring_lock);
+		return -1;
 	}
 
 	ringBufferMsg_t *msg = &rb->msgs[rb->tail];
@@ -1163,97 +1184,129 @@ int ringBuffer_search_msg_by_key(ringBuffer_t *rb, uint64_t key, nng_msg **msg)
 }
 
 /*
- * binary search, only for ringbuffer head is 0
+ * Binary search over the live range. Keys are non-decreasing along the
+ * logical sequence (enforced by ringBuffer_enqueue), so a wrapped ring
+ * (head != 0) is searched the same way.
  */
-int ringBuffer_search_msgs_fuzz(ringBuffer_t *rb,
+static int ringBuffer_search_msgs_fuzz_impl(ringBuffer_t *rb,
 								uint64_t start,
 								uint64_t end,
 								uint32_t *count,
-								nng_msg ***list)
+								nng_msg ***list,
+								bool retain)
 {
 	uint32_t low = 0;
 	uint32_t high = 0;
 	uint32_t mid = 0;
 	uint32_t start_index = 0;
 	uint32_t end_index = 0;
+	uint64_t first_key;
+	uint64_t last_key;
+
+	if (rb == NULL || count == NULL || list == NULL) {
+		return -1;
+	}
+	*count = 0;
+	*list = NULL;
 
 	nng_mtx_lock(rb->ring_lock);
-	if (rb == NULL || rb->size == 0 || count == NULL || list == NULL) {
+	if (rb->size == 0 || rb->cap == 0 || rb->msgs == NULL) {
 		nng_mtx_unlock(rb->ring_lock);
 		return -1;
 	}
 
-	if (start > end ||
-		start > rb->msgs[rb->head + rb->size - 1].key ||
-		end < rb->msgs[rb->head].key) {
+	/* Keys are non-decreasing along the live range, so the endpoints
+	 * are the min/max keys: only fully disjoint ranges are rejected. */
+	first_key = rb->msgs[rb->head].key;
+	last_key  = rb->msgs[ring_logical_index(rb, rb->size - 1)].key;
+	if (start > end || start > last_key || end < first_key) {
 		nng_mtx_unlock(rb->ring_lock);
 		return -1;
 	}
 
-	if (rb->head != 0) {
-		log_error("Ringbuffer head is not 0, can not use binary search\n");
-		nng_mtx_unlock(rb->ring_lock);
-		return -1;
-	}
-
-	low	= rb->head;
-	high = rb->head + rb->size - 1;
+	low  = 0;
+	high = rb->size - 1;
 	while (low < high) {
 		mid = (low + high) / 2;
-		if (rb->msgs[mid].key < start) {
+		if (rb->msgs[ring_logical_index(rb, mid)].key < start) {
 			low = mid + 1;
 		} else {
 			high = mid;
 		}
 	}
 
-	if (rb->msgs[high].key >= start) {
+	if (rb->msgs[ring_logical_index(rb, high)].key >= start) {
 		start_index = high;
 	} else {
 		nng_mtx_unlock(rb->ring_lock);
 		return -1;
 	}
 
-	low	= rb->head;
-	high = rb->head + rb->size - 1;
+	low  = 0;
+	high = rb->size - 1;
 	while (low < high) {
 		mid = (low + high + 1) / 2;
-		if (rb->msgs[mid].key <= end) {
+		if (rb->msgs[ring_logical_index(rb, mid)].key <= end) {
 			low = mid;
 		} else {
 			high = mid - 1;
 		}
 	}
 
-	if (rb->msgs[low].key > end) {
+	if (rb->msgs[ring_logical_index(rb, low)].key > end) {
 		nng_mtx_unlock(rb->ring_lock);
 		return -1;
-	} else {
-		end_index = low;
+	}
+	end_index = low;
+	if (start_index > end_index) {
+		nng_mtx_unlock(rb->ring_lock);
+		return -1;
 	}
 
 	*count = end_index - start_index + 1;
 	nng_msg **newList = nng_alloc((*count) * sizeof(nng_msg *));
 	if (newList == NULL) {
+		*count = 0;
 		nng_mtx_unlock(rb->ring_lock);
 		return -1;
 	}
 
 	for (uint32_t i = start_index; i <= end_index; i++) {
-		nng_msg *msg = rb->msgs[i].data;
+		unsigned int slot = ring_logical_index(rb, i);
+		nng_msg *msg = rb->msgs[slot].data;
 		if (msg == NULL) {
-			nng_free(newList, sizeof(*newList));
+			if (retain) {
+				for (uint32_t j = start_index; j < i; j++) {
+					nng_msg_free(newList[j - start_index]);
+				}
+			}
+			nng_free(newList, (*count) * sizeof(nng_msg *));
+			*count = 0;
 			nng_mtx_unlock(rb->ring_lock);
 			log_error("msg is NULL and some error occured\n");
 			return -1;
 		}
-		nng_msg_set_proto_data(msg, NULL, (void *)(uintptr_t)rb->msgs[i].key);
+		if (retain) {
+			nng_msg_clone(msg);
+		}
 		newList[i - start_index] = msg;
 	}
 
 	*list = newList;
 	nng_mtx_unlock(rb->ring_lock);
 	return 0;
+}
+
+int ringBuffer_search_msgs_fuzz(ringBuffer_t *rb, uint64_t start,
+    uint64_t end, uint32_t *count, nng_msg ***list)
+{
+	return ringBuffer_search_msgs_fuzz_impl(rb, start, end, count, list, false);
+}
+
+int ringBuffer_search_msgs_fuzz_retain(ringBuffer_t *rb, uint64_t start,
+    uint64_t end, uint32_t *count, nng_msg ***list)
+{
+	return ringBuffer_search_msgs_fuzz_impl(rb, start, end, count, list, true);
 }
 
 int ringBuffer_search_msgs_by_key(ringBuffer_t *rb, uint64_t key, uint32_t count, nng_msg ***list)
@@ -1282,10 +1335,6 @@ int ringBuffer_search_msgs_by_key(ringBuffer_t *rb, uint64_t key, uint32_t count
 		if (rb->msgs[i].key == key) {
 			for (j = 0; j < count; j++) {
 				nng_msg *msg = rb->msgs[i].data;
-
-				if (msg != NULL) {
-					nng_msg_set_proto_data(msg, NULL, (void *)(uintptr_t)rb->msgs[i].key);
-				}
 
 				newList[j] = msg;
 

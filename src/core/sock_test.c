@@ -8,7 +8,11 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
+#include "core/nng_impl.h"
 #include <nuts.h>
+#ifdef NNG_HAVE_MQTT_QUIC_CLIENT
+#include <nng/mqtt/mqtt_quic_client.h>
+#endif
 
 void
 test_recv_timeout(void)
@@ -632,7 +636,138 @@ test_size_options(void)
 	NUTS_CLOSE(s1);
 }
 
+static struct {
+	nng_socket src, dst;
+	nng_ctx    ctx;
+	void     (*fini)(void *);
+	int        lookup_rv;
+	int        replace_rv;
+} migration;
+
+// Simulate a protocol callback that reenters the context API during fini.
+static void
+lookup_on_fini(void *data)
+{
+	nng_duration timeout;
+
+	migration.lookup_rv = nng_ctx_get_ms(
+	    migration.ctx, NNG_OPT_RECVTIMEO, &timeout);
+	migration.fini(data);
+}
+
+static void
+replace_thread(void *arg)
+{
+	NNI_ARG_UNUSED(arg);
+	migration.replace_rv = nng_sock_replace(migration.src, migration.dst);
+}
+
+static void
+test_replace_context(void)
+{
+	nni_ctx      *held;
+	nni_thr       thread;
+	nng_duration  timeout;
+	nng_ctx       other, extra;
+	uint64_t      deadline;
+	int           rv;
+
+	NUTS_PASS(nng_rep0_open(&migration.src));
+	NUTS_PASS(nng_rep0_open(&migration.dst));
+	NUTS_FAIL(nng_sock_replace(migration.src, migration.src), NNG_EINVAL);
+	NUTS_PASS(nng_socket_set_ms(migration.dst, NNG_OPT_RECVTIMEO, 42));
+	NUTS_PASS(nng_ctx_open(&migration.ctx, migration.src));
+	NUTS_PASS(nng_ctx_open(&other, migration.dst));
+	NUTS_PASS(nni_ctx_find(&held, migration.ctx.id, false));
+	migration.fini                    = nni_ctx_proto_ops(held)->ctx_fini;
+	nni_ctx_proto_ops(held)->ctx_fini = lookup_on_fini;
+
+	// Hold a reference so the replacement must wait for us to release it.
+	NUTS_PASS(nni_thr_init(&thread, replace_thread, NULL));
+	nni_thr_run(&thread);
+	deadline = nuts_clock() + 2000;
+	while ((rv = nng_ctx_get_ms(migration.ctx, NNG_OPT_RECVTIMEO,
+	            &timeout)) == 0 && nuts_clock() < deadline) {
+		nuts_sleep(1);
+	}
+	NUTS_TRUE(rv == NNG_EBUSY);
+	NUTS_FAIL(nng_ctx_open(&extra, migration.src), NNG_EBUSY);
+	NUTS_FAIL(nng_ctx_open(&extra, migration.dst), NNG_EBUSY);
+	NUTS_FAIL(nng_ctx_close(migration.ctx), NNG_EBUSY);
+	NUTS_FAIL(nng_sock_replace(migration.dst, migration.src), NNG_EBUSY);
+	// The destination is reserved against another migration, but its
+	// independent contexts are still usable.
+	NUTS_PASS(nng_ctx_get_ms(other, NNG_OPT_RECVTIMEO, &timeout));
+	NUTS_TRUE(timeout == 42);
+	NUTS_PASS(nng_ctx_close(other));
+	nni_ctx_rele(held);
+	nni_thr_fini(&thread);
+	NUTS_PASS(migration.replace_rv);
+	NUTS_TRUE(migration.lookup_rv == NNG_EBUSY);
+	NUTS_CLOSE(migration.src);
+
+	NUTS_PASS(nng_ctx_get_ms(migration.ctx, NNG_OPT_RECVTIMEO, &timeout));
+	NUTS_TRUE(timeout == 42);
+	NUTS_PASS(nni_ctx_find(&held, migration.ctx.id, false));
+	nni_ctx_proto_ops(held)->ctx_fini = lookup_on_fini;
+	nni_ctx_rele(held);
+	NUTS_CLOSE(migration.dst);
+	NUTS_TRUE(migration.lookup_rv == NNG_ECLOSED);
+}
+
+static void
+test_replace_closed_destination(void)
+{
+	nng_socket src, dst;
+	nng_ctx    ctx;
+
+	NUTS_PASS(nng_rep0_open(&src));
+	NUTS_PASS(nng_rep0_open(&dst));
+	NUTS_PASS(nng_ctx_open(&ctx, src));
+	NUTS_PASS(nng_close(dst));
+	NUTS_FAIL(nng_sock_replace(src, dst), NNG_ECLOSED);
+	NUTS_PASS(nng_ctx_close(ctx));
+	// Closing must not wait on a reference leaked by the failed lookup.
+	NUTS_CLOSE(src);
+}
+
+#ifdef NNG_HAVE_MQTT_QUIC_CLIENT
+static void
+test_replace_quic_v5_context(void)
+{
+	nng_socket src, dst;
+	nng_ctx    ctx[2];
+	nng_aio   *recv[2];
+
+	NUTS_PASS(nng_mqttv5_quic_client_open(&src));
+	NUTS_PASS(nng_mqttv5_quic_client_open(&dst));
+	for (int i = 0; i < 2; i++) {
+		NUTS_PASS(nng_ctx_open(&ctx[i], src));
+		NUTS_PASS(nng_aio_alloc(&recv[i], NULL, NULL));
+		nng_ctx_recv(ctx[i], recv[i]);
+	}
+	NUTS_PASS(nng_sock_replace(src, dst));
+	NUTS_CLOSE(src);
+	for (int i = 0; i < 2; i++) {
+		nng_aio_wait(recv[i]);
+		NUTS_FAIL(nng_aio_result(recv[i]), NNG_ECLOSED);
+		nng_ctx_recv(ctx[i], recv[i]);
+	}
+	NUTS_CLOSE(dst);
+	for (int i = 0; i < 2; i++) {
+		nng_aio_wait(recv[i]);
+		NUTS_FAIL(nng_aio_result(recv[i]), NNG_ECLOSED);
+		nng_aio_free(recv[i]);
+	}
+}
+#endif
+
 NUTS_TESTS = {
+	{ "replace context", test_replace_context },
+	{ "replace closed destination", test_replace_closed_destination },
+#ifdef NNG_HAVE_MQTT_QUIC_CLIENT
+	{ "replace QUIC v5 context", test_replace_quic_v5_context },
+#endif
 	{ "recv timeout", test_recv_timeout },
 	{ "recv non-block", test_recv_nonblock },
 	{ "send timeout", test_send_timeout },

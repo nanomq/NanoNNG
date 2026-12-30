@@ -1,4 +1,5 @@
 #include "core/nng_impl.h"
+#include "conf_uds.h"
 
 #include "nng/supplemental/nanolib/nanolib.h"
 #include "nng/exchange/exchange.h"
@@ -323,13 +324,123 @@ hocon_get_obj(char *key, cJSON *jso)
 	return ret;
 }
 
+// Quoted permissions are octal. HOCON numbers are decimal mode values.
+static bool
+uds_permissions(cJSON *obj, int *mode)
+{
+	cJSON *item = cJSON_GetObjectItem(obj, "permissions");
+	if (item == NULL) {
+		*mode = CONF_UDS_DEFAULT_PERMISSIONS;
+		return true;
+	}
+	if (cJSON_IsNumber(item)) {
+		double value = item->valuedouble;
+		if (value >= 0 && value <= 0777 && value == (int) value) {
+			*mode = (int) value;
+			return true;
+		}
+	} else if (cJSON_IsString(item)) {
+		const char *str = item->valuestring;
+		if (str != NULL && *str != '\0' && strlen(str) <= 4 &&
+		    str[strspn(str, "01234567")] == '\0') {
+			long value = strtol(str, NULL, 8);
+			if (value <= 0777) {
+				*mode = (int) value;
+				return true;
+			}
+		}
+	}
+	log_error("Invalid UDS permissions, use a quoted octal mode such as \"0600\"");
+	return false;
+}
+
+static bool
+uds_listener_parse(conf_uds *node, cJSON *obj)
+{
+	cJSON *enabled = cJSON_GetObjectItem(obj, "enable");
+	if (enabled != NULL && !cJSON_IsBool(enabled)) {
+		log_error("Invalid listeners.uds enable flag");
+		return false;
+	}
+	node->enable = !cJSON_IsFalse(enabled);
+	if (!node->enable) {
+		return true;
+	}
+	if (!uds_permissions(obj, &node->permissions)) {
+		return false;
+	}
+	node->uds_url = nni_conf_uds_url(
+	    cJSON_GetStringValue(cJSON_GetObjectItem(obj, "uds_url")), NNI_UDS_MQTT);
+	if (!node->uds_url) {
+		log_error("Invalid or missing listeners.uds uds_url");
+		return false;
+	}
+	return true;
+}
+
+static bool
+uds_listeners_parse(conf *config, cJSON *obj)
+{
+	if (!cJSON_IsObject(obj) && !cJSON_IsArray(obj)) {
+		log_error("Invalid listeners.uds section");
+		return false;
+	}
+
+	nni_conf_uds_clear(config);
+	cJSON *child;
+	cJSON_ArrayForEach(child, obj)
+	{
+		if (!cJSON_IsObject(child)) {
+			continue;
+		}
+		conf_uds *node = NNI_ALLOC_STRUCT(node);
+		if (node == NULL) {
+			return false;
+		}
+		cvector_push_back(config->uds_list.nodes, node);
+		config->uds_list.count = cvector_size(config->uds_list.nodes);
+		if (!uds_listener_parse(node, child)) {
+			return false;
+		}
+	}
+
+	// A section may contain both the default and named listeners.
+	if (cJSON_GetObjectItem(obj, "uds_url") != NULL ||
+	    config->uds_list.count == 0) {
+		conf_uds node = { 0 };
+		bool     ok   = uds_listener_parse(&node, obj);
+		config->uds_enable      = node.enable && ok;
+		config->uds_url         = node.uds_url;
+		config->uds_permissions = node.permissions;
+		return ok;
+	}
+	return true;
+}
+
 static void
-conf_http_server_parse_ver2(conf_http_server *http_server, cJSON *json)
+conf_http_server_parse_ver2(
+    conf_http_server *http_server, cJSON *json, bool supports_uds)
 {
 	// http server
 	cJSON *jso_http_server = cJSON_GetObjectItem(json, "http_server");
 	if (jso_http_server) {
 		http_server->enable = true;
+		hocon_read_bool(http_server, enable, jso_http_server);
+		cJSON *uds = cJSON_GetObjectItem(jso_http_server, "uds_url");
+		if (uds != NULL) {
+			nng_strfree(http_server->uds_url);
+			http_server->uds_url = nni_conf_uds_url(
+			    cJSON_GetStringValue(uds), NNI_UDS_HTTP);
+			http_server->uds_invalid = !supports_uds ||
+			    http_server->uds_url == NULL ||
+			    !uds_permissions(jso_http_server,
+			        &http_server->uds_permissions);
+		}
+		if (http_server->uds_invalid) {
+			log_error("Invalid or unsupported HTTP UDS configuration, "
+			          "disabling HTTP listener");
+			http_server->enable = false;
+		}
 		hocon_read_num(http_server, port, jso_http_server);
 		hocon_read_num_base(
 		    http_server, parallel, "limit_conn", jso_http_server);
@@ -438,18 +549,21 @@ conf_basic_parse_ver2(conf *config, cJSON *jso)
 
 		// parsing for single listener
 		if (jso_tcp) {
+			config->enable = true;
 			hocon_read_address_base(
 			    config, url, "bind", "nmq-tcp://", jso_tcp);
 			hocon_read_bool_base(
 			    config, enable, "enable", jso_tcp);
-
-			config->enable = true;
 		}
 
 		// parsing for multiple listener
 		cJSON_ArrayForEach(tcp_node, tcp_array)
 		{
+			if (!cJSON_IsObject(tcp_node)) {
+				continue;
+			}
 			conf_tcp *node = NNI_ALLOC_STRUCT(node);
+			node->enable = true;
 
 			hocon_read_address_base(
 			    node, url, "bind", "nmq-tcp://", tcp_node);
@@ -462,6 +576,11 @@ conf_basic_parse_ver2(conf *config, cJSON *jso)
 			}
 		}
 		config->tcp_list.count = cvector_size(config->tcp_list.nodes);
+
+		cJSON *uds = cJSON_GetObjectItem(jso_listeners, "uds");
+		if (uds != NULL && !uds_listeners_parse(config, uds)) {
+			config->uds_invalid = true;
+		}
 
 		cJSON *jso_websocket      = hocon_get_obj("listeners.ws", jso);
 		conf_websocket *websocket = &(config->websocket);
@@ -491,7 +610,7 @@ conf_basic_parse_ver2(conf *config, cJSON *jso)
 		}
 	}
 
-	conf_http_server_parse_ver2(&(config->http_server), jso);
+	conf_http_server_parse_ver2(&config->http_server, jso, true);
 
 	return;
 }
@@ -571,7 +690,7 @@ conf_tls_parse_ver2_base(conf_tls *tls, cJSON *jso_tls)
 			// if cert_encrypted is true. conf_bridge_parse_cipher will decrypt it.
 		} else {
 			if (tls->enable)
-				log_warn("keyfile %s in config is null!", tls->keyfile);
+				log_warn("keyfile is not configured (identity may be supplied by PKI)");
 		}
 		if (tls->certfile) {
 			if (tls->cert_encrypted == false) {
@@ -582,7 +701,7 @@ conf_tls_parse_ver2_base(conf_tls *tls, cJSON *jso_tls)
 			// if cert_encrypted is true. conf_bridge_parse_cipher will decrypt it.
 		} else {
 			if (tls->enable)
-				log_warn("certfile %s in config is null!", tls->certfile);
+				log_warn("certfile is not configured (identity may be supplied by PKI)");
 		}
 
 		if (tls->cafile) {
@@ -594,7 +713,7 @@ conf_tls_parse_ver2_base(conf_tls *tls, cJSON *jso_tls)
 			// if cert_encrypted is true. conf_bridge_parse_cipher will decrypt it.
 		} else {
 			if (tls->enable)
-				log_warn("cafile %s in config is null!", tls->cafile);
+				log_warn("cafile is not configured (identity may be supplied by PKI)");
 		}
 	}
 
@@ -849,6 +968,28 @@ conf_webhook_parse_ver2(conf *config, cJSON *jso)
 		webhook->enable        = true;
 		hocon_read_bool(webhook, enable, jso_webhook);
 		hocon_read_str(webhook, url, jso_webhook);
+		cJSON *uds = cJSON_GetObjectItem(jso_webhook, "uds_url");
+		if (uds != NULL) {
+			nng_strfree(webhook->uds_url);
+			webhook->uds_url = nni_conf_uds_url(
+			    cJSON_GetStringValue(uds), NNI_UDS_HTTP);
+			// Both HTTP backends need a logical origin and request target.
+			if (!webhook->url || !*webhook->url || *webhook->url == '/') {
+				const char *path = webhook->url && *webhook->url ? webhook->url : "/";
+				char *target = NULL;
+				if (nni_asprintf(&target, "http://localhost%s", path) != 0) {
+					target = NULL;
+				}
+				nng_strfree(webhook->url);
+				webhook->url = target;
+			}
+			if (!webhook->uds_url || !webhook->url ||
+			    nng_strncasecmp(webhook->url, "http://", 7) != 0) {
+				log_error("Invalid webhook uds_url");
+				webhook->enable = false;
+				config->uds_invalid = true;
+			}
+		}
 		cJSON *webhook_headers = hocon_get_obj("headers", jso_webhook);
 		cJSON *webhook_header  = NULL;
 		cJSON_ArrayForEach(webhook_header, webhook_headers)
@@ -2269,6 +2410,7 @@ conf_parquet_parse_fields(conf_parquet *parquet, cJSON *jso_parquet)
 	hocon_read_size_base(parquet, dictionary_page_size,
 	    "dictionary_page_size", jso_parquet);
 	hocon_read_num(parquet, write_batch_size, jso_parquet);
+	hocon_read_num(parquet, flush_chunk_msgs, jso_parquet);
 	hocon_read_bool_base(
 	    parquet, enable_statistics, "enable_statistics", jso_parquet);
 	hocon_read_bool_base(parquet, enable_page_checksum,
@@ -2378,7 +2520,20 @@ conf_exchange_parse_ver2(conf *config, cJSON *jso)
 		node->encryption.enable  = false;
 		node->encryption.key     = NULL;
 
-		hocon_read_str(node, exchange_url, node_item);
+		// An explicit uds_url selects a filesystem-backed NNG pair endpoint.
+		cJSON *uds = cJSON_GetObjectItem(node_item, "uds_url");
+		node->uds_permissions = -1;
+		if (uds != NULL) {
+			node->exchange_url = nni_conf_uds_url(
+			    cJSON_GetStringValue(uds), NNI_UDS_EXCHANGE);
+			if (node->exchange_url == NULL ||
+			    !uds_permissions(node_item, &node->uds_permissions)) {
+				log_error("Invalid exchange_client UDS configuration");
+				config->uds_invalid = true;
+			}
+		} else {
+			hocon_read_str(node, exchange_url, node_item);
+		}
 		hocon_read_num(node, limit_frequency, node_item);
 
 		cJSON *exchange = hocon_get_obj("exchange", node_item);
@@ -3197,7 +3352,7 @@ conf_gateway_parse_ver2(zmq_gateway_conf *config)
 	hocon_read_str_base(config, zmq_pub_url, "pub_address", jso_zmq);
 
 	conf_http_server_init(&(config->http_server), 8082);
-	conf_http_server_parse_ver2(&(config->http_server), jso);
+	conf_http_server_parse_ver2(&config->http_server, jso, false);
 
 	cJSON_Delete(jso);
 
@@ -3251,7 +3406,7 @@ conf_vsomeip_gateway_parse_ver2(vsomeip_gateway_conf *config)
 
 	// Parse http server
 	conf_http_server_init(&config->http_server, 8082);
-	conf_http_server_parse_ver2(&config->http_server, jso);
+	conf_http_server_parse_ver2(&config->http_server, jso, false);
 
 	cJSON_Delete(jso);
 
@@ -3398,7 +3553,7 @@ conf_dds_gateway_parse_ver2(dds_gateway_conf *config)
 	conf_dds_gateway_mqtt_parse_ver2(mqtt, jso);
 	conf_dds_gateway_dds_parse_ver2(dds, jso);
 	conf_dds_gateway_forward_parse_ver2(forward, jso);
-	conf_http_server_parse_ver2(http, jso);
+	conf_http_server_parse_ver2(http, jso, false);
 
 	cJSON_Delete(jso);
 

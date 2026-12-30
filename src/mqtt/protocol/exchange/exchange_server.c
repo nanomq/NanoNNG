@@ -21,6 +21,8 @@
 #include "nng/protocol/reqrep0/rep.h"
 #if defined(SUPP_PARQUET)
 #include "nng/supplemental/nanolib/parquet.h"
+#include "nng/exchange/stream/someip_stream.h"
+#include "stream/someip_batch.h"
 #endif
 #include "nng/supplemental/nanolib/blf.h"
 
@@ -121,6 +123,16 @@ exchange_add_ex(exchange_sock_t *s, exchange_t *ex)
 	return 0;
 }
 
+/* nng_sendmsg transfers ownership only on success. A query peer may
+ * disappear while a response is being assembled or the socket is closing. */
+static void
+query_send_msg(nng_socket *sock, nng_msg *msg)
+{
+	if (sock == NULL || nng_sendmsg(*sock, msg, 0) != 0) {
+		nng_msg_free(msg);
+	}
+}
+
 static void query_send_eof(nng_socket *sock, nng_aio *aio, int pcode, int rcode)
 {
 	NNI_ARG_UNUSED(aio);
@@ -136,7 +148,7 @@ static void query_send_eof(nng_socket *sock, nng_aio *aio, int pcode, int rcode)
 
 	nng_msg_append(msg, eof, 2);
 	nng_msg_append(msg, rc, strlen(rc));
-	nng_sendmsg(*sock, msg, 0);
+	query_send_msg(sock, msg);
 
 	return;
 }
@@ -233,7 +245,7 @@ query_send_replay_summary(nng_socket *sock, uint32_t sent, uint32_t failed,
 	if (n > 0) {
 		nng_msg_append(msg, buf, (size_t) n);
 	}
-	nng_sendmsg(*sock, msg, 0);
+	query_send_msg(sock, msg);
 }
 
 #if defined(SUPP_PARQUET)
@@ -358,6 +370,13 @@ static inline void parquet_data_ret_free(struct parquet_data_ret *parquet_data)
 	if (parquet_data == NULL) {
 		return;
 	}
+#if defined(SUPP_PARQUET)
+	if (parquet_data->someip_data != NULL) {
+		someip_batch_free(parquet_data->someip_data);
+		nng_free(parquet_data, sizeof(*parquet_data));
+		return;
+	}
+#endif
 	if (parquet_data->payload_arr != NULL) {
 		for (uint32_t j = 0; j < parquet_data->col_len; j++) {
 			if (parquet_data->payload_arr[j] != NULL) {
@@ -410,6 +429,7 @@ static inline void parquet_datas_ret_free(parquet_data_ret **parquet_datas, uint
 
 static inline void ringbus_stream_data_in_free(struct stream_data_in *stream_data_in)
 {
+	/* msgs[] is borrowed. stream_data_in_free releases the array only. */
 	stream_data_in_free(stream_data_in);
 }
 
@@ -426,27 +446,72 @@ static struct stream_data_in *ringbus_stream_data_in_init(uint32_t count, nng_ms
 		log_error("Failed to allocate memory for stream_data\n");
 		return NULL;
 	}
-	stream_data->len  = count;
-	stream_data->msgs = nng_alloc(sizeof(void *) * count);
-	if (stream_data->msgs == NULL) {
-		log_error("Failed to allocate memory for stream_data->msgs\n");
+	stream_data->len   = count;
+	stream_data->msgs  = NULL;
+	stream_data->datas = nng_alloc(sizeof(void *) * count);
+	if (stream_data->datas == NULL) {
+		log_error("Failed to allocate memory for stream_data->datas\n");
 		nng_free(stream_data, sizeof(struct stream_data_in));
 		return NULL;
 	}
+	stream_data->msgs = nng_alloc(sizeof(void *) * count);
+	if (stream_data->msgs == NULL) {
+		log_error("Failed to allocate memory for stream_data->msgs\n");
+		nng_free(stream_data->datas, sizeof(void *) * count);
+		nng_free(stream_data, sizeof(struct stream_data_in));
+		return NULL;
+	}
+	memset(stream_data->msgs, 0, sizeof(void *) * count);
 	stream_data->keys = nng_alloc(sizeof(uint64_t) * count);
 	if (stream_data->keys == NULL) {
 		log_error("Failed to allocate memory for stream_data->keys\n");
 		nng_free(stream_data->msgs, sizeof(void *) * count);
+		nng_free(stream_data->datas, sizeof(void *) * count);
+		nng_free(stream_data, sizeof(struct stream_data_in));
+		return NULL;
+	}
+
+	stream_data->lens = nng_alloc(sizeof(uint32_t) * count);
+	if (stream_data->lens == NULL) {
+		log_error("Failed to allocate memory for stream_data->lens\n");
+		nng_free(stream_data->keys, sizeof(uint64_t) * count);
+		nng_free(stream_data->msgs, sizeof(void *) * count);
+		nng_free(stream_data->datas, sizeof(void *) * count);
 		nng_free(stream_data, sizeof(struct stream_data_in));
 		return NULL;
 	}
 
 	for (uint32_t i = 0; i < count; i++) {
-		stream_data->msgs[i] = msgList[i];
-		stream_data->keys[i] = nni_msg_get_timestamp(msgList[i]);
+		uint32_t plen = 0;
+
+		stream_data->datas[i] = NULL;
+		stream_data->lens[i]  = 0;
+		stream_data->keys[i]  = 0;
+		if (msgList[i] == NULL) {
+			continue;
+		}
+		/* Borrow the message and a payload view. Both fields stay
+		 * valid: raw reads datas/lens, spi/canp read msgs. */
+		stream_data->msgs[i]  = msgList[i];
+		stream_data->datas[i] = stream_msg_payload(msgList[i], &plen);
+		stream_data->lens[i]  = plen;
+		stream_data->keys[i]  = nni_msg_get_timestamp(msgList[i]);
 	}
 
 	return stream_data;
+}
+
+/* A query projection owns only these arrays; their packet and schema
+ * entries are views into stream_data_out. */
+static void ringbus_parquet_data_ret_free(struct parquet_data_ret *data)
+{
+	if (data == NULL) {
+		return;
+	}
+	nng_free(data->schema, sizeof(char *) * data->col_len);
+	nng_free(data->payload_arr, sizeof(parquet_data_packet **) * data->col_len);
+	nng_free(data->ts, sizeof(uint64_t) * data->row_len);
+	nng_free(data, sizeof(*data));
 }
 
 static struct parquet_data_ret *ringbus_parquet_data_ret_init(struct stream_data_out *stream_data_out, struct cmd_data *cmd_data)
@@ -460,7 +525,7 @@ static struct parquet_data_ret *ringbus_parquet_data_ret_init(struct stream_data
 		return NULL;
 	}
 
-	parquet_data_ret = nng_alloc(sizeof(struct parquet_data_ret));
+	parquet_data_ret = nng_zalloc(sizeof(struct parquet_data_ret));
 	if (parquet_data_ret == NULL) {
 		log_error("Failed to allocate memory for parquet_data_ret\n");
 		return NULL;
@@ -490,9 +555,14 @@ static struct parquet_data_ret *ringbus_parquet_data_ret_init(struct stream_data
 
 	parquet_data_ret->col_len = new_col_len;
 	parquet_data_ret->row_len = stream_data_out->row_len;
-	parquet_data_ret->payload_arr = nng_alloc(sizeof(parquet_data_packet *) * new_col_len);
+	parquet_data_ret->payload_arr = nng_alloc(sizeof(parquet_data_packet **) * new_col_len);
 	parquet_data_ret->schema = nng_alloc(sizeof(char *) * new_col_len);
 	parquet_data_ret->ts = nng_alloc(sizeof(uint64_t) * stream_data_out->row_len);
+	if (parquet_data_ret->payload_arr == NULL ||
+	    parquet_data_ret->schema == NULL || parquet_data_ret->ts == NULL) {
+		ringbus_parquet_data_ret_free(parquet_data_ret);
+		return NULL;
+	}
 	memcpy(parquet_data_ret->ts, stream_data_out->ts, sizeof(uint64_t) * stream_data_out->row_len);
 
 	/* Don't copy ts column. schema[i] is the matched data column name;
@@ -548,6 +618,22 @@ static struct stream_decoded_data *fuzz_search_result_cat(nng_msg **msgList,
 		return NULL;
 	}
 
+#if defined(SUPP_PARQUET)
+	if (stream_data_out->someip_data != NULL) {
+		/* SOME/IP needs every column and the complete protected batch.
+		 * Select windows only after the codec validates all input rows. */
+		if (cmd_data != NULL && cmd_data->schema_len == 0) {
+			decoded_data = someip_decode_range((parquet_data *) stream_data_out,
+			    cmd_data->start_key, cmd_data->end_key);
+		} else {
+			log_error("SOME/IP queries require the complete schema");
+		}
+		parquet_data_free((parquet_data *) stream_data_out);
+		ringbus_stream_data_in_free(stream_data);
+		return decoded_data;
+	}
+#endif
+
 	parquet_data_ret *parquet_data_ele = ringbus_parquet_data_ret_init(stream_data_out, cmd_data);
 	if (parquet_data_ele == NULL) {
 		log_error("ringbus_parquet_data_ret_init failed!");
@@ -561,26 +647,20 @@ static struct stream_decoded_data *fuzz_search_result_cat(nng_msg **msgList,
 		log_error("stream_decode failed!");
 	}
 
-	/* parquet_data_ele borrows schema/payload pointers from stream_data_out;
-	 * only free the wrapper arrays here — never parquet_data_ret_free(). */
-	if (parquet_data_ele->schema != NULL) {
-		nng_free(parquet_data_ele->schema,
-		    sizeof(char *) * parquet_data_ele->col_len);
-	}
-	if (parquet_data_ele->payload_arr != NULL) {
-		nng_free(parquet_data_ele->payload_arr,
-		    sizeof(parquet_data_packet *) * parquet_data_ele->col_len);
-	}
-	if (parquet_data_ele->ts != NULL) {
-		nng_free(parquet_data_ele->ts,
-		    sizeof(uint64_t) * parquet_data_ele->row_len);
-	}
-	nng_free(parquet_data_ele, sizeof(struct parquet_data_ret));
+	ringbus_parquet_data_ret_free(parquet_data_ele);
 
 	parquet_data_free((parquet_data *) stream_data_out);
 	ringbus_stream_data_in_free(stream_data);
 
 	return decoded_data;
+}
+
+static void ringbus_query_msgs_free(nng_msg **msgs, uint32_t count)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		nng_msg_free(msgs[i]);
+	}
+	nng_free(msgs, sizeof(nng_msg *) * count);
 }
 
 static void query_send_sync(exchange_sock_t *s, struct cmd_data *cmd_data, int rc[2])
@@ -590,14 +670,15 @@ static void query_send_sync(exchange_sock_t *s, struct cmd_data *cmd_data, int r
 	nng_msg **msgList = NULL;
 	struct stream_decoded_data *ringbus_decoded_data = NULL;
 
-	ret = exchange_client_get_msgs_fuzz(s, cmd_data->start_key, cmd_data->end_key, &count, &msgList);
+	ret = ringBuffer_search_msgs_fuzz_retain(s->ex_node->ex->rbs[0],
+	    cmd_data->start_key, cmd_data->end_key, &count, &msgList);
 	if (ret == 0 && count != 0 && msgList != NULL) {
 		ringbus_decoded_data = fuzz_search_result_cat(msgList, count, s->ex_node->ex->streamType, cmd_data);
 		if (ringbus_decoded_data == NULL) {
 			rc[1] = EXCHANGE_ERR_RB_DECODE;
 			log_error("get decoded data from ringbus failed!");
 		}
-		nng_free(msgList, sizeof(nng_msg *) * count);
+		ringbus_query_msgs_free(msgList, count);
 	} else {
 		rc[1] = EXCHANGE_ERR_NONE;
 		log_warn("exchange_client_get_msgs_fuzz failed! count: %d", count);
@@ -631,30 +712,18 @@ static void query_send_sync(exchange_sock_t *s, struct cmd_data *cmd_data, int r
 		rc[0] = EXCHANGE_ERR_NONE;
 	}
 #endif
-#if defined(SUPP_BLF)
-	/* not support */
-	const char **blf_fnames = NULL;
-	uint32_t     blf_sz     = 0;
-	/* blf not support fuzz search now */
-	blf_fnames = blf_find_span(startKey, endKey, &blf_sz);
-	if (blf_fnames && blf_sz > 0) {
-		ret = get_persistence_files(blf_sz, (char **) blf_fnames, obj);
-		if (ret != 0) {
-			log_error("get_blf_files failed!");
-		}
-	} else {
-		log_error("blf_find_span failed! sz: %d", blf_sz);
-	}
-#endif
+	/* BLF has no fuzz-search API. Skip it so ENABLE_BLF still builds. */
 
 	nng_msg *msg = NULL;
 	nng_msg_alloc(&msg, 0);
 #if defined(SUPP_PARQUET)
 	if (parquet_decoded_data != NULL && parquet_decoded_data_len > 0) {
 		for (uint32_t i = 0; i < parquet_decoded_data_len; i++) {
-			if (parquet_decoded_data[i] != NULL && parquet_decoded_data[i]->len > 0) {
-				log_info("parquet_decoded_data[%d] size: %d", i, parquet_decoded_data[i]->len);
-				nng_msg_append(msg, parquet_decoded_data[i]->data, parquet_decoded_data[i]->len);
+			if (parquet_decoded_data[i] != NULL) {
+				if (parquet_decoded_data[i]->len > 0) {
+					log_info("parquet_decoded_data[%d] size: %d", i, parquet_decoded_data[i]->len);
+					nng_msg_append(msg, parquet_decoded_data[i]->data, parquet_decoded_data[i]->len);
+				}
 				stream_decoded_data_free(parquet_decoded_data[i]);
 			} else {
 				log_info("parquet_decoded_data[%d] is NULL", i);
@@ -668,10 +737,10 @@ static void query_send_sync(exchange_sock_t *s, struct cmd_data *cmd_data, int r
 	if (ringbus_decoded_data != NULL && ringbus_decoded_data->len > 0) {
 		log_info("ringbus_decoded_data size: %d", ringbus_decoded_data->len);
 		nng_msg_append(msg, ringbus_decoded_data->data, ringbus_decoded_data->len);
-		stream_decoded_data_free(ringbus_decoded_data);
 	}
+	stream_decoded_data_free(ringbus_decoded_data);
 
-	nng_sendmsg(*(s->pair0_sock), msg, 0);
+	query_send_msg(s->pair0_sock, msg);
 
 	return;
 }
@@ -719,21 +788,14 @@ static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int 
 							nng_msg *newmsg = NULL;
 							nng_msg_alloc(&newmsg, 0);
 							nni_msg_append(newmsg, parquet_decoded_data->data, parquet_decoded_data->len);
-							if (s->pair0_sock)
-								nng_sendmsg(*(s->pair0_sock), newmsg, 0);
-							else
-								log_error("pair0_sock is null!!!!!!!!!");
+							query_send_msg(s->pair0_sock, newmsg);
 							/* NOTE: sleep 1000ms */
 							nng_msleep(1000);
-							stream_decoded_data_free(parquet_decoded_data);
-						} else {
+						} else if (parquet_decoded_data == NULL) {
 							rc[0] = EXCHANGE_ERR_PAR_DATA_DECODE;
-							if (parquet_decoded_data == NULL) {
-								log_warn("parquet_decoded_data is null");
-							} else {
-								log_warn("parquet_decoded_data len : %d", parquet_decoded_data->len);
-							}
+							log_warn("parquet_decoded_data is null");
 						}
+						stream_decoded_data_free(parquet_decoded_data);
 					} else {
 						rc[0] = EXCHANGE_ERR_PAR_DECODE;
 						log_error("parquet_datas[%d] is NULL", i);
@@ -756,14 +818,15 @@ static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int 
 	}
 #endif
 
-	ret = exchange_client_get_msgs_fuzz(s, cmd_data->start_key, cmd_data->end_key, &count, &msgList);
+	ret = ringBuffer_search_msgs_fuzz_retain(s->ex_node->ex->rbs[0],
+	    cmd_data->start_key, cmd_data->end_key, &count, &msgList);
 	if (ret == 0 && count != 0 && msgList != NULL) {
 		ringbus_decoded_data = fuzz_search_result_cat(msgList, count, s->ex_node->ex->streamType, cmd_data);
 		if (ringbus_decoded_data == NULL) {
 			rc[1] = EXCHANGE_ERR_RB_DECODE;
 			log_error("fuzz_search_result_cat failed!");
 		}
-		nng_free(msgList, sizeof(nng_msg *) * count);
+		ringbus_query_msgs_free(msgList, count);
 	} else {
 		rc[1] = EXCHANGE_ERR_NONE;
 		log_warn("ringbus failed! count: %d", count);
@@ -774,11 +837,11 @@ static void query_send_async(exchange_sock_t *s, struct cmd_data *cmd_data, int 
 		nng_msg *newmsg = NULL;
 		nng_msg_alloc(&newmsg, 0);
 		nni_msg_append(newmsg, ringbus_decoded_data->data, ringbus_decoded_data->len);
-		nng_sendmsg(*(s->pair0_sock), newmsg, 0);
+		query_send_msg(s->pair0_sock, newmsg);
 		/* NOTE: sleep 1000ms */
 		nng_msleep(1000);
-		stream_decoded_data_free(ringbus_decoded_data);
 	}
+	stream_decoded_data_free(ringbus_decoded_data);
 
 	return;
 }
@@ -803,80 +866,80 @@ static void cmd_data_free(struct cmd_data *cmd_data)
 static void
 query_cb(void *arg)
 {
-	int rv = 0;
 	exchange_sock_t *s = arg;
-
 	nni_aio *aio = &s->query_aio;
 	nng_msg *msg = nng_aio_get_msg(aio);
+	struct cmd_data *cmd_data = NULL;
+	char *command = NULL;
+	size_t command_size = 0;
+
+	/* A failed/cancelled receive does not replace the AIO's message. Take
+	 * ownership before any close or next receive can invoke this callback. */
+	nng_aio_set_msg(aio, NULL);
+	if (nng_aio_result(aio) != 0 || nni_atomic_get_bool(&s->closed)) {
+		nng_msg_free(msg);
+		return;
+	}
 	if (msg == NULL) {
-		nng_recv_aio(*(s->pair0_sock), aio);
-		log_error("NUll Commanding msg!");
-		return;
+		log_error("Null commanding message");
+		goto done;
 	}
 
-	if (query_limit != NULL) {
-		rv = nng_atomic_dec_nv(query_limit);
-		if (rv < 0) {
-			log_warn("Hook searching too frequently");
-			query_send_eof(s->pair0_sock, &s->query_aio,
-					EXCHANGE_ERR_TOO_FREQ, EXCHANGE_ERR_TOO_FREQ);
-			nng_recv_aio(*(s->pair0_sock), aio);
-			nng_msg_free(msg);
-			return;
-		}
+	if (query_limit != NULL && nng_atomic_dec_nv(query_limit) < 0) {
+		log_warn("Hook searching too frequently");
+		query_send_eof(s->pair0_sock, aio,
+		    EXCHANGE_ERR_TOO_FREQ, EXCHANGE_ERR_TOO_FREQ);
+		goto done;
 	}
 
-	if (s->ex_node == NULL || s->ex_node->ex == NULL || s->ex_node->ex->topic[0] == 0) {
-		query_send_eof(s->pair0_sock, &s->query_aio,
-				EXCHANGE_ERR_NOT_READY, EXCHANGE_ERR_NOT_READY);
-		nng_recv_aio(*(s->pair0_sock), aio);
-		log_error("exchange_sock_t is not ready!");
-		nng_msg_free(msg);
-		return;
-	}
-	char *topic = s->ex_node->ex->topic;
-
-	char *keystr = (char *)nng_msg_body(msg);
-	if (keystr == NULL) {
-		query_send_eof(s->pair0_sock, &s->query_aio, EXCHANGE_ERR_KEY, EXCHANGE_ERR_KEY);
-		nng_recv_aio(*(s->pair0_sock), aio);
-		log_error("error in parsing keystr");
-		nng_msg_free(msg);
-		return;
+	if (s->ex_node == NULL || s->ex_node->ex == NULL ||
+	    s->ex_node->ex->topic[0] == 0) {
+		query_send_eof(s->pair0_sock, aio,
+		    EXCHANGE_ERR_NOT_READY, EXCHANGE_ERR_NOT_READY);
+		log_error("exchange_sock_t is not ready");
+		goto done;
 	}
 
+	/* Commands are wire bytes, not necessarily NUL-terminated strings.
+	 * Give the parser and debug logging a bounded private string, rejecting
+	 * embedded NULs that could otherwise hide a trailing command suffix. */
+	const char *body = nng_msg_body(msg);
+	size_t length = nng_msg_len(msg);
+	if (length != 0 && body[length - 1] == '\0') length--;
+	if (length == 0 || length == SIZE_MAX || memchr(body, '\0', length) != NULL) {
+		query_send_eof(s->pair0_sock, aio, EXCHANGE_ERR_KEY, EXCHANGE_ERR_KEY);
+		goto done;
+	}
+	command_size = length + 1;
+	if ((command = nng_alloc(command_size)) == NULL) {
+		query_send_eof(s->pair0_sock, aio, EXCHANGE_ERR_KEY, EXCHANGE_ERR_KEY);
+		goto done;
+	}
+	memcpy(command, body, length);
+	command[length] = '\0';
 
 	log_info("Recv command: *** topic: ***");
-	log_debug("Recv command: %s topic: %s", keystr, topic);
-
-	/* replay-<start>-<end>-<interval_ms>-<pub_topic> (before stream_cmd_parser) */
-	if (strncmp(keystr, REPLAY_CMD_PREFIX, REPLAY_CMD_PREFIX_LEN) == 0) {
+	log_debug("Recv command: %s topic: %s", command, s->ex_node->ex->topic);
+	/* Replay commands use the same bounded input and receive cleanup. */
+	if (strncmp(command, REPLAY_CMD_PREFIX, REPLAY_CMD_PREFIX_LEN) == 0) {
 		nng_exchange_replay_cmd rcmd;
-		int                     codes[2] = { EXCHANGE_ERR_OK, EXCHANGE_ERR_OK };
+		int codes[2] = { EXCHANGE_ERR_OK, EXCHANGE_ERR_OK };
 
-		if (nng_exchange_replay_cmd_parse(keystr, &rcmd) != 0) {
-			log_error("replay cmd parse failed: %s", keystr);
-			query_send_eof(s->pair0_sock, &s->query_aio,
+		if (nng_exchange_replay_cmd_parse(command, &rcmd) != 0) {
+			log_error("replay cmd parse failed");
+			query_send_eof(s->pair0_sock, aio,
 			    EXCHANGE_ERR_CMD, EXCHANGE_ERR_CMD);
-			nng_recv_aio(*(s->pair0_sock), aio);
-			nng_msg_free(msg);
-			return;
+			goto done;
 		}
 		query_replay(s, &rcmd, codes);
 		nng_exchange_replay_cmd_free(&rcmd);
-		query_send_eof(s->pair0_sock, &s->query_aio, codes[0], codes[1]);
-		nng_recv_aio(*(s->pair0_sock), aio);
-		nng_msg_free(msg);
-		return;
+		query_send_eof(s->pair0_sock, aio, codes[0], codes[1]);
+		goto done;
 	}
-
-	struct cmd_data *cmd_data = stream_cmd_parser(s->ex_node->ex->streamType, keystr);
-	if (cmd_data == NULL) {
-		log_error("stream_cmd_parser failed!");
-		query_send_eof(s->pair0_sock, &s->query_aio, EXCHANGE_ERR_CMD, EXCHANGE_ERR_CMD);
-		nng_recv_aio(*(s->pair0_sock), aio);
-		nng_msg_free(msg);
-		return;
+	if ((cmd_data = stream_cmd_parser(s->ex_node->ex->streamType, command)) == NULL) {
+		log_error("stream_cmd_parser failed");
+		query_send_eof(s->pair0_sock, aio, EXCHANGE_ERR_CMD, EXCHANGE_ERR_CMD);
+		goto done;
 	}
 
 	int codes[2] = { EXCHANGE_ERR_OK };
@@ -885,13 +948,17 @@ query_cb(void *arg)
 	} else {
 		query_send_async(s, cmd_data, codes);
 	}
+	query_send_eof(s->pair0_sock, aio, codes[0], codes[1]);
 
-	query_send_eof(s->pair0_sock, &s->query_aio, codes[0], codes[1]);
-	nng_recv_aio(*(s->pair0_sock), aio);
+done:
 	cmd_data_free(cmd_data);
+	nng_free(command, command_size);
 	nng_msg_free(msg);
-
-	return;
+	/* Clean up before rearming: an inproc receive may complete inline. A
+	 * close racing this check is handled by the AIO's stopped state above. */
+	if (!nni_atomic_get_bool(&s->closed)) {
+		nng_recv_aio(*(s->pair0_sock), aio);
+	}
 }
 
 #define QUERY_RESET_DURATION 5
@@ -948,7 +1015,9 @@ exchange_sock_fini(void *arg)
 
 	nni_aio_fini(&s->query_aio);
 
-	exchange_release(ex_node->ex);
+	if (ex_node != NULL) {
+		exchange_release(ex_node->ex);
+	}
 
 	nni_free(ex_node, sizeof(*ex_node));
 	ex_node = NULL;
@@ -983,58 +1052,47 @@ exchange_sock_close(void *arg)
 static inline int
 exchange_client_handle_msg(exchange_node_t *ex_node, nni_msg *msg, nni_aio *aio)
 {
-	int ret = 0;
-	uint64_t key;
-	nni_msg *tmsg = NULL;
-
-	key  = nni_msg_get_timestamp(msg);
+	nni_id_map *index = &ex_node->sock->rbmsgmap;
+	uint64_t key = nni_msg_get_timestamp(msg);
 	nni_aio_set_prov_data(aio, NULL);
 
-	tmsg = nni_id_get(&ex_node->sock->rbmsgmap, key);
-	if (tmsg != NULL) {
-		log_error("[***]msg already in rbmsgmap, overwirte is not allowed");
-		log_debug("[%s]msg already in rbmsgmap, overwirte is not allowed", ex_node->ex->topic);
-		/* free msg here! */
+	if (ex_node->ex->rb_count != 1 || nni_id_get(index, key) != NULL) {
+		log_error("Exchange requires a single ring and unique message keys");
 		nni_msg_free(msg);
 		return -1;
 	}
 
-	// Currently only allow single ringbus
-	if (ex_node->ex->rb_count == 1)
-		ret = nni_id_set(&ex_node->sock->rbmsgmap, key, msg);
-	else
-		ret = NNG_EINVAL;
-	if (ret != 0) {
-		log_error("[***]rbmsgmap set failed");
-		log_debug("[%s]rbmsgmap set failed", ex_node->ex->topic);
-		/* free msg here! */
+	ringBuffer_t *rb = ex_node->ex->rbs[0];
+	nni_id_map next_batch;
+	nni_id_map *dest = index;
+	if (rb->size == rb->cap && rb->fullOp != RB_FULL_NONE) {
+		/* Every rollover removes the entire old batch. Reserve the new
+		 * index entry before enqueue takes ownership of the message. */
+		nni_id_map_init(&next_batch, 0, 0, true);
+		dest = &next_batch;
+	}
+	if (nni_id_set(dest, key, msg) != 0) {
+		log_error("Failed to index exchange message");
 		nni_msg_free(msg);
 		return -1;
 	}
 
-	ret = exchange_handle_msg(ex_node->ex, key, msg, aio);
-	if (ret != 0) {
-		log_error("[***]exchange_handle_msg failed!\n");
-		log_debug("[%s]exchange_handle_msg failed!\n", ex_node->ex->topic);
-		/* free msg here! */
-		nni_msg_free(msg);
-		return -1;
-	}
-	nng_msg **msgs = nng_aio_get_prov_data(aio);
-	if (msgs != NULL) {
-		/* Clean up rbmsgmap */
-		nng_msg *tmsg = nng_aio_get_msg(aio);
-		int *msgs_lenp = (int *)nng_msg_get_proto_data(tmsg);
-		if (msgs_lenp != NULL) {
-			for (int i = 0; i < *msgs_lenp; i++) {
-				if (msgs[i] != NULL) {
-					uint64_t tkey = nni_msg_get_timestamp(msgs[i]);
-					nni_id_remove(&ex_node->sock->rbmsgmap, tkey);
-				}
-			}
+	int rv = exchange_handle_msg(ex_node->ex, key, msg, aio);
+	if (dest == &next_batch) {
+		if (rv == 0 || rb->size == 0) {
+			/* Some persistence failures also empty the ring. */
+			nni_id_map_fini(index);
+			*index = next_batch;
+		} else {
+			nni_id_map_fini(&next_batch);
 		}
 	}
-
+	if (rv != 0) {
+		nni_id_remove(index, key);
+		log_error("Failed to enqueue exchange message");
+		nni_msg_free(msg);
+		return -1;
+	}
 	return 0;
 }
 
@@ -1141,6 +1199,12 @@ exchange_sock_recv(void *arg, nni_aio *aio)
 	nni_aio_set_prov_data(aio, NULL);
 	nni_aio_set_msg(aio, NULL);
 
+	if (s->ex_node == NULL || s->ex_node->ex->rb_count == 0) {
+		nni_mtx_unlock(&s->mtx);
+		nni_aio_finish_error(aio, NNG_ESTATE);
+		return;
+	}
+
 	nng_time *tss = (nng_time *)nni_msg_get_proto_data(msg);
 	if (tss == NULL) {
 		key = nni_msg_get_timestamp(msg);
@@ -1166,6 +1230,14 @@ exchange_sock_recv(void *arg, nni_aio *aio)
 				nni_aio_finish_error(aio, NNG_EINVAL);
 				return;
 			}
+		} else if (tss[2] == NNG_EXCHANGE_RECV_SNAPSHOT) {
+			ret = ringBuffer_search_msgs_fuzz_retain(s->ex_node->ex->rbs[0],
+			    tss[0], tss[1], &count, &list);
+			if (ret != 0) {
+				nni_mtx_unlock(&s->mtx);
+				nni_aio_finish_error(aio, NNG_EINVAL);
+				return;
+			}
 		} else if (tss[2] == 1) {
 			/* clean up and return */
 			/* Only one exchange with one ringBuffer now */
@@ -1179,6 +1251,7 @@ exchange_sock_recv(void *arg, nni_aio *aio)
 				return;
 			}
 			nng_mtx_unlock(s->ex_node->ex->rbs[0]->ring_lock);
+			nni_id_map_fini(&s->rbmsgmap);
 		} else if (tss[2] == 2) {
 			/* Change MQ fullOp to tss[1] */
 			/* Only one exchange with one ringBuffer now */
@@ -1297,8 +1370,7 @@ exchange_client_get_msgs_by_key(void *arg, uint64_t key, uint32_t count, nng_msg
 	exchange_sock_t *s = arg;
 
 	nni_id_map *rbmsgmap = &s->rbmsgmap;
-	uint32_t key2 = key & 0XFFFFFFFF;
-	tmsg = nni_id_get(rbmsgmap, key2);
+	tmsg = nni_id_get(rbmsgmap, key);
 	if (tmsg == NULL || list == NULL) {
 		log_error("tmsg is NULL or list is NULL\n");
 		return -1;

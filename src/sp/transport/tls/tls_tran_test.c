@@ -26,6 +26,7 @@ tls_server_config(void)
 	return (c);
 }
 
+#ifdef NNG_SUPP_TLS_PSK
 static nng_tls_config *
 tls_config_psk(nng_tls_mode mode, const char *name, uint8_t *key, size_t len)
 {
@@ -34,6 +35,7 @@ tls_config_psk(nng_tls_mode mode, const char *name, uint8_t *key, size_t len)
 	NUTS_PASS(nng_tls_config_psk(c, name, key, len));
 	return (c);
 }
+#endif
 
 static nng_tls_config *
 tls_client_config(void)
@@ -378,13 +380,22 @@ test_tls_recv_max(void)
 void
 test_tls_psk(void)
 {
-	char            msg[256];
+#ifndef NNG_SUPP_TLS_PSK
+	nng_tls_config *cfg;
+	uint8_t         key[32] = { 0 };
+
+	NUTS_PASS(nng_tls_config_alloc(&cfg, NNG_TLS_MODE_CLIENT));
+	NUTS_FAIL(nng_tls_config_psk(cfg, "identity", key, sizeof(key)),
+	    NNG_ENOTSUP);
+	nng_tls_config_free(cfg);
+#else
+	char            msg[256] = "PSK message";
 	char            buf[256];
 	nng_socket      s0;
 	nng_socket      s1;
 	nng_tls_config *c0, *c1;
 	nng_listener    l;
-	size_t          sz;
+	size_t          sz = sizeof(buf);
 	char           *addr;
 	uint8_t         key[32];
 
@@ -407,11 +418,12 @@ test_tls_psk(void)
 	NUTS_PASS(nng_dial(s1, addr, NULL, 0));
 	NUTS_PASS(nng_send(s1, msg, 95, 0));
 	NUTS_PASS(nng_recv(s0, buf, &sz, 0));
-	NUTS_TRUE(sz == 95);
+	NUTS_TRUE(sz == 95 && memcmp(buf, msg, 95) == 0);
 	NUTS_PASS(nng_close(s0));
 	NUTS_CLOSE(s1);
 	nng_tls_config_free(c0);
 	nng_tls_config_free(c1);
+#endif
 }
 
 NUTS_TESTS = {

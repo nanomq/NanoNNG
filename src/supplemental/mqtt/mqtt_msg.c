@@ -256,12 +256,23 @@ nni_mqtt_msg_get_sub_retain_bool(nni_msg *msg)
 		return false;
 }
 
+static nni_mqtt_proto_data *
+mqtt_publish_data(nni_msg *msg)
+{
+	if (msg == NULL || nni_msg_get_proto_ops(msg) != &proto_msg_ops) {
+		return NULL;
+	}
+	return nni_msg_get_proto_data(msg);
+}
+
 const char *
 nni_mqtt_msg_get_publish_topic(nni_msg *msg, uint32_t *topic_len)
 {
-	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	*topic_len = proto_data->var_header.publish.topic_name.length;
-	return (const char *) proto_data->var_header.publish.topic_name.buf;
+	nni_mqtt_proto_data *mqtt = mqtt_publish_data(msg);
+	if (topic_len != NULL) {
+		*topic_len = mqtt ? mqtt->var_header.publish.topic_name.length : 0;
+	}
+	return mqtt ? (const char *) mqtt->var_header.publish.topic_name.buf : NULL;
 }
 
 int
@@ -279,9 +290,42 @@ nni_mqtt_msg_set_publish_payload(nni_msg *msg, uint8_t *payload, uint32_t len)
 uint8_t *
 nni_mqtt_msg_get_publish_payload(nni_msg *msg, uint32_t *outlen)
 {
-	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	*outlen = proto_data->payload.publish.payload.length;
-	return proto_data->payload.publish.payload.buf;
+	uint32_t unused;
+	if (outlen == NULL) {
+		outlen = &unused;
+	}
+	*outlen = 0;
+	if (msg == NULL) {
+		return NULL;
+	}
+
+	const nni_proto_msg_ops *ops = nni_msg_get_proto_ops(msg);
+	if (ops == &proto_msg_ops) {
+		nni_mqtt_proto_data *mqtt = nni_msg_get_proto_data(msg);
+		if (mqtt == NULL) {
+			return NULL;
+		}
+		*outlen = mqtt->payload.publish.payload.length;
+		return mqtt->payload.publish.payload.buf;
+	}
+	if (ops != NULL) {
+		return NULL;
+	}
+
+	/* The broker copies wire bytes into a plain nng_msg and preserves the
+	 * payload pointer. RingBuffer may use its private data slot for a key. */
+	uint8_t *payload = nni_msg_payload_ptr(msg);
+	uintptr_t base = (uintptr_t) nni_msg_body(msg);
+	size_t body_len = nni_msg_len(msg);
+	if (payload == NULL || (uintptr_t) payload < base) {
+		return NULL;
+	}
+	uintptr_t offset = (uintptr_t) payload - base;
+	if (offset > body_len || body_len - offset > UINT32_MAX) {
+		return NULL;
+	}
+	*outlen = (uint32_t) (body_len - offset);
+	return payload;
 }
 
 void
@@ -440,6 +484,7 @@ nni_mqtt_msg_set_subscribe_topics(
 		    (const char *) topics[i].topic.buf, topics[i].topic.length, topics[i].qos,
 			topics[i].nolocal, topics[i].rap, topics[i].retain_handling);
 	}
+	proto_data->is_copied = true;
 }
 
 nni_mqtt_topic_qos *
@@ -540,6 +585,7 @@ nni_mqtt_msg_set_unsubscribe_topics(
 		    proto_data->payload.unsubscribe.topic_arr, i,
 		    (const char *) topics[i].buf, topics[i].length);
 	}
+	proto_data->is_copied = true;
 }
 
 nni_mqtt_topic *
@@ -720,8 +766,8 @@ nni_mqtt_msg_get_connect_proto_version(nni_msg *msg)
 uint8_t
 nni_mqtt_msg_get_publish_proto_version(nni_msg *msg)
 {
-	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
-	return proto_data->var_header.publish.proto_ver;
+	nni_mqtt_proto_data *mqtt = mqtt_publish_data(msg);
+	return mqtt ? mqtt->var_header.publish.proto_ver : 0;
 }
 
 uint16_t
@@ -1024,11 +1070,31 @@ mqtt_close_unack_aio_cb(void *key, void *val)
 	nni_aio * aio = val;
 
 	if (aio) {
-		nni_aio_finish_error(aio, NNG_ECLOSED);
-		nni_msg_free(nni_aio_get_msg(aio));
-		nni_aio_set_msg(aio, NULL);
+		if (!nni_aio_is_sendmsg(aio)) {
+			nni_msg_free(nni_aio_get_msg(aio));
+			nni_aio_set_msg(aio, NULL);
+		}
 		nni_aio_set_prov_data(aio, NULL);
+		nni_aio_finish_error(aio, NNG_ECLOSED);
 	}
+}
+
+// CONNECT fields can contain binary data. Keep the trailing NUL expected
+// by the bridge even for an omitted field with no backing buffer.
+static char *
+mqtt_dup_connect_field(const mqtt_buf *field)
+{
+	size_t len = field->length;
+	char  *copy;
+
+	if (len == SIZE_MAX || (copy = nni_alloc(len + 1)) == NULL) {
+		return NULL;
+	}
+	if (len != 0) {
+		memcpy(copy, field->buf, len);
+	}
+	copy[len] = '\0';
+	return copy;
 }
 
 /**
@@ -1065,48 +1131,24 @@ nni_get_conn_param_from_msg(nni_msg *msg)
 	    proto_data->var_header.connect.conn_flags.will_retain;
 	conn_ctx->keepalive_mqtt = proto_data->var_header.connect.keep_alive;
 
-	conn_ctx->pro_name.len =
-	    proto_data->var_header.connect.protocol_name.length;
-	conn_ctx->pro_name.body = nng_strndup(
-	    (const char *) proto_data->var_header.connect.protocol_name.buf,
-	    conn_ctx->pro_name.len);
-	// conn_ctx->pro_name.body =
-	//     (char *) proto_data->var_header.connect.protocol_name.buf;
-
-	conn_ctx->clientid.len  = proto_data->payload.connect.client_id.length;
-	conn_ctx->clientid.body = nng_strndup(
-	    (const char *) proto_data->payload.connect.client_id.buf,
-	    conn_ctx->clientid.len);
-	// conn_ctx->clientid.body =
-	//     (char *) proto_data->payload.connect.client_id.buf;
-
-	conn_ctx->will_topic.len =
-	    proto_data->payload.connect.will_topic.length;
-	conn_ctx->will_topic.body = nng_strndup(
-	    (const char *) proto_data->payload.connect.will_topic.buf,
-	    conn_ctx->will_topic.len);
-	// conn_ctx->will_topic.body =
-	//     (char *) proto_data->payload.connect.will_topic.buf;
-
-	conn_ctx->will_msg.len  = proto_data->payload.connect.will_msg.length;
-	conn_ctx->will_msg.body = nng_strndup(
-	    (const char *) proto_data->payload.connect.will_msg.buf,
-	    conn_ctx->will_msg.len);
-	// conn_ctx->will_msg.body =
-	//     (char *) proto_data->payload.connect.will_msg.buf;
-
-	conn_ctx->username.len  = proto_data->payload.connect.user_name.length;
-	conn_ctx->username.body = nng_strndup(
-	    (const char *) proto_data->payload.connect.user_name.buf,
-	    conn_ctx->username.len);
-	//     (char *) copyn_utf8_str(packet, &pos, &len_of_str, max-pos);
-	// conn_ctx->username.body =
-	//     (char *) proto_data->payload.connect.user_name.buf;
-
-	conn_ctx->password.len  = proto_data->payload.connect.password.length;
-	conn_ctx->password.body = (uint8_t *)nng_strndup(
-	    (const char *)proto_data->payload.connect.password.buf, conn_ctx->password.len);
-	// conn_ctx->password.body = proto_data->payload.connect.password.buf;
+	conn_ctx->pro_name.len = proto_data->var_header.connect.protocol_name.length;
+	conn_ctx->pro_name.body =
+	    mqtt_dup_connect_field(&proto_data->var_header.connect.protocol_name);
+	conn_ctx->clientid.len = proto_data->payload.connect.client_id.length;
+	conn_ctx->clientid.body =
+	    mqtt_dup_connect_field(&proto_data->payload.connect.client_id);
+	conn_ctx->will_topic.len = proto_data->payload.connect.will_topic.length;
+	conn_ctx->will_topic.body =
+	    mqtt_dup_connect_field(&proto_data->payload.connect.will_topic);
+	conn_ctx->will_msg.len = proto_data->payload.connect.will_msg.length;
+	conn_ctx->will_msg.body =
+	    mqtt_dup_connect_field(&proto_data->payload.connect.will_msg);
+	conn_ctx->username.len = proto_data->payload.connect.user_name.length;
+	conn_ctx->username.body =
+	    mqtt_dup_connect_field(&proto_data->payload.connect.user_name);
+	conn_ctx->password.len = proto_data->payload.connect.password.length;
+	conn_ctx->password.body = (uint8_t *)
+	    mqtt_dup_connect_field(&proto_data->payload.connect.password);
 
 	// property is not concerned in bridging
 	conn_ctx->assignedid      = false;

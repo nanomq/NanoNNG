@@ -110,6 +110,9 @@ int ringBuffer_init(ringBuffer_t **rb,
 					unsigned int cap,
 					enum fullOption fullOp,
 					unsigned long long expiredAt);
+/* Keys must be enqueued in non-decreasing order; the key-range searches
+ * (e.g. ringBuffer_search_msgs_fuzz) rely on it. Enqueuing a key smaller
+ * than the last live key fails with -1. */
 int ringBuffer_enqueue(ringBuffer_t *rb,
 					   uint64_t key,
 					   void *data,
@@ -121,6 +124,14 @@ int ringBuffer_release(ringBuffer_t *rb);
 int ringBuffer_search_msg_by_key(ringBuffer_t *rb, uint64_t key, nng_msg **msg);
 int ringBuffer_search_msgs_by_key(ringBuffer_t *rb, uint64_t key, uint32_t count, nng_msg ***list);
 int ringBuffer_search_msgs_fuzz(ringBuffer_t *rb,
+								uint64_t start,
+								uint64_t end,
+								uint32_t *count,
+								nng_msg ***list);
+/* Retain every matched message while holding the ring lock. The caller
+ * must nng_msg_free() each entry and nng_free() the returned array after
+ * finishing all reads, including reads through borrowed encoded payloads. */
+int ringBuffer_search_msgs_fuzz_retain(ringBuffer_t *rb,
 								uint64_t start,
 								uint64_t end,
 								uint32_t *count,

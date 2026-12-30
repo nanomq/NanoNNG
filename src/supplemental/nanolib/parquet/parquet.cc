@@ -18,14 +18,21 @@
 #include "nng/supplemental/nanolib/md5.h"
 #include "nng/supplemental/nanolib/parquet.h"
 #include "nng/supplemental/nanolib/queue.h"
+#include "nng/exchange/stream/stream.h"
 #include "parquet_file_manager.h"
+#include "someip_parquet.h"
 #include <assert.h>
 #include <atomic>
 #include <dirent.h>
 #include <fstream>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <inttypes.h>
 #include <cstdint>
+#include <cstddef>
 #include <iostream>
+#include <new>
 #include <string>
 #include <errno.h>
 #include <sys/stat.h>
@@ -60,7 +67,37 @@ struct parquet_data {
 	uint64_t              *ts;
 	char                 **schema;
 	parquet_data_packet ***payload_arr;
+	/* When true, payload->data points into caller msgs; do not nng_free it. */
+	bool payload_borrowed;
+	/* When true, ts aliases caller memory; do not free it. */
+	bool ts_borrowed;
+	/* When true, schema strings and array are caller-owned; do not free. */
+	bool schema_borrowed;
+	/* When true, packet structs are one contiguous block per column. */
+	bool packets_contiguous;
+	/* Owned five-column SOME/IP storage; NULL for legacy data. */
+	void *someip_data;
 };
+
+/* stream_encode() exposes this object through stream_data_out. Keep
+ * ownership flags in that public view as well as the column metadata. */
+#define CHECK_STREAM_OUTPUT_FIELD(field)                                      \
+	static_assert(offsetof(parquet_data, field) ==                          \
+	        offsetof(struct stream_data_out, field),                       \
+	    "stream_data_out/parquet_data layout mismatch: " #field)
+static_assert(sizeof(parquet_data) == sizeof(struct stream_data_out),
+    "stream_data_out/parquet_data size mismatch");
+CHECK_STREAM_OUTPUT_FIELD(col_len);
+CHECK_STREAM_OUTPUT_FIELD(row_len);
+CHECK_STREAM_OUTPUT_FIELD(ts);
+CHECK_STREAM_OUTPUT_FIELD(schema);
+CHECK_STREAM_OUTPUT_FIELD(payload_arr);
+CHECK_STREAM_OUTPUT_FIELD(payload_borrowed);
+CHECK_STREAM_OUTPUT_FIELD(ts_borrowed);
+CHECK_STREAM_OUTPUT_FIELD(schema_borrowed);
+CHECK_STREAM_OUTPUT_FIELD(packets_contiguous);
+CHECK_STREAM_OUTPUT_FIELD(someip_data);
+#undef CHECK_STREAM_OUTPUT_FIELD
 
 
 #define DO_IT_IF_NOT_NULL(func, arg1, arg2) \
@@ -269,56 +306,138 @@ parquet_data_alloc(char **schema, parquet_data_packet ***payload_arr,
 		log_error("payload || schema should not be NULL, col || row "
 		          "len should't == 0");
 	}
-	parquet_data *data = new parquet_data;
+	parquet_data *data = new (std::nothrow) parquet_data;
 	if (data == NULL) {
 		return NULL; // Memory allocation failed
 	}
-	data->ts          = ts;
-	data->col_len     = col_len + 1;
-	data->row_len     = row_len;
-	data->schema      = schema;
-	data->payload_arr = payload_arr;
+	data->ts               = ts;
+	data->col_len          = col_len + 1;
+	data->row_len          = row_len;
+	data->schema           = schema;
+	data->payload_arr      = payload_arr;
+	data->payload_borrowed = false;
+	data->ts_borrowed      = false;
+	data->schema_borrowed  = false;
+	data->packets_contiguous = false;
+	data->someip_data = NULL;
 	return data;
+}
+
+parquet_data *
+parquet_data_alloc_someip(someip_batch *batch)
+{
+	if (batch == NULL) return NULL;
+	parquet_data *data = new (std::nothrow) parquet_data();
+	if (data == NULL) return NULL;
+	data->col_len = 5;
+	data->row_len = batch->rows;
+	data->ts = batch->batch_index;
+	data->schema = someip_batch_schema(batch);
+	data->ts_borrowed = true;
+	data->schema_borrowed = true;
+	data->someip_data = batch;
+	return data;
+}
+
+void
+parquet_data_payloads_borrowed(parquet_data *data)
+{
+	if (data != NULL) {
+		data->payload_borrowed = true;
+	}
+}
+
+void
+parquet_data_ts_borrowed(parquet_data *data)
+{
+	if (data != NULL) {
+		data->ts_borrowed = true;
+	}
+}
+
+void
+parquet_data_schema_borrowed(parquet_data *data)
+{
+	if (data != NULL) {
+		data->schema_borrowed = true;
+	}
+}
+
+void
+parquet_data_packets_contiguous(parquet_data *data)
+{
+	if (data != NULL) {
+		data->packets_contiguous = true;
+	}
 }
 
 void
 parquet_data_free(parquet_data *data)
 {
-	if (data) {
-		for (uint32_t c = 0; c < data->col_len - 1; c++) {
-			FREE_IF_NOT_NULL(
-			    data->schema[c], strlen(data->schema[c]));
-			for (uint32_t r = 0; r < data->row_len; r++) {
-				parquet_data_packet *payload =
-				    data->payload_arr[c][r];
-				if (payload && payload->data && payload->size > 0) {
-					nng_free(payload->data, payload->size);
-				}
-				FREE_IF_NOT_NULL(payload, sizeof(*payload));
-			}
-			FREE_IF_NOT_NULL(data->payload_arr[c], data->row_len);
-		}
-
-		FREE_IF_NOT_NULL(data->schema[data->col_len - 1],
-		    strlen(data->schema[data->col_len - 1]));
-		FREE_IF_NOT_NULL(data->schema, data->col_len);
-		FREE_IF_NOT_NULL(data->ts, data->row_len);
-		FREE_IF_NOT_NULL(data->payload_arr, data->col_len);
+	if (data == NULL) return;
+	if (data->someip_data != NULL) {
+		someip_batch_free(data->someip_data);
 		delete data;
+		return;
 	}
+	for (uint32_t c = 0; data->payload_arr && c + 1 < data->col_len; c++) {
+		parquet_data_packet **column = data->payload_arr[c];
+		if (column == NULL) continue;
+		/* Packet layout and payload ownership are independent. */
+		for (uint32_t r = 0; r < data->row_len; r++) {
+			parquet_data_packet *packet = column[r];
+			if (packet == NULL) continue;
+			if (!data->payload_borrowed && packet->data != NULL) {
+				nng_free(packet->data, packet->size);
+			}
+			if (!data->packets_contiguous) {
+				nng_free(packet, sizeof(*packet));
+			}
+		}
+		if (data->packets_contiguous && data->row_len != 0) {
+			nng_free(column[0], data->row_len * sizeof(parquet_data_packet));
+		}
+		nng_free(column, data->row_len * sizeof(*column));
+	}
+	if (!data->schema_borrowed && data->schema != NULL) {
+		for (uint32_t c = 0; c < data->col_len; c++) {
+			if (data->schema[c] != NULL) {
+				nng_free(data->schema[c], strlen(data->schema[c]) + 1);
+			}
+		}
+		nng_free(data->schema, data->col_len * sizeof(*data->schema));
+	}
+	if (!data->ts_borrowed) {
+		nng_free(data->ts, data->row_len * sizeof(*data->ts));
+	}
+	if (data->payload_arr != NULL) {
+		nng_free(data->payload_arr,
+		    (data->col_len - 1) * sizeof(*data->payload_arr));
+	}
+	delete data;
 }
 
 parquet_object *
 parquet_object_alloc(parquet_data *data, parquet_type type, nng_aio *aio,
     void *aio_arg, char *topic)
 {
-	parquet_object *elem = new parquet_object;
+	parquet_object *elem = new (std::nothrow) parquet_object;
+	if (elem == NULL) {
+		return NULL;
+	}
+	parquet_file_ranges *ranges = new (std::nothrow) parquet_file_ranges;
+	if (ranges == NULL) {
+		/* Allocation failure does not transfer ownership of data. */
+		delete elem;
+		return NULL;
+	}
 	elem->data           = data;
 	elem->type           = type;
 	elem->aio            = aio;
 	elem->aio_arg        = aio_arg;
 	elem->topic          = topic;
-	elem->ranges        = new parquet_file_ranges;
+	elem->rv             = 0;
+	elem->ranges        = ranges;
 	elem->ranges->range = NULL;
 	elem->ranges->start = 0;
 	elem->ranges->size  = 0;
@@ -332,10 +451,11 @@ parquet_object_free(parquet_object *elem)
 		if (elem->data) {
 			parquet_data_free(elem->data);
 		}
-		nng_aio_set_prov_data(elem->aio, elem->aio_arg);
-		nng_aio_set_output(elem->aio, 1, elem->ranges);
-		log_debug("finish write aio");
-		DO_IT_IF_NOT_NULL(nng_aio_finish_sync, elem->aio, 0);
+		if (elem->aio != NULL) {
+			nng_aio_set_prov_data(elem->aio, elem->aio_arg);
+			nng_aio_set_output(elem->aio, 1, elem->ranges);
+			nng_aio_finish_sync(elem->aio, elem->rv);
+		}
 
 		for (int i = 0; i < elem->ranges->size; i++) {
 			parquet_file_range_free(elem->ranges->range[i]);
@@ -350,7 +470,7 @@ int
 parquet_write_batch_async(parquet_object *elem)
 {
 	conf_parquet *conf = file_manager.fetch_conf(elem->topic);
-	if (conf->enable == false) {
+	if (conf == NULL || !conf->enable) {
 		log_debug("Parquet %s is not ready or not launch!", elem->topic);
 		log_error("Parquet *** is not ready or not launch!");
 		return -1;
@@ -376,7 +496,7 @@ int
 parquet_write_batch_tmp_async(parquet_object *elem)
 {
 	conf_parquet *conf = file_manager.fetch_conf(elem->topic);
-	if (conf->enable == false) {
+	if (conf == NULL || !conf->enable) {
 		log_debug("Parquet %s is not ready or not launch!", elem->topic);
 		log_error("Parquet *** is not ready or not launch!");
 		return -1;
@@ -639,6 +759,7 @@ parquet_write_core(conf_parquet *conf, char *filename,
 	uint64_t              *ts_arr      = data->ts;
 	parquet_data_packet ***payload_arr = data->payload_arr;
 
+	bool opened = false;
 	string exception_msg = "";
 	try {
 
@@ -709,20 +830,46 @@ parquet_write_core(conf_parquet *conf, char *filename,
 			builder.encryption(encryption_configurations);
 		}
 
+		if (data->someip_data != NULL) {
+			auto batch = static_cast<someip_batch *>(data->someip_data);
+			if (someip_batch_validate(batch) != 0) return -1;
+			someip_parquet_encoding(builder, batch);
+		}
+
 		shared_ptr<parquet::WriterProperties> props = builder.build();
 		using FileClass = arrow::io::FileOutputStream;
 		shared_ptr<FileClass> out_file;
 		PARQUET_ASSIGN_OR_THROW(out_file, FileClass::Open(filename));
-		shared_ptr<parquet::ParquetFileWriter> file_writer =
-		    parquet::ParquetFileWriter::Open(out_file, schema, props);
-
+		opened = true;
 		shared_ptr<arrow::KeyValueMetadata> key_value_metadata =
 		    parquet_build_nmq_metadata(conf, topic, write_type);
-		file_writer->AddKeyValueMetadata(key_value_metadata);
+		if (data->someip_data != NULL) {
+			auto batch = static_cast<someip_batch *>(data->someip_data);
+			if (batch->version != 0) {
+				key_value_metadata->Append("nmq.codec.metadata", batch->manifest);
+			}
+		}
+		shared_ptr<parquet::ParquetFileWriter> file_writer;
+		if (data->someip_data != NULL) {
+			file_writer = parquet::ParquetFileWriter::Open(
+			    out_file, schema, props, key_value_metadata);
+		} else {
+			file_writer = parquet::ParquetFileWriter::Open(out_file, schema, props);
+			file_writer->AddKeyValueMetadata(key_value_metadata);
+		}
 
 		// Append a RowGroup with a specific number of rows.
 		parquet::RowGroupWriter *rg_writer =
 		    file_writer->AppendRowGroup();
+
+		if (data->someip_data != NULL) {
+			someip_parquet_write_columns(rg_writer,
+			    static_cast<someip_batch *>(data->someip_data));
+			rg_writer->Close();
+			file_writer->Close();
+			PARQUET_THROW_NOT_OK(out_file->Close());
+			return 0;
+		}
 
 		// Write the Int64 column
 		log_debug("start doing int64 write");
@@ -764,15 +911,34 @@ parquet_write_core(conf_parquet *conf, char *filename,
 		rg_writer->Close();
 		// Close the ParquetFileWriter
 		file_writer->Close();
+		PARQUET_THROW_NOT_OK(out_file->Close());
 		log_debug("stop doing ByteArray write");
 
 	} catch (const exception &e) {
 		exception_msg = e.what();
 		log_error("exception_msg=[***]");
 		log_debug("exception_msg=[%s]", exception_msg.c_str());
+		if (opened) remove(filename);
+		return -1;
 	}
 
 	return 0;
+}
+
+int
+someip_parquet_write_file(conf_parquet *conf, const char *filename,
+    parquet_data *data, const char *topic)
+{
+	if (conf == nullptr || filename == nullptr || data == nullptr ||
+	    data->someip_data == nullptr || topic == nullptr) return -1;
+	try {
+		auto schema = someip_parquet_schema(
+		    static_cast<someip_batch *>(data->someip_data));
+		return parquet_write_core(conf, const_cast<char *>(filename),
+		    schema, data, topic, WRITE_RAW);
+	} catch (const std::exception &) {
+		return -1;
+	}
 }
 
 int
@@ -780,7 +946,7 @@ parquet_write_tmp(parquet_object *elem)
 {
 
 	conf_parquet *conf = file_manager.fetch_conf(elem->topic);
-	if (conf->enable == false) {
+	if (conf == NULL || !conf->enable) {
 		log_debug("Parquet %s is not ready or not launch!", elem->topic);
 		log_error("Parquet *** is not ready or not launch!");
 		return -1;
@@ -791,7 +957,9 @@ parquet_write_tmp(parquet_object *elem)
 	uint32_t  row_len    = elem->data->row_len;
 	uint64_t *ts_arr     = elem->data->ts;
 
-	shared_ptr<GroupNode> schema = setup_schema(schema_arr, col_len);
+	shared_ptr<GroupNode> schema = elem->data->someip_data != NULL ?
+	    someip_parquet_schema(static_cast<someip_batch *>(elem->data->someip_data)) :
+	    setup_schema(schema_arr, col_len);
 
 	if (NULL == schema) {
 		log_error("Schema set error.");
@@ -806,12 +974,17 @@ parquet_write_tmp(parquet_object *elem)
 	    conf, prefix.data(), ts_arr[0], ts_arr[row_len - 1]);
 	if (filename == NULL) {
 		log_error("Failed to get file name");
-		parquet_object_free(elem);
 		return -1;
 	}
 
-	parquet_write_core(
-	    conf, filename, schema, elem->data, elem->topic, elem->type);
+	if (parquet_write_core(
+	        conf, filename, schema, elem->data, elem->topic,
+	        elem->type) != 0) {
+		log_error("parquet_write_core failed for ***");
+		log_debug("parquet_write_core failed for %s", filename);
+		free(filename);
+		return -1;
+	}
 	parquet_file_range *range =
 	    parquet_file_range_alloc(0, row_len - 1, filename);
 	free(filename);
@@ -820,7 +993,6 @@ parquet_write_tmp(parquet_object *elem)
 	// Create a ParquetFileWriter instance
 	parquet::WriterProperties::Builder builder;
 
-	parquet_object_free(elem);
 	return 0;
 }
 
@@ -829,7 +1001,7 @@ parquet_write(parquet_object *elem)
 {
 
 	conf_parquet *conf = file_manager.fetch_conf(elem->topic);
-	if (conf->enable == false) {
+	if (conf == NULL || !conf->enable) {
 		log_debug("Parquet %s is not ready or not launch!", elem->topic);
 		log_error("Parquet *** is not ready or not launch!");
 		return -1;
@@ -840,7 +1012,9 @@ parquet_write(parquet_object *elem)
 	uint32_t  row_len    = elem->data->row_len;
 	uint64_t *ts_arr     = elem->data->ts;
 
-	shared_ptr<GroupNode> schema = setup_schema(schema_arr, col_len);
+	shared_ptr<GroupNode> schema = elem->data->someip_data != NULL ?
+	    someip_parquet_schema(static_cast<someip_batch *>(elem->data->someip_data)) :
+	    setup_schema(schema_arr, col_len);
 
 	if (NULL == schema) {
 		log_error("Schema set error.");
@@ -850,27 +1024,25 @@ parquet_write(parquet_object *elem)
 	log_debug("parquet_write");
 	char *filename = get_file_name(conf, ts_arr[0], ts_arr[row_len - 1]);
 	if (filename == NULL) {
-		parquet_object_free(elem);
 		log_error("Failed to get file name");
 		return -1;
 	}
 
-	parquet_write_core(
-	    conf, filename, schema, elem->data, elem->topic, elem->type);
+	if (parquet_write_core(
+	        conf, filename, schema, elem->data, elem->topic,
+	        elem->type) != 0) {
+		log_error("parquet_write_core failed for ***");
+		log_debug("parquet_write_core failed for %s", filename);
+		free(filename);
+		return -1;
+	}
 	char *md5_file_name =
 	    compute_and_rename_file_withMD5(filename, conf, elem->topic);
 	if (md5_file_name == nullptr) {
-		parquet_object_free(elem);
 		log_error("fail to get md5 from parquet file");
 		return -1;
 	}
 
-	char md5_buffer[MD5_LEN + 1];
-	log_debug("compute md5 after rename");
-	int ret = ComputeFileMD5(md5_file_name, md5_buffer);
-	if (ret != 0) {
-		log_error("Failed to calculate md5sum");
-	}
 
 	parquet_file_range *range = parquet_file_range_alloc(
 	    0, elem->data->row_len - 1, md5_file_name);
@@ -882,7 +1054,6 @@ parquet_write(parquet_object *elem)
 	pthread_mutex_unlock(&parquet_queue_mutex);
 
 	log_info("flush finished!");
-	parquet_object_free(elem);
 	return 0;
 }
 
@@ -909,14 +1080,23 @@ parquet_write_loop_v2(void *arg)
 		switch (ele->type) {
 		case WRITE_RAW:
 		case WRITE_CAN:
-			parquet_write(ele);
+			ele->rv = parquet_write(ele);
 			break;
 		case WRITE_TEMP_RAW:
-			parquet_write_tmp(ele);
+			ele->rv = parquet_write_tmp(ele);
 			break;
 		default:
+			ele->rv = NNG_EINVAL;
 			break;
 		}
+		parquet_object_free(ele);
+
+#if defined(__linux__) && defined(__GLIBC__)
+		/* The flush freed the batch buffers; hand the idle arena
+		 * pages back to the OS so RSS tracks live data instead of
+		 * staying at the high-water mark. */
+		malloc_trim(0);
+#endif
 	}
 	return NULL;
 }
@@ -956,7 +1136,7 @@ get_range(const char *name, uint64_t range[2])
 
 	char md5[33] = { 0 };
 
-	if (sscanf(ts_start, "%lu~%lu_%32[^.]", &range[0], &range[1], md5) !=
+	if (sscanf(ts_start, "%" SCNu64 "~%" SCNu64 "_%32[^.]", &range[0], &range[1], md5) !=
 	    3) {
 		range[0] = range[1] = 0;
 	}
@@ -1041,20 +1221,31 @@ parquet_find_span(
 	}
 	if (queue->size != 0) {
 		array = (const char **) nng_alloc(sizeof(char *) * queue->size);
-
+		if (array == NULL) {
+			goto done;
+		}
 		ret = array;
 		FOREACH_QUEUE(*queue, elem)
 		{
 			if (elem) {
 				if (compare_callback_span(elem, low, high)) {
-					++local_size;
 					value    = nng_strdup((char *) elem);
+					if (value == NULL) {
+						while (local_size > 0) {
+							nng_strfree((char *) ret[--local_size]);
+						}
+						nng_free(ret, sizeof(char *) * queue->size);
+						ret = NULL;
+						goto done;
+					}
 					*array++ = value;
+					++local_size;
 				}
 			}
 		}
 	}
 
+done:
 	pthread_mutex_unlock(&parquet_queue_mutex);
 	(*size) = local_size;
 	return ret;
@@ -1180,6 +1371,13 @@ parquet_read(conf_parquet *conf, char *filename, uint64_t key, uint32_t *len)
 		// Get the File MetaData
 		shared_ptr<parquet::FileMetaData> file_metadata =
 		    parquet_reader->metadata();
+		if (file_metadata->num_columns() < 2 ||
+		    file_metadata->schema()->Column(0)->physical_type() != Type::INT64 ||
+		    file_metadata->schema()->Column(1)->physical_type() != Type::BYTE_ARRAY) {
+			log_error("Raw packet reader cannot decode this column layout");
+			return NULL;
+		}
+
 
 		int num_row_groups =
 		    file_metadata
@@ -1395,6 +1593,13 @@ parquet_read(conf_parquet *conf, char *filename, vector<uint64_t> keys)
 		// Get the File MetaData
 		shared_ptr<parquet::FileMetaData> file_metadata =
 		    parquet_reader->metadata();
+		if (file_metadata->num_columns() < 2 ||
+		    file_metadata->schema()->Column(0)->physical_type() != Type::INT64 ||
+		    file_metadata->schema()->Column(1)->physical_type() != Type::BYTE_ARRAY) {
+			log_error("Raw packet reader cannot decode this column layout");
+			return ret_vec;
+		}
+
 
 		int num_row_groups =
 		    file_metadata
@@ -1695,7 +1900,7 @@ parquet_find_data_packet(
 	if (topic.empty() && conf->name != NULL) {
 		topic = conf->name;
 	}
-	if (conf->enable == false) {
+	if (conf == NULL || !conf->enable) {
 		log_debug("Parquet %s is not ready or not launch!", topic.c_str());
 		log_error("Parquet *** is not ready or not launch!");
 		return ret_vec;
@@ -1753,7 +1958,7 @@ parquet_find_data_packet(conf_parquet *conf, char *filename, uint64_t key)
 	if (topic.empty() && conf->name != NULL) {
 		topic = conf->name;
 	}
-	if (conf->enable == false) {
+	if (conf == NULL || !conf->enable) {
 		log_debug("Parquet %s is not ready or not launch!", topic.c_str());
 		log_error("Parquet *** is not ready or not launch!");
 		return NULL;
@@ -1991,7 +2196,7 @@ static parquet_data_ret *parquet_read_payload(shared_ptr<parquet::RowGroupReader
     }
 
     if (!schema_vec.empty()) {
-        ret = (parquet_data_ret *)malloc(sizeof(parquet_data_ret));
+        ret = (parquet_data_ret *)calloc(1, sizeof(parquet_data_ret));
         if (!ret) {
             log_error("malloc failed");
             return ret;
@@ -2011,7 +2216,7 @@ static parquet_data_ret *parquet_read_payload(shared_ptr<parquet::RowGroupReader
 
 static parquet_data_ret *
 parquet_read_span_by_column(conf_parquet *conf, const char *filename, uint64_t keys[2],
-    const char **schema, uint16_t schema_len)
+    const char **schema, uint16_t schema_len, bool someip_only = false)
 {
 	parquet_data_ret         *ret  = NULL;
 	parquet::ReaderProperties reader_properties =
@@ -2020,18 +2225,23 @@ parquet_read_span_by_column(conf_parquet *conf, const char *filename, uint64_t k
 	string exception_msg = "";
 	bool is_compat_mode = false;
 	bool is_encrypted = false;
+	bool decryption_ready = false;
 
 	if (0 != parquet_check_is_compat_and_decrypt(
 				(char *)filename, is_compat_mode, is_encrypted)) {
-		log_warn("failed to check mode and encryption for parquet ***, skip");
-		log_debug("failed to check mode and encryption for parquet %s, skip", filename);
-		return NULL;
+		/* An encrypted footer cannot expose the mode before decryption.
+		 * Resolve the configured footer key and let OpenFile validate it. */
+		if (!parquet_resolve_and_set_decryption_properties(
+		        reader_properties, conf, filename)) return NULL;
+		is_compat_mode = false;
+		is_encrypted = true;
+		decryption_ready = true;
 	}
 
 	if (is_compat_mode == false && is_encrypted == true) {
 		log_info("parquet mode [v1] [encrypted]: ***");
 		log_debug("parquet mode [v1] [encrypted]: %s", filename);
-		if (false == parquet_resolve_and_set_decryption_properties(
+		if (!decryption_ready && false == parquet_resolve_and_set_decryption_properties(
 						reader_properties, conf, filename)) {
 			log_error("Can't read encrypted parquet due to no encryption config");
 			return NULL;
@@ -2054,6 +2264,39 @@ parquet_read_span_by_column(conf_parquet *conf, const char *filename, uint64_t k
 		// Get the File MetaData
 		shared_ptr<parquet::FileMetaData> file_metadata =
 		    parquet_reader->metadata();
+		if (someip_parquet_is_file(*file_metadata)) {
+			/* A plaintext footer can describe encrypted columns without a
+			 * wrapped key. Use Parquet's encryption flag for this layout. */
+			if (file_metadata->is_encryption_algorithm_set() &&
+			    reader_properties.file_decryption_properties() == nullptr) {
+				if (!parquet_resolve_and_set_decryption_properties(
+				        reader_properties, conf, filename)) return nullptr;
+				parquet_reader = parquet::ParquetFileReader::OpenFile(
+				    filename, false, reader_properties);
+			}
+			std::unique_ptr<someip_batch, decltype(&someip_batch_free)> batch(
+			    someip_parquet_read_batch(*parquet_reader, keys[0], keys[1],
+			        schema, schema_len), someip_batch_free);
+			ret = static_cast<parquet_data_ret *>(nng_zalloc(sizeof(*ret)));
+			if (ret == nullptr) return nullptr;
+			ret->col_len = 5;
+			ret->row_len = batch->rows;
+			ret->someip_data = batch.release();
+			return ret;
+		}
+		if (someip_only) return nullptr;
+		/* The legacy reader casts ts to Int64Reader and every payload to
+		 * ByteArrayReader. Unrecognized typed schemas must not reach those
+		 * casts merely because they are not a SOME/IP file. */
+		if (file_metadata->num_columns() < 2 ||
+		    file_metadata->schema()->Column(0)->physical_type() != Type::INT64) {
+			return nullptr;
+		}
+		for (int c = 1; c < file_metadata->num_columns(); ++c) {
+			if (file_metadata->schema()->Column(c)->physical_type() != Type::BYTE_ARRAY) {
+				return nullptr;
+			}
+		}
 
 		int num_row_groups =
 		    file_metadata
@@ -2134,7 +2377,7 @@ parquet_get_file_ranges(uint64_t start_key, uint64_t end_key, char *topic)
 	log_debug("topic: %s, start_key: %lu, end_key: %lu", topic, start_key, end_key);
 	log_info("topic: ***, start_key: %lu, end_key: %lu", start_key, end_key);
 	conf_parquet *conf = file_manager.fetch_conf(topic);
-	if (conf->enable == false) {
+	if (conf == NULL || !conf->enable) {
 		log_debug("Parquet %s is not ready or not launch!", topic);
 		log_error("Parquet *** is not ready or not launch!");
 		return NULL;
@@ -2249,6 +2492,26 @@ parquet_free_key_span(uint64_t *key_span, uint64_t *sums, uint32_t sz)
 	}
 }
 
+parquet_data_ret *
+someip_parquet_read_file(conf_parquet *conf, const char *filename,
+    uint64_t start_key, uint64_t end_key)
+{
+	if (conf == nullptr || filename == nullptr || start_key > end_key) return nullptr;
+	uint64_t keys[] = { start_key, end_key };
+	parquet_data_ret *ret = parquet_read_span_by_column(
+	    conf, filename, keys, nullptr, 0, true);
+	return ret;
+}
+
+void
+someip_parquet_ret_free(parquet_data_ret *data)
+{
+	if (data != nullptr) {
+		someip_batch_free(data->someip_data);
+		nng_free(data, sizeof(*data));
+	}
+}
+
 parquet_data_ret **
 parquet_get_data_packets_in_range_by_column(parquet_filename_range *range,
     const char *topic, const char **schema, uint16_t schema_len,
@@ -2256,7 +2519,7 @@ parquet_get_data_packets_in_range_by_column(parquet_filename_range *range,
 {
 
 	conf_parquet *conf = file_manager.fetch_conf(topic);
-	if (conf->enable == false) {
+	if (conf == NULL || !conf->enable) {
 		log_debug("Parquet %s is not ready or not launch!", topic);
 		log_error("Parquet *** is not ready or not launch!");
 		return NULL;

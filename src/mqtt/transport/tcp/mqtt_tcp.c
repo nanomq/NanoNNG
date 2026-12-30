@@ -464,10 +464,27 @@ mqtt_tcptran_pipe_nego_cb(void *arg)
 				return;
 			}
 #endif
+			if (nni_mqtt_msg_get_packet_type(p->rxmsg) != NNG_MQTT_CONNACK) {
+				// AUTH is only valid inside an enhanced auth exchange
+				log_warn("Unexpected AUTH during connect!");
+				rv = MQTT_ERR_PROTOCOL;
+				ep->reason_code = rv;
+				goto mqtt_error;
+			}
 			property_free(ep->property);
 			ep->property = NULL;
 			property *prop = nni_mqtt_msg_get_connack_property(p->rxmsg);
-			if (property_dup((property **) &ep->property, prop) != 0) {
+#ifdef SUPP_SCRAM
+			if (prop == NULL && ep->scram_ctx) {
+				// We want a authenticate response. but not found
+				log_error("Enhanced Authentication failed");
+				rv = MQTT_ERR_PROTOCOL;
+				ep->reason_code = rv;
+				goto error;
+			}
+#endif
+			if (prop != NULL &&
+			    property_dup((property **) &ep->property, prop) != 0) {
 				log_warn("Malformed packet found in Property!");
 				rv = MQTT_ERR_PROTOCOL;
 				ep->reason_code = rv;
@@ -1524,22 +1541,23 @@ mqtt_tcptran_dialer_init(void **dp, nng_url *url, nni_dialer *ndialer)
 {
 	mqtt_tcptran_ep *ep;
 	int              rv;
-	nng_sockaddr     srcsa;
-	nni_sock *       sock = nni_dialer_sock(ndialer);
-	nng_url          myurl;
+	nng_sockaddr     srcsa = { 0 };
+	nni_sock *       sock  = nni_dialer_sock(ndialer);
+	nng_url          myurl = *url;
 
-	// Check for invalid URL components. only one dialer is allowed
-	if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
-		return (NNG_EADDRINVAL);
-	}
-	if ((url->u_fragment != NULL) || (url->u_userinfo != NULL) ||
-	    (url->u_query != NULL) || (strlen(url->u_hostname) == 0) ||
-	    (strlen(url->u_port) == 0)) {
-		return (NNG_EADDRINVAL);
-	}
-
-	if ((rv = mqtt_tcptran_url_parse_source(&myurl, &srcsa, url)) != 0) {
-		return (rv);
+	if (strcmp(url->u_scheme, "mqtt-uds") == 0) {
+		myurl.u_scheme = "ipc";
+	} else {
+		if ((url->u_path[0] != '\0' && strcmp(url->u_path, "/") != 0) ||
+		    url->u_fragment != NULL || url->u_userinfo != NULL ||
+		    url->u_query != NULL || url->u_hostname[0] == '\0' ||
+		    url->u_port[0] == '\0') {
+			return (NNG_EADDRINVAL);
+		}
+		if ((rv = mqtt_tcptran_url_parse_source(
+		         &myurl, &srcsa, url)) != 0) {
+			return (rv);
+		}
 	}
 
 	if ((rv = mqtt_tcptran_ep_init(&ep, url, sock)) != 0) {
@@ -1552,8 +1570,7 @@ mqtt_tcptran_dialer_init(void **dp, nng_url *url, nni_dialer *ndialer)
 	ep->authmsg      = NULL;
 #endif
 
-	if ((rv != 0) ||
-	    ((rv = nni_aio_alloc(&ep->connaio, mqtt_tcptran_dial_cb, ep)) !=
+	if (((rv = nni_aio_alloc(&ep->connaio, mqtt_tcptran_dial_cb, ep)) !=
 	        0) ||
 	    ((rv = nng_stream_dialer_alloc_url(&ep->dialer, &myurl)) != 0)) {
 		mqtt_tcptran_ep_fini(ep);
@@ -1576,13 +1593,15 @@ mqtt_tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 	mqtt_tcptran_ep *ep;
 	int              rv;
 	nni_sock *       sock = nni_listener_sock(nlistener);
+	nng_url          stream_url = *url;
 
-	// Check for invalid URL components.
-	if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
-		return (NNG_EADDRINVAL);
-	}
-	if ((url->u_fragment != NULL) || (url->u_userinfo != NULL) ||
-	    (url->u_query != NULL)) {
+	// Keep the public MQTT URL on the endpoint. Only the byte stream
+	// uses the IPC driver, without an NNG messaging handshake.
+	if (strcmp(url->u_scheme, "mqtt-uds") == 0) {
+		stream_url.u_scheme = "ipc";
+	} else if ((url->u_path[0] != '\0' && strcmp(url->u_path, "/") != 0) ||
+	    url->u_fragment != NULL || url->u_userinfo != NULL ||
+	    url->u_query != NULL) {
 		return (NNG_EADDRINVAL);
 	}
 
@@ -1594,7 +1613,8 @@ mqtt_tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 	        0) ||
 	    ((rv = nni_aio_alloc(&ep->timeaio, mqtt_tcptran_timer_cb, ep)) !=
 	        0) ||
-	    ((rv = nng_stream_listener_alloc_url(&ep->listener, url)) != 0)) {
+	    ((rv = nng_stream_listener_alloc_url(&ep->listener, &stream_url)) !=
+	        0)) {
 		mqtt_tcptran_ep_fini(ep);
 		return (rv);
 	}
@@ -1636,7 +1656,8 @@ mqtt_tcptran_ep_connect(void *arg, nni_aio *aio)
 		    ? (nni_duration) (nni_random() % 1000)
 		    : ep->backoff;
 		log_warn("reconnect to %s in %d ms",
-			ep->url->u_host, ep->backoff);
+			ep->url->u_host ? ep->url->u_host : ep->url->u_path,
+			ep->backoff);
 		nni_msleep(ep->backoff);
 	} else {
 		ep->backoff = nni_random()%2000;
@@ -1673,7 +1694,7 @@ mqtt_tcptran_ep_get_url(void *arg, void *v, size_t *szp, nni_opt_type t)
 	int              rv;
 	int              port = 0;
 
-	if (ep->listener != NULL) {
+	if (ep->listener != NULL && ep->url->u_port != NULL) {
 		(void) nng_stream_listener_get_int(
 		    ep->listener, NNG_OPT_TCP_BOUND_PORT, &port);
 	}
@@ -2009,6 +2030,17 @@ static nni_sp_tran mqtt_tcp6_tran = {
 	.tran_fini     = mqtt_tcptran_fini,
 };
 
+#if defined(NNG_TRANSPORT_IPC) && defined(NNG_PLATFORM_POSIX)
+static nni_sp_tran mqtt_uds_tran = {
+	.tran_scheme   = "mqtt-uds",
+	.tran_dialer   = &mqtt_tcptran_dialer_ops,
+	.tran_listener = &mqtt_tcptran_listener_ops,
+	.tran_pipe     = &mqtt_tcptran_pipe_ops,
+	.tran_init     = mqtt_tcptran_init,
+	.tran_fini     = mqtt_tcptran_fini,
+};
+#endif
+
 #ifndef NNG_ELIDE_DEPRECATED
 int
 nng_mqtt_tcp_register(void)
@@ -2023,4 +2055,7 @@ nni_mqtt_tcp_register(void)
 	nni_mqtt_tran_register(&mqtt_tcp_tran);
 	nni_mqtt_tran_register(&mqtt_tcp4_tran);
 	nni_mqtt_tran_register(&mqtt_tcp6_tran);
+#if defined(NNG_TRANSPORT_IPC) && defined(NNG_PLATFORM_POSIX)
+	nni_mqtt_tran_register(&mqtt_uds_tran);
+#endif
 }

@@ -1,0 +1,90 @@
+= nng_uds(7)
+//
+// This document is supplied under the terms of the MIT License, a
+// copy of which should be located in the distribution where this
+// file was obtained (LICENSE.txt).  A copy of the license may also be
+// found online at https://opensource.org/licenses/MIT.
+//
+
+== NAME
+
+nng_uds - MQTT and HTTP over Unix domain sockets
+
+== DESCRIPTION
+
+On POSIX systems, MQTT and HTTP can use a Unix domain stream socket
+for communication between processes on the same host.
+Peers exchange ordinary MQTT packets or HTTP messages.
+The xref:nng_ipc.7.adoc[`ipc://`] transport for NNG messaging uses
+its own protocol negotiation and framing.
+Use a separate socket path for each protocol.
+
+=== Addresses
+
+[horizontal]
+`nmq-uds:///run/example/mqtt.sock`:: MQTT broker listener.
+`mqtt-uds:///run/example/mqtt.sock`:: MQTT client dialing that broker.
+`http+uds:///run/example/http.sock`:: HTTP server or client.
+
+The part following `://` is a literal absolute filesystem path.
+Omit the host, port, query and fragment.
+The path must name a socket file and cannot end with a slash.
+Including the terminating NUL, the path must fit in both
+`NNG_MAXADDRLEN` bytes and the platform's `sockaddr_un.sun_path` field.
+Create the parent directory before starting a listener.
+Clients need search permission on each directory in the path.
+
+=== MQTT
+
+Use `nmq-uds` with xref:nng_listener_create.3.adoc[`nng_listener_create()`]
+on a configured broker socket opened with `nng_nmq_tcp0_open()`.
+Keep the broker's usual `NANO_CONF` listener configuration.
+To set the file mode, call
+`nng_listener_set_int(listener, NNG_OPT_IPC_PERMISSIONS, 0660)`
+before xref:nng_listener_start.3.adoc[`nng_listener_start()`].
+
+Open the client with `nng_mqtt_client_open()` for MQTT 3.1.1 or
+`nng_mqttv5_client_open()` for MQTT 5.
+Pass the matching `mqtt-uds` URL to
+xref:nng_dialer_create.3.adoc[`nng_dialer_create()`].
+Set `NNG_OPT_MQTT_CONNMSG` to the client's CONNECT message before
+xref:nng_dialer_start.3.adoc[`nng_dialer_start()`].
+
+=== HTTP
+
+Pass the parsed `http+uds` URL to
+xref:nng_http_server_hold.3http.adoc[`nng_http_server_hold()`].
+Register handlers using HTTP paths such as `/status`.
+Set the socket mode with
+xref:nng_http_server_set_uds_permissions.3http.adoc[`nng_http_server_set_uds_permissions()`]
+before starting the server.
+
+On the client, supply the socket URL to
+xref:nng_http_client_alloc.3http.adoc[`nng_http_client_alloc()`].
+Use a separate logical URL such as `http://localhost/status` with
+xref:nng_http_req_alloc.3http.adoc[`nng_http_req_alloc()`] to set the
+request target and Host header.
+The following command makes the equivalent request.
+
+[source,shell]
+----
+curl --unix-socket /run/example/http.sock http://localhost/status
+----
+
+== BUILD OPTIONS
+
+Enable `NNG_TRANSPORT_IPC` and the CMake options for the endpoints in use.
+The MQTT transports share their packet handling with the TCP implementation.
+
+[horizontal]
+MQTT broker:: `NNG_PROTO_MQTT_BROKER` and `NNG_TRANSPORT_MQTT_BROKER_TCP`
+MQTT client:: `NNG_PROTO_MQTT_CLIENT` and `NNG_TRANSPORT_MQTT_TCP`
+HTTP client or server:: `NNG_ENABLE_HTTP`
+
+== SEE ALSO
+
+[.text-left]
+xref:nng_http_client_transact.3http.adoc[nng_http_client_transact(3http)],
+xref:nng_ipc_options.5.adoc[nng_ipc_options(5)],
+xref:nng_url_parse.3.adoc[nng_url_parse(3)],
+xref:nng_ipc.7.adoc[nng_ipc(7)]

@@ -94,7 +94,8 @@ typedef struct nng_http_req nng_http_req;
 // initialized with the given URL object for an HTTP/1.1 GET request by
 // default. It also adds the Host: header required for HTTP/1.1.  If the
 // url is NULL, then the uri and Host: header are uninitialized, and will
-// need to be set explicitly.
+// need to be set explicitly. For an http+uds URL the request defaults
+// to "/" with Host: localhost. The socket path is never sent as the URI.
 NNG_DECL int nng_http_req_alloc(nng_http_req **, const nng_url *);
 
 // nng_http_req_free frees an HTTP request object.
@@ -445,6 +446,10 @@ NNG_DECL int nng_http_server_set_tls(
 // nng_http_server_set_tls function is called, so be careful.
 NNG_DECL int nng_http_server_get_tls(
     nng_http_server *, struct nng_tls_config **);
+
+// nng_http_server_set_uds_permissions sets Unix domain socket file permissions
+// (e.g. 0666 or 0660) on an http+uds:// server prior to starting it.
+NNG_DECL int nng_http_server_set_uds_permissions(nng_http_server *, int);
 
 // nng_http_server_get_addr obtains the address with which the server was
 // initialized or returns NNG_EINVAL. Useful for instance when the port has

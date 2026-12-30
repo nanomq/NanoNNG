@@ -11,6 +11,8 @@
 #include "nng/supplemental/nanolib/log.h"
 #ifdef SUPP_PARQUET
 #include "nng/supplemental/nanolib/parquet.h"
+#else
+#include "nng/supplemental/nanolib/parquet_data.h"
 #endif
 
 typedef struct stream_node {
@@ -22,24 +24,6 @@ typedef struct stream_node {
 } stream_node;
 
 #ifndef SUPP_PARQUET
-typedef struct parquet_data parquet_data;
-typedef struct parquet_data_ret parquet_data_ret;
-
-typedef struct {
-	uint8_t *data;
-	uint32_t size;
-} parquet_data_packet;
-
-
-struct parquet_data_ret {
-	// Payload_arr should col first.
-	uint32_t               col_len;
-	uint32_t               row_len;
-	uint64_t              *ts;
-	char                 **schema;
-	parquet_data_packet ***payload_arr;
-};
-
 struct parquet_data {
 	// Payload_arr should col first.
 	// First column of schema should be
@@ -51,37 +35,38 @@ struct parquet_data {
 	uint64_t              *ts;
 	char                 **schema;
 	parquet_data_packet ***payload_arr;
+	bool payload_borrowed;
+	bool ts_borrowed;
+	bool schema_borrowed;
+	bool packets_contiguous;
+	void *someip_data;
 };
-
-NNG_DECL parquet_data *parquet_data_alloc(char **schema,
-								  parquet_data_packet ***payload_arr,
-								  uint64_t *ts,
-								  uint32_t col_len,
-								  uint32_t row_len);
-
-NNG_DECL void parquet_data_free(parquet_data *data);
 #endif
 
 struct stream_data_out {
+	/* Encoded outputs share the parquet_data representation, including
+	 * ownership. Release them with stream_data_out_free() or
+	 * parquet_data_free(), rather than freeing these fields separately. */
 	uint32_t col_len;
 	uint32_t row_len;
 	uint64_t *ts;
 	char **schema;
 	parquet_data_packet ***payload_arr;
+	bool payload_borrowed;
+	bool ts_borrowed;
+	bool schema_borrowed;
+	bool packets_contiguous;
+	/* Owned dedicated SOME/IP batch, or NULL for legacy codecs. */
+	void *someip_data;
 };
 
 struct stream_data_in {
-	/* msgs[i] is nng_msg*; not owned by stream_data_in (caller keeps lifetime). */
-	void    **msgs;
-	/* Exchange keys / timestamps, aligned with msgs. */
+	void **datas;
+	void **msgs;
 	uint64_t *keys;
-	uint32_t  len;
+	uint32_t *lens;
+	uint32_t len;
 };
-
-/* Extract MQTT payload pointer and length from an nng_msg.
- * Returns NULL when msg is NULL; *out_len is set to 0 in that case.
- * out_len may be NULL when caller only needs the pointer. */
-NNG_DECL uint8_t *stream_msg_payload(void *msg, uint32_t *out_len);
 
 struct stream_decoded_data {
 	void *data;
@@ -104,6 +89,7 @@ NNG_DECL int stream_unregister(uint8_t id);
 NNG_DECL void *stream_decode(uint8_t id, void *buf);
 NNG_DECL void *stream_encode(uint8_t id, void *buf);
 NNG_DECL void *stream_cmd_parser(uint8_t id, void *buf);
+NNG_DECL uint8_t *stream_msg_payload(void *msg, uint32_t *out_len);
 NNG_DECL int stream_sys_init(void);
 NNG_DECL void stream_sys_fini(void);
 

@@ -2,6 +2,7 @@
 #define PARQUET_H
 #include "nng/nng.h"
 #include "nng/supplemental/nanolib/conf.h"
+#include "nng/supplemental/nanolib/parquet_data.h"
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -9,8 +10,6 @@ extern "C" {
 #endif
 
 typedef struct parquet_object   parquet_object;
-typedef struct parquet_data     parquet_data;
-typedef struct parquet_data_ret parquet_data_ret;
 typedef struct parquet_payload  parquet_payload;
 typedef void (*parquet_cb)(parquet_object *arg);
 
@@ -32,22 +31,6 @@ typedef struct {
 	int                  start; // file range start index
 } parquet_file_ranges;
 
-typedef struct {
-	uint8_t *data;
-	uint32_t size;
-} parquet_data_packet;
-
-
-struct parquet_data_ret {
-	// Payload_arr should col first.
-	uint32_t               col_len;
-	uint32_t               row_len;
-	uint64_t              *ts;
-	char                 **schema;
-	parquet_data_packet ***payload_arr;
-};
-
-
 struct parquet_object {
 	parquet_data        *data;
 	parquet_type         type;
@@ -55,6 +38,8 @@ struct parquet_object {
 	void                *aio_arg;
 	parquet_file_ranges *ranges;
 	char                *topic;
+	/* Result code reported to the aio on completion (0 = success). */
+	int                   rv;
 };
 
 typedef struct {
@@ -62,10 +47,14 @@ typedef struct {
 	uint64_t    keys[2];
 } parquet_filename_range;
 
-parquet_data *parquet_data_alloc(char **schema,
-    parquet_data_packet ***payload_arr, uint64_t *ts, uint32_t col_len,
-    uint32_t row_len);
-void          parquet_data_free(parquet_data *data);
+/* Dedicated five-column SOME/IP file helpers. Writing does not consume data. */
+NNG_DECL int someip_parquet_write_file(conf_parquet *conf, const char *filename,
+    parquet_data *data, const char *topic);
+NNG_DECL parquet_data_ret *someip_parquet_read_file(conf_parquet *conf,
+    const char *filename, uint64_t start_key, uint64_t end_key);
+/* Release a SOME/IP result (someip_data != NULL), including results from
+ * parquet_get_data_packets_in_range_by_column(). */
+NNG_DECL void someip_parquet_ret_free(parquet_data_ret *data);
 
 parquet_object *parquet_object_alloc(parquet_data *data, parquet_type type,
     nng_aio *aio, void *aio_arg, char *topic);
