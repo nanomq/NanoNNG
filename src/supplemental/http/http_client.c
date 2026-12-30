@@ -134,6 +134,7 @@ nni_http_client_fini(nni_http_client *c)
 	// schedule a cancel func to reap
 	if ((nni_aio_schedule(c->aio, http_dial_free, c)) != 0) {
 		log_error("cancel fn schedule failed!");
+		nni_mtx_unlock(&c->mtx);
 		return;
 	}
 	if (nni_aio_list_active(c->aio))
@@ -307,6 +308,7 @@ http_txn_cb(void *arg)
 	const char *    str;
 	char *          end;
 	int             rv;
+	uint16_t        status;
 	uint64_t        len;
 	nni_iov         iov;
 	char *          dst;
@@ -335,6 +337,16 @@ http_txn_cb(void *arg)
 		return;
 
 	case HTTP_RECVING:
+		// A transaction ends at the final response or a protocol
+		// switch. Leave individual responses visible to read_res users.
+		status = nni_http_res_get_status(txn->res);
+		if (status >= 100 && status < 200 &&
+		    status != NNG_HTTP_STATUS_SWITCHING) {
+			nni_http_res_reset(txn->res);
+			nni_http_read_res(txn->conn, txn->res, txn->aio);
+			nni_mtx_unlock(&http_txn_lk);
+			return;
+		}
 
 		// Detect chunked encoding.  You poor bastard.
 		if (((str = nni_http_res_get_header(

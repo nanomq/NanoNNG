@@ -736,7 +736,7 @@ http_sconn_rxdone(void *arg)
 			sc->handler = h;
 			nni_mtx_unlock(&s->mtx);
 			nni_aio_set_iov(sc->rxaio, 1, &iov);
-			if (s->uds && needhost &&
+			if (needhost &&
 			    ((val = nni_http_req_get_header(req, "Expect")) != NULL) &&
 			    (nni_strcasecmp(val, "100-continue") == 0)) {
 				static const char cont[] =

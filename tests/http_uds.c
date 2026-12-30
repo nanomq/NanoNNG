@@ -138,6 +138,23 @@ run_http_uds_test(const char *path, mode_t perms)
 	}
 
 	So(nng_http_client_alloc(&cli, uds_url) == 0);
+	// The high-level transaction must consume the interim response.
+	So(nng_http_req_alloc(&req, uds_url) == 0);
+	So(nng_http_req_set_method(req, "POST") == 0);
+	So(nng_http_req_set_uri(req, "/api/v4/mqtt/publish") == 0);
+	So(nng_http_req_set_header(req, "Expect", "100-continue") == 0);
+	So(nng_http_req_set_data(req, body, body_len) == 0);
+	So(nng_http_res_alloc(&res) == 0);
+	nng_http_client_transact(cli, req, res, aio);
+	nng_aio_wait(aio);
+	So(nng_aio_result(aio) == 0);
+	So(nng_http_res_get_status(res) == NNG_HTTP_STATUS_OK);
+	nng_http_res_get_data(res, &rdata, &rsz);
+	So(rsz == body_len);
+	So(memcmp(rdata, body, body_len) == 0);
+	nng_http_req_free(req);
+	nng_http_res_free(res);
+
 	nng_http_client_connect(cli, aio);
 	nng_aio_wait(aio);
 	So(nng_aio_result(aio) == 0);
