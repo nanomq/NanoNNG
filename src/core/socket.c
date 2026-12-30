@@ -52,6 +52,7 @@ struct nni_socket {
 	nni_mtx       s_mx;
 	nni_cv        s_cv;
 	nni_cv        s_close_cv;
+	nni_cv       *s_ctx_source_cv; // Borrowed by the target under sock_lk.
 
 	uint32_t s_id;
 	uint32_t s_flags;
@@ -724,7 +725,10 @@ nni_sock_replace(nni_sock *sock, nni_sock *new)
 		if (ctx == NULL) {
 			break;
 		}
+		// Target shutdown must wake us even if no references drop.
+		new->s_ctx_source_cv = &sock->s_close_cv;
 		nni_cv_wait(&sock->s_close_cv);
+		new->s_ctx_source_cv = NULL;
 	}
 
 	while ((ctx = nni_list_first(&sock->s_ctxs)) != NULL) {
@@ -800,6 +804,9 @@ nni_sock_shutdown(nni_sock *sock)
 	// We now mark any owned contexts as closing.
 	nni_mtx_lock(&sock_lk);
 	sock->s_ctx_draining = true;
+	if (sock->s_ctx_source_cv != NULL) {
+		nni_cv_wake(sock->s_ctx_source_cv);
+	}
 	while (sock->s_ctx_migration != CTX_IDLE) {
 		nni_cv_wait(&sock->s_close_cv);
 	}
