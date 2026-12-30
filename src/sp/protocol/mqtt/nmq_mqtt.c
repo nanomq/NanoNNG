@@ -65,7 +65,6 @@ struct nano_sock {
 	nni_pollable   readable;
 	nni_pollable   writable;
 	conf          *conf;
-	void          *db;
 #ifdef NNG_SUPP_SQLITE
 	sqlite3 *sqlite_db;
 #endif
@@ -92,7 +91,7 @@ struct nano_pipe {
 	bool          offline_posted; // Cached connection already reported offline.
 	bool          connacked; // indicates if broker has replied CONNACK
 	bool          admitted; // session installed under the broker lock
-	void         *tree;  // root node of db tree
+	nni_listener *session_listener; // Held until the pipe is removed.
 	void         *nano_qos_db; // 'sqlite' or 'nni_id_hash_map'
 	nni_aio       aio_send;
 	nni_aio       aio_recv;
@@ -224,8 +223,10 @@ nano_pipe_timer_cb(void *arg)
 	if (nni_atomic_get_bool(&p->closed)) {
 		nni_mtx_unlock(&p->lk);
 		nni_mtx_lock(&sock->lk);
-		// A completed tick can race the abort during session handoff.
-		if (nni_id_get(&sock->cached_sessions, p->id) != p) {
+		// A completed tick can race handoff. Shutdown can also start
+		// while the first close is still installing the cached pipe.
+		if (nni_id_get(&sock->cached_sessions, p->id) != p ||
+		    nni_sock_is_closing(npipe->p_sock)) {
 			nni_mtx_unlock(&sock->lk);
 			nni_pipe_close(npipe);
 			return;
@@ -622,6 +623,9 @@ nano_pipe_fini(void *arg)
 	nni_aio_fini(&p->aio_recv);
 	nni_aio_fini(&p->aio_timer);
 	nni_lmq_fini(&p->rlmq);
+	if (p->session_listener != NULL) {
+		nni_listener_rele(p->session_listener);
+	}
 }
 
 static int
@@ -652,7 +656,7 @@ nano_pipe_init(void *arg, nni_pipe *pipe, void *s)
 	p->event       = true;
 	p->connacked   = false;
 	p->admitted    = false;
-	p->tree        = sock->db;
+	p->session_listener = NULL;
 	if (p->conn_param != NULL)
 		p->keepalive   = p->conn_param->keepalive_mqtt;
 	if (!p->broker->conf->sqlite.enable && pipe->nano_qos_db == NULL) {
@@ -783,6 +787,17 @@ auth_verify:
 	// pipe_start and NNG_PIPE_EV_ADD_POST afterward.
 	// pipe id cannot be used in connected_cb
 	if (rv == 0) {
+		// A session can outlive its listener. Keep listener_reap from
+		// retrying a closed listener until this pipe leaves its list.
+		if (npipe->p_listener != NULL &&
+		    nano_session_persistent(p->conn_param)) {
+			if (nni_listener_hold(npipe->p_listener) != 0) {
+				conn_param_free(p->conn_param);
+				nni_msg_free(msg);
+				return NNG_ECLOSED;
+			}
+			p->session_listener = npipe->p_listener;
+		}
 		// Must set pid after ACL/Auth & before s->lock!
 		clientid_key = nanomq_siphash_32(
 			clientid, conn_param_get_clientid_len(p->conn_param), NULL);
@@ -946,21 +961,6 @@ close_pipe(nano_pipe *p)
 	nano_nni_lmq_flush(&p->rlmq, false);
 }
 
-// Listener shutdown closes its pipes before the protocol socket. Never
-// keep a cached pipe on a retiring listener, even for an infinite session.
-static bool
-nano_listener_closed(nni_listener *listener)
-{
-	if (listener == NULL) {
-		return false;
-	}
-	if (nni_listener_hold(listener) != 0) {
-		return true;
-	}
-	nni_listener_rele(listener);
-	return false;
-}
-
 static bool
 nano_post_offline(nano_pipe *p, uint8_t type)
 {
@@ -979,7 +979,7 @@ nano_pipe_close(void *arg)
 
 	nni_mtx_lock(&s->lk);
 	nni_mtx_lock(&p->lk);
-	if (!p->admitted || nano_listener_closed(npipe->p_listener)) {
+	if (!p->admitted || nni_sock_is_closing(npipe->p_sock)) {
 		if (nni_atomic_get_bool(&npipe->cache)) {
 			nni_id_remove(&s->cached_sessions, p->id);
 			nni_atomic_set_bool(&npipe->cache, false);
@@ -999,7 +999,8 @@ nano_pipe_close(void *arg)
 			p->offline_posted = nano_post_offline(p, CMD_CACHED_DISCONNECT);
 		}
 		if (cp->will_flag) {
-			cp->will_delay_interval += now;
+			cp->will_delay_interval =
+			    now + (nni_time) cp->will_delay_seconds * 1000;
 			nano_will_due(p, now);
 		}
 		// Reuse the live timer and choose the next session deadline now.
@@ -1655,7 +1656,6 @@ nano_sock_setdb(void *arg, void *data)
 	conf *     nano_conf = data;
 
 	s->conf = nano_conf;
-	s->db   = nano_conf->db_root;
 
 #ifdef NNG_SUPP_SQLITE
 	if (s->conf->sqlite.enable) {

@@ -129,6 +129,7 @@ struct conn_param {
 	uint8_t            payload_format_indicator;
 	void              *nano_qos_db; // 'sqlite' or 'nni_id_hash_map'
 	bool               assignedid;
+	uint32_t           will_delay_seconds; // Duration from CONNECT
 	struct mqtt_string pro_name;
 	struct mqtt_string clientid;
 	struct mqtt_string will_topic;

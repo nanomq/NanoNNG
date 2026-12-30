@@ -334,6 +334,7 @@ test_shared_session(void)
 		subs[i].cp->session_expiry_interval = 60;
 		source_start(subs[i].pipe);
 		check_connack(sock, &subs[i]);
+		NUTS_TRUE(nni_pipe_is_online(nni_pipe_id(subs[i].pipe)));
 		dbtree_insert_client(
 		    tree, "$share/g/work", nni_pipe_id(subs[i].pipe));
 	}
@@ -349,6 +350,7 @@ test_shared_session(void)
 		src->recv     = NULL;
 		nni_aio_finish_sync(recv, NNG_ECLOSED, 0);
 		NUTS_ASSERT(nni_pipe_get_status(src->pipe));
+		NUTS_TRUE(!nni_pipe_is_online(nni_pipe_id(src->pipe)));
 		// The offline notification owns one reference. The cached
 		// session remains available for shared dispatch and resumption.
 		nng_msg *event;

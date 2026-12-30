@@ -1847,9 +1847,8 @@ tcptran_ep_close(void *arg)
 		nni_list_remove(&ep->waitpipes, p);
 		tcptran_pipe_reap(p);
 	}
-	NNI_LIST_FOREACH (&ep->busypipes, p) {
-		tcptran_pipe_close(p);
-	}
+	// nni_listener_shutdown closes admitted pipes through the protocol
+	// first, so a persistent session can keep its subscriptions.
 	if (ep->useraio != NULL) {
 		nni_aio_finish_error(ep->useraio, NNG_ECLOSED);
 		ep->useraio = NULL;
