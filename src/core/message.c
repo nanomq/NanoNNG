@@ -404,6 +404,11 @@ nni_msg_alloc(nni_msg **mp, size_t sz)
 	nni_msg *m;
 	int      rv;
 
+	// Avoid overflows, and reserve the upper four bits
+	// for use by SP stream transports.
+	if (((uint64_t)sz > 0x0fffffffffffffffull) || (sz >= (SIZE_MAX - 32))) {
+		return (NNG_EMSGSIZE);
+	}
 	if ((m = NNI_ALLOC_STRUCT(m)) == NULL) {
 		return (NNG_ENOMEM);
 	}
@@ -748,6 +753,12 @@ nni_msg_set_proto_data(nng_msg *m, nni_proto_msg_ops *ops, void *data)
 	m->m_proto_data = data;
 }
 
+const nni_proto_msg_ops *
+nni_msg_get_proto_ops(const nng_msg *m)
+{
+	return (m->m_proto_ops);
+}
+
 void *
 nni_msg_get_proto_data(nng_msg *m)
 {
@@ -818,7 +829,7 @@ nni_msg_get_pub_pid(nni_msg *m)
  * @return uint8_t
  */
 char *
-nni_msg_get_pub_topic(nni_msg *m, int *topic_len)
+nni_msg_get_pub_topic(nni_msg *m, uint16_t *topic_len)
 {
 	uint8_t *pos;
 	uint16_t len;

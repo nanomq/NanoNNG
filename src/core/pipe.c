@@ -49,7 +49,6 @@ pipe_destroy(void *arg)
 	}
 	// This wait guarantees that all callers are done with us.
 	while (p->p_ref != 0) {
-		log_warn("%p still in cleaning", p);
 		nni_cv_wait(&p->p_cv);
 	}
 	nni_mtx_unlock(&pipes_lk);
@@ -470,6 +469,11 @@ nni_pipe_set_pid(nni_pipe *new_pipe, uint32_t id)
 	nni_pipe *p;
 	// remove the id set by NNG
 	nni_mtx_lock(&pipes_lk);
+	// Authentication may have outlived the incoming connection.
+	if (nni_pipe_is_closed(new_pipe)) {
+		nni_mtx_unlock(&pipes_lk);
+		return NNG_ECLOSED;
+	}
 	nni_id_remove(&pipes, new_pipe->p_id);
 	new_pipe->p_id = id;
 	#ifdef NNG_ENABLE_STATS
@@ -479,6 +483,9 @@ nni_pipe_set_pid(nni_pipe *new_pipe, uint32_t id)
 	// we leave session restore job to protocol layer.
 	if ((p = nni_id_get(&pipes, id)) != NULL) {
 		rv = nni_id_set(&pipes, id, new_pipe);
+		// Hold the old pipe across the unlock: pipe_destroy drains
+		// p_ref under pipes_lk before it frees the pipe.
+		p->p_ref++;
 		// Kick out duplicated Client ID
 		nni_mtx_unlock(&pipes_lk);
 		if (!nni_atomic_get_bool(&p->cache) || rv != 0) {
@@ -487,6 +494,7 @@ nni_pipe_set_pid(nni_pipe *new_pipe, uint32_t id)
 			// so that new pipe can inherit.
 			nni_pipe_close(p);
 		}
+		nni_pipe_rele(p);
 		return rv;
 	}
 

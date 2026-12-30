@@ -45,11 +45,14 @@ typedef struct nni_sock_pipe_cb {
 	void       *cb_arg;
 } nni_sock_pipe_cb;
 
+enum { CTX_IDLE, CTX_SOURCE, CTX_TARGET };
+
 struct nni_socket {
 	nni_list_node s_node;
 	nni_mtx       s_mx;
 	nni_cv        s_cv;
 	nni_cv        s_close_cv;
+	nni_cv       *s_ctx_source_cv; // Borrowed by the target under sock_lk.
 
 	uint32_t s_id;
 	uint32_t s_flags;
@@ -81,8 +84,10 @@ struct nni_socket {
 	nni_list s_pipes;     // active pipes
 	nni_list s_ctxs;      // active contexts (protected by global sock_lk)
 
-	bool s_closing; // Socket is closing
-	bool s_closed;  // Socket closed, protected by global lock
+	bool    s_ctx_draining;  // Shutdown reached the context list (sock_lk).
+	uint8_t s_ctx_migration; // CTX_IDLE, CTX_SOURCE or CTX_TARGET (sock_lk).
+	bool    s_closing;       // Socket is closing
+	bool    s_closed;        // Socket closed, protected by global lock
 
 	nni_mtx          s_pipe_cbs_mtx;
 	nni_sock_pipe_cb s_pipe_cbs[NNG_PIPE_EV_NUM];
@@ -108,7 +113,7 @@ static nni_mtx  sock_lk    = NNI_MTX_INITIALIZER;
 static nni_id_map sock_ids = NNI_ID_MAP_INITIALIZER(1, 0x7fffffff, 0);
 static nni_id_map ctx_ids  = NNI_ID_MAP_INITIALIZER(1, 0x7fffffff, 0);
 
-static void nni_ctx_destroy(nni_ctx *);
+static void nni_ctx_destroy_locked(nni_ctx *);
 
 #define SOCK(s) ((nni_sock *) (s))
 
@@ -674,51 +679,88 @@ nni_sock_open(nni_sock **sockp, const nni_proto *proto)
 	return (0);
 }
 
-// a temp API for hybrid bridging only
+// Keep the broker's public context IDs across a bridge reload. A reference
+// acquired by nni_ctx_find protects c_ops and c_data until nni_ctx_rele.
+// Pending asynchronous receives are detached by the old protocol's ctx_fini.
 int
 nni_sock_replace(nni_sock *sock, nni_sock *new)
 {
 	nni_ctx      *ctx;
-	nni_ctx      *nctx;
-	size_t   sz = 0;
+	nni_duration  rcvtimeo, sndtimeo;
+	int           rv = 0;
 
+	if (sock == new || new->s_ctx_ops.ctx_init == NULL) {
+		return (NNG_EINVAL);
+	}
+	nni_mtx_lock(&new->s_mx);
+	rcvtimeo = new->s_rcvtimeo;
+	sndtimeo = new->s_sndtimeo;
+	nni_mtx_unlock(&new->s_mx);
 	nni_mtx_lock(&sock_lk);
+	if (sock->s_ctx_migration != CTX_IDLE ||
+	    new->s_ctx_migration != CTX_IDLE) {
+		nni_mtx_unlock(&sock_lk);
+		return (NNG_EBUSY);
+	}
+	sock->s_ctx_migration = CTX_SOURCE;
+	new->s_ctx_migration  = CTX_TARGET;
+	// Validate the whole list before moving anything. A concurrent close
+	// may remove a context while we wait, so restart the walk on wakeup.
+	for (;;) {
+		if (sock->s_ctx_draining || new->s_ctx_draining ||
+		    sock->s_closed || new->s_closed) {
+			rv = NNG_ECLOSED;
+			goto done;
+		}
+		NNI_LIST_FOREACH (&sock->s_ctxs, ctx) {
+			if (ctx->c_ref != 0) {
+				break;
+			}
+			if (new->s_ctx_ops.ctx_size >
+			    ctx->c_size - NNI_ALIGN_UP(sizeof(*ctx))) {
+				rv = NNG_EINVAL;
+				goto done;
+			}
+		}
+		if (ctx == NULL) {
+			break;
+		}
+		// Target shutdown must wake us even if no references drop.
+		new->s_ctx_source_cv = &sock->s_close_cv;
+		nni_cv_wait(&sock->s_close_cv);
+		new->s_ctx_source_cv = NULL;
+	}
 
-	nctx = nni_list_first(&sock->s_ctxs);
-	while ((ctx = nctx) != NULL) {
-		nctx = nni_list_next(&sock->s_ctxs, ctx);
-
+	while ((ctx = nni_list_first(&sock->s_ctxs)) != NULL) {
 		nni_list_remove(&sock->s_ctxs, ctx);
-		log_trace(
-		    "rm ctx %p %d from sock %d", ctx, ctx->c_id, sock->s_id);
-		if (ctx->c_data != NULL) {
-			ctx->c_ops.ctx_fini(ctx->c_data);
-		}
-		// nni_free(ctx, ctx->c_size);
-		// sz = NNI_ALIGN_UP(sizeof(*ctx)) + new->s_ctx_ops.ctx_size;
-		// if ((ctx = nni_zalloc(sz)) == NULL) {
-		// 	return (NNG_ENOMEM);
-		// }
-		ctx->c_sock     = new;
-		ctx->c_size     = sz;
-		ctx->c_data     = ctx + 1;
-		ctx->c_closed   = false;
-		ctx->c_ref      = 1; // Caller implicitly gets a reference.
+		// Protocol locks can be held by callbacks entering nni_ctx_find.
+		// Keep the ID on the source until the new state is ready. Already
+		// migrated receivers can then resume without waiting for the batch.
+		nni_mtx_unlock(&sock_lk);
+		ctx->c_ops.ctx_fini(ctx->c_data);
+		// Reuse the allocation and its original size. This is not an
+		// open operation and does not acquire a new caller reference.
 		ctx->c_ops      = new->s_ctx_ops;
-		ctx->c_rcvtimeo = new->s_rcvtimeo;
-		ctx->c_sndtimeo = new->s_sndtimeo;
-		if (new->s_closed) {
-			nni_mtx_unlock(&sock_lk);
-			nni_free(ctx, ctx->c_size);
-			return (NNG_ECLOSED);
-		}
-		new->s_ctx_ops.ctx_init(ctx->c_data, new->s_data);
+		ctx->c_rcvtimeo = rcvtimeo;
+		ctx->c_sndtimeo = sndtimeo;
+		memset(ctx->c_data, 0, ctx->c_ops.ctx_size);
+		ctx->c_ops.ctx_init(ctx->c_data, new->s_data);
+		nni_mtx_lock(&sock_lk);
+		ctx->c_sock = new;
 		nni_list_append(&new->s_ctxs, ctx);
 	}
+done:
+	sock->s_ctx_migration = CTX_IDLE;
+	new->s_ctx_migration  = CTX_IDLE;
+	if (sock->s_ctx_draining) {
+		nni_cv_wake(&sock->s_close_cv);
+	}
+	if (new->s_ctx_draining) {
+		nni_cv_wake(&new->s_close_cv);
+	}
 	nni_mtx_unlock(&sock_lk);
-	return (0);
+	return (rv);
 }
-
 
 // nni_sock_shutdown shuts down the socket; after this point no
 // further access to the socket will function, and any threads blocked
@@ -731,7 +773,6 @@ nni_sock_shutdown(nni_sock *sock)
 	nni_dialer   *d;
 	nni_listener *l;
 	nni_ctx      *ctx;
-	nni_ctx      *nctx;
 
 	nni_mtx_lock(&sock->s_mx);
 	if (sock->s_closing) {
@@ -761,20 +802,16 @@ nni_sock_shutdown(nni_sock *sock)
 	nni_msgq_close(sock->s_uwq);
 
 	// We now mark any owned contexts as closing.
-	// XXX: Add context draining support here!
 	nni_mtx_lock(&sock_lk);
-	nctx = nni_list_first(&sock->s_ctxs);
-	while ((ctx = nctx) != NULL) {
-		nctx          = nni_list_next(&sock->s_ctxs, ctx);
+	sock->s_ctx_draining = true;
+	if (sock->s_ctx_source_cv != NULL) {
+		nni_cv_wake(sock->s_ctx_source_cv);
+	}
+	while (sock->s_ctx_migration != CTX_IDLE) {
+		nni_cv_wait(&sock->s_close_cv);
+	}
+	NNI_LIST_FOREACH (&sock->s_ctxs, ctx) {
 		ctx->c_closed = true;
-		if (ctx->c_ref == 0) {
-			// No open operations.  So close it.
-			nni_id_remove(&ctx_ids, ctx->c_id);
-			nni_list_remove(&sock->s_ctxs, ctx);
-			nni_ctx_destroy(ctx);
-		}
-		// If still has a reference count, then wait for last
-		// reference to close before nuking it.
 	}
 
 	// Generally, unless the protocol is blocked trying to perform
@@ -782,8 +819,12 @@ nni_sock_shutdown(nni_sock *sock)
 	// trying to shut things down.  We wait to give it
 	// a chance to do so gracefully.
 
-	while (!nni_list_empty(&sock->s_ctxs)) {
-		nni_cv_wait(&sock->s_close_cv);
+	while ((ctx = nni_list_first(&sock->s_ctxs)) != NULL) {
+		if (ctx->c_ref == 0) {
+			nni_ctx_destroy_locked(ctx);
+		} else {
+			nni_cv_wait(&sock->s_close_cv);
+		}
 	}
 	nni_mtx_unlock(&sock_lk);
 
@@ -1341,6 +1382,9 @@ nni_ctx_find(nni_ctx **cp, uint32_t id, bool closing)
 		// socket.)
 		if (ctx->c_closed || ((!closing) && ctx->c_sock->s_closed)) {
 			rv = NNG_ECLOSED;
+		} else if (ctx->c_sock->s_ctx_migration == CTX_SOURCE) {
+			// Waiting here could block the protocol's own finalizer.
+			rv = NNG_EBUSY;
 		} else {
 			ctx->c_ref++;
 			*cp = ctx;
@@ -1353,14 +1397,21 @@ nni_ctx_find(nni_ctx **cp, uint32_t id, bool closing)
 	return (rv);
 }
 
+// Called with sock_lk held. Keep the socket alive and prevent concurrent
+// shutdown or replacement from touching this context until ctx_fini returns.
 static void
-nni_ctx_destroy(nni_ctx *ctx)
+nni_ctx_destroy_locked(nni_ctx *ctx)
 {
+	nni_sock *sock = ctx->c_sock;
+	nni_id_remove(&ctx_ids, ctx->c_id);
+	ctx->c_ref = 1;
+	nni_mtx_unlock(&sock_lk);
 	if (ctx->c_data != NULL) {
 		ctx->c_ops.ctx_fini(ctx->c_data);
 	}
-
-	// Let the socket go, our hold on it is done.
+	nni_mtx_lock(&sock_lk);
+	nni_list_remove(&sock->s_ctxs, ctx);
+	nni_cv_wake(&sock->s_close_cv);
 	nni_free(ctx, ctx->c_size);
 }
 
@@ -1371,21 +1422,17 @@ nni_ctx_rele(nni_ctx *ctx)
 	nni_mtx_lock(&sock_lk);
 	ctx->c_ref--;
 	if ((ctx->c_ref > 0) || (!ctx->c_closed)) {
+		if (ctx->c_ref == 0 && sock->s_ctx_migration == CTX_SOURCE) {
+			nni_cv_wake(&sock->s_close_cv);
+		}
 		// Either still have an active reference, or not
 		// actually closing yet.
 		nni_mtx_unlock(&sock_lk);
 		return;
 	}
 
-	// Remove us from the hash, so we can't be found any more.
-	// This allows our ID to be reused later, although the system
-	// tries to avoid ID reuse.
-	nni_id_remove(&ctx_ids, ctx->c_id);
-	nni_list_remove(&sock->s_ctxs, ctx);
-	nni_cv_wake(&sock->s_close_cv);
+	nni_ctx_destroy_locked(ctx);
 	nni_mtx_unlock(&sock_lk);
-
-	nni_ctx_destroy(ctx);
 }
 
 int
@@ -1413,10 +1460,13 @@ nni_ctx_open(nni_ctx **ctxp, nni_sock *sock)
 	ctx->c_sndtimeo = sock->s_sndtimeo;
 
 	nni_mtx_lock(&sock_lk);
-	if (sock->s_closed) {
+	if (sock->s_closed || sock->s_ctx_draining ||
+	    sock->s_ctx_migration != CTX_IDLE) {
+		rv = (sock->s_closed || sock->s_ctx_draining) ?
+		    NNG_ECLOSED : NNG_EBUSY;
 		nni_mtx_unlock(&sock_lk);
 		nni_free(ctx, ctx->c_size);
-		return (NNG_ECLOSED);
+		return (rv);
 	}
 	if ((rv = nni_id_alloc32(&ctx_ids, &ctx->c_id, ctx)) != 0) {
 		nni_mtx_unlock(&sock_lk);

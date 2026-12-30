@@ -224,9 +224,11 @@ send_request(conf_auth_http *conf, conf_auth_http_req *conf_req,
 	nng_http_client *client = NULL;
 	nng_http_conn *  conn   = NULL;
 	nng_url *        url    = NULL;
-	nng_aio *        aio    = NULL;
 	nng_http_req *   req    = NULL;
 	nng_http_res *   res    = NULL;
+	nng_aio *        connect_aio;
+	nng_aio *        write_aio;
+	nng_aio *        read_aio;
 	int              status = 0;
 	int              rv;
 
@@ -235,43 +237,48 @@ send_request(conf_auth_http *conf, conf_auth_http_req *conf_req,
 	    ((rv = nng_http_client_alloc(&client, url)) != 0) ||
 	    ((rv = nng_http_req_alloc(&req, url)) != 0) ||
 	    ((rv = nng_http_res_alloc(&res)) != 0) ||
-	    ((rv = nng_aio_alloc(&aio, NULL, NULL)) != 0)) {
+	    ((rv = nng_aio_alloc(&connect_aio, NULL, NULL)) != 0)) {
 		goto out;
 	}
 
-	// Start connection process...
-	nng_aio_set_timeout(aio, conf->connect_timeout * 1000);
-	nng_http_client_connect(client, aio);
-
-	// Wait for it to finish.
-	// TODO It could cause some problems.
-	nng_aio_wait(aio);
-	if ((rv = nng_aio_result(aio)) != 0) {
+	// Free each stage's AIO while its provider is still alive. A timeout
+	// callback can still be running after nng_aio_wait returns.
+	nng_aio_set_timeout(connect_aio, conf->connect_timeout * 1000);
+	nng_http_client_connect(client, connect_aio);
+	nng_aio_wait(connect_aio);
+	rv = nng_aio_result(connect_aio);
+	if (rv == 0) {
+		conn = nng_aio_get_output(connect_aio, 0);
+	}
+	nng_aio_free(connect_aio);
+	if (rv != 0) {
 		log_error("Connect failed: %s\n", nng_strerror(rv));
 		goto out;
 	}
 
-	// Get the connection, at the 0th output.
-	conn = nng_aio_get_output(aio, 0);
-	// Request is already set up with URL, and for GET via HTTP/1.1.
-	// The Host: header is already set up too.
+	if ((rv = nng_aio_alloc(&write_aio, NULL, NULL)) != 0) {
+		goto out;
+	}
 	set_data(req, conf_req, params);
-	// Send the request, and wait for that to finish.
-	nng_aio_set_timeout(aio, conf->timeout * 1000);
-	nng_http_conn_write_req(conn, req, aio);
-	nng_aio_wait(aio);
-
-	if ((rv = nng_aio_result(aio)) != 0) {
+	nng_aio_set_timeout(write_aio, conf->timeout * 1000);
+	nng_http_conn_write_req(conn, req, write_aio);
+	nng_aio_wait(write_aio);
+	rv = nng_aio_result(write_aio);
+	nng_aio_free(write_aio);
+	if (rv != 0) {
 		log_error("Write req failed: %s", nng_strerror(rv));
 		goto out;
 	}
 
-	// Read a response.
-	nng_aio_set_timeout(aio, conf->timeout * 1000);
-	nng_http_conn_read_res(conn, res, aio);
-	nng_aio_wait(aio);
-
-	if ((rv = nng_aio_result(aio)) != 0) {
+	if ((rv = nng_aio_alloc(&read_aio, NULL, NULL)) != 0) {
+		goto out;
+	}
+	nng_aio_set_timeout(read_aio, conf->timeout * 1000);
+	nng_http_conn_read_res(conn, res, read_aio);
+	nng_aio_wait(read_aio);
+	rv = nng_aio_result(read_aio);
+	nng_aio_free(read_aio);
+	if (rv != 0) {
 		log_error("Read response: %s", nng_strerror(rv));
 		goto out;
 	}
@@ -299,9 +306,6 @@ out:
 	if (client) {
 		nng_http_client_free(client);
 	}
-	if (aio) {
-		nng_aio_free(aio);
-	}
 	nng_mtx_unlock(conf_req->mtx);
 	return status;
 }
@@ -318,10 +322,10 @@ nmq_auth_http_connect(conn_param *cparam, conf_auth_http *conf)
 		return NOT_AUTHORIZED;
 	}
 
-	if (conf->enable == false || conf->auth_req.url == NULL ||
-	    conf->auth_req.enable == false) {
+	if (conf->enable == false || conf->auth_req.enable == false ||
+	    conf->auth_req.url == NULL) {
 		log_info("HTTP Authentication is not enabled!");
-		return SUCCESS;
+		return NNG_MQTT_SUCCESS;
 	}
 
 	auth_http_params auth_params = {
@@ -337,7 +341,7 @@ nmq_auth_http_connect(conn_param *cparam, conf_auth_http *conf)
 
 	int status = send_request(conf, &conf->auth_req, &auth_params);
 
-	return status == NNG_HTTP_STATUS_OK ? SUCCESS : NOT_AUTHORIZED;
+	return status == NNG_HTTP_STATUS_OK ? NNG_MQTT_SUCCESS : NOT_AUTHORIZED;
 }
 
 char *parse_topics(topic_queue *head)
@@ -385,7 +389,7 @@ nmq_auth_http_sub_pub(
 	if (conf->enable == false ||
 	    !((conf->super_req.enable && conf->super_req.url) ||
 	        (conf->acl_req.enable && conf->acl_req.url))) {
-		return SUCCESS;
+		return NNG_MQTT_SUCCESS;
 	}
 
 	char *topic_str = parse_topics(topics);
@@ -433,7 +437,7 @@ nmq_auth_http_sub_pub(
 	uint32_t acl_cache_k = nanomq_siphash_32(acl_cache_k_str,
 		strlen(acl_cache_k_str), NULL);
 
-	if (conf->super_req.url && conf->super_req.enable) {
+	if (conf->super_req.enable && conf->super_req.url) {
 		if (conf->cache_ttl > 0 && conf->acl_cache_map != NULL) {
 			nng_mtx_lock(conf->acl_cache_mtx);
 			void *acl_cache_v = nng_id_get(
@@ -441,22 +445,21 @@ nmq_auth_http_sub_pub(
 			nng_mtx_unlock(conf->acl_cache_mtx);
 			if (acl_cache_v != NULL) {
 				nni_free(topic_str, strlen(topic_str) + 1);
-				return SUCCESS; // cache hit
+				return NNG_MQTT_SUCCESS;
 			}
 		}
 
 		status = send_request(conf, &conf->super_req, &auth_params);
 		if (status == NNG_HTTP_STATUS_OK) {
 			if (conf->cache_ttl > 0 && conf->acl_cache_map != NULL) {
-				log_debug("acl passed, add cache %ld, %s",
-						acl_cache_k, acl_cache_k_str);
+				log_debug("ACL cache entry added");
 				nng_mtx_lock(conf->acl_cache_mtx);
 				nng_id_set(conf->acl_cache_map,
 						(uint64_t)acl_cache_k, (void*)conf);
 				nng_mtx_unlock(conf->acl_cache_mtx);
 			}
 			nni_free(topic_str, strlen(topic_str) + 1);
-			return SUCCESS;
+			return NNG_MQTT_SUCCESS;
 		}
 	}
 
@@ -468,7 +471,7 @@ nmq_auth_http_sub_pub(
 			nng_mtx_unlock(conf->acl_cache_mtx);
 			if (acl_cache_v != NULL) {
 				nni_free(topic_str, strlen(topic_str) + 1);
-				return SUCCESS; // cache hit
+				return NNG_MQTT_SUCCESS;
 			}
 		}
 
@@ -477,8 +480,7 @@ nmq_auth_http_sub_pub(
 		    : send_request(conf, &conf->acl_req, &auth_params);
 		if (status == NNG_HTTP_STATUS_OK) {
 			if (conf->cache_ttl > 0 && conf->acl_cache_map != NULL) {
-				log_debug("acl passed, add cache %ld, %s",
-						acl_cache_k, acl_cache_k_str);
+				log_debug("ACL cache entry added");
 				nng_mtx_lock(conf->acl_cache_mtx);
 				nng_id_set(conf->acl_cache_map,
 						(uint64_t)acl_cache_k, (void*)conf);
@@ -487,5 +489,6 @@ nmq_auth_http_sub_pub(
 		}
 	}
 	nni_free(topic_str, strlen(topic_str) + 1);
-	return status == NNG_HTTP_STATUS_OK ? SUCCESS : NOT_AUTHORIZED;
+
+	return status == NNG_HTTP_STATUS_OK ? NNG_MQTT_SUCCESS : NOT_AUTHORIZED;
 }

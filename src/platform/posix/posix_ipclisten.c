@@ -210,7 +210,10 @@ ipc_remove_stale(const char *path)
 	// exceptional case, don't worry.
 	(void) fcntl(fd, F_SETFL, O_NONBLOCK);
 	if (connect(fd, (void *) &sa, sizeof(sa)) < 0) {
-		if (errno == ECONNREFUSED) {
+		// A regular file can also return ECONNREFUSED.
+		struct stat st;
+		if (errno == ECONNREFUSED && lstat(path, &st) == 0 &&
+		    S_ISSOCK(st.st_mode)) {
 			(void) unlink(path);
 		}
 	}

@@ -1,4 +1,5 @@
 #include "mqtt_qos_db_api.h"
+#include <stdlib.h>
 #ifdef NNG_HAVE_MQTT_BROKER
 #include "nng/protocol/mqtt/mqtt_parser.h"
 #endif
@@ -65,6 +66,52 @@ nni_qos_db_get_one(
 	return msg;
 }
 
+static int
+compare_packet_ids(const void *a, const void *b)
+{
+	return (int) *(const uint16_t *) a - (int) *(const uint16_t *) b;
+}
+
+int
+nni_qos_db_foreach_id(bool is_sqlite, void *db, uint32_t pipe_id,
+    nni_qos_db_id_cb cb, void *arg)
+{
+	if (db == NULL) {
+		return 0;
+	}
+	if (is_sqlite) {
+#ifdef NNG_SUPP_SQLITE
+		return nni_mqtt_qos_db_foreach_id(db, pipe_id, cb, arg);
+#else
+		NNI_ARG_UNUSED(pipe_id);
+		return NNG_ENOTSUP;
+#endif
+	}
+
+	// Walk the hash table once. Probing successive packet IDs would walk
+	// the entire 16-bit ID space even for a sparse session.
+	uint32_t count = nni_id_count(db);
+	if (count == 0) {
+		return 0;
+	}
+	uint16_t *ids = nni_alloc(count * sizeof(*ids));
+	if (ids == NULL) {
+		return NNG_ENOMEM;
+	}
+	uint32_t cursor = 0, n = 0;
+	uint64_t id;
+	int      rv = 0;
+	while (nni_id_visit(db, &id, NULL, &cursor)) {
+		ids[n++] = (uint16_t) id;
+	}
+	qsort(ids, n, sizeof(*ids), compare_packet_ids);
+	for (uint32_t i = 0; i < n && rv == 0; i++) {
+		rv = cb(arg, ids[i]);
+	}
+	nni_free(ids, count * sizeof(*ids));
+	return rv;
+}
+
 void
 nni_qos_db_remove(
     bool is_sqlite, void *db, uint32_t pipe_id, uint16_t packet_id)
@@ -79,6 +126,25 @@ nni_qos_db_remove(
 		NNI_ARG_UNUSED(pipe_id);
 		nni_id_remove((nni_id_map *) (db), packet_id);
 	}
+}
+
+void
+nni_qos_db_remove_delivery(bool is_sqlite, void *db, uint32_t pipe_id,
+    uint16_t packet_id, nng_msg *msg)
+{
+	if (msg == NULL) {
+		msg = nni_qos_db_get(is_sqlite, db, pipe_id, packet_id);
+	}
+	msg = MQTT_DB_GET_MSG_POINTER(msg);
+	nni_qos_db_remove(is_sqlite, db, pipe_id, packet_id);
+#ifdef NNG_SUPP_SQLITE
+	// Other IDs can reference this blob. Check just the affected message
+	// instead of sweeping every client's cache for each acknowledgment.
+	if (is_sqlite && msg != NULL) {
+		nni_mqtt_qos_db_check_remove_msg(db, msg);
+	}
+#endif
+	nni_msg_free(msg);
 }
 
 void

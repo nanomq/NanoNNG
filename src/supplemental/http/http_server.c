@@ -47,7 +47,7 @@ typedef struct http_sconn {
 	nni_http_req *    req;
 	nni_http_res *    res;
 	nni_http_handler *handler; // set if we deferred to read body
-	nni_http_handler *release; // set if we dispatched handler
+	nni_http_handler *release; // held through body read and handler callback
 	bool              close;
 	bool              closed;
 	bool              finished;
@@ -74,11 +74,12 @@ struct nng_http_server {
 	nni_list             conns;
 	nni_mtx              mtx;
 	bool                 closed;
+	bool                 uds;
 	bool                 fini; // if nni_http_server_fini was called
 	nni_aio *            accaio;
 	nng_stream_listener *listener;
 	int                  port; // native order
-	char *               hostname;
+	char *               address; // hostname or Unix socket path
 	nni_list             errors;
 	nni_mtx              errors_mtx;
 	nni_reap_node        reap;
@@ -91,11 +92,11 @@ static nni_reap_list http_sc_reap_list = {
 	.rl_func   = http_sc_reap,
 };
 
-static void http_server_fini(nni_http_server *);
+static void http_server_fini(void *);
 
 static nni_reap_list http_server_reap_list = {
 	.rl_offset = offsetof(nni_http_server, reap),
-	.rl_func   = (nni_cb) http_server_fini,
+	.rl_func   = http_server_fini,
 };
 
 int
@@ -293,6 +294,9 @@ http_sc_reap(void *arg)
 	nni_aio_stop(sc->txaio);
 	nni_aio_stop(sc->txdataio);
 	nni_aio_stop(sc->cbaio);
+	if (sc->release != NULL) {
+		nni_http_handler_fini(sc->release);
+	}
 
 	if (sc->conn != NULL) {
 		nni_http_conn_fini(sc->conn);
@@ -351,27 +355,14 @@ http_sconn_close(http_sconn *sc)
 }
 
 static void
-http_sconn_txdatdone(void *arg)
+http_sconn_continue_done(void *arg)
 {
-	http_sconn *sc  = arg;
-	nni_aio *   aio = sc->txdataio;
-
-	if (nni_aio_result(aio) != 0) {
+	http_sconn *sc = arg;
+	if (nni_aio_result(sc->txdataio) != 0) {
 		http_sconn_close(sc);
 		return;
 	}
-
-	nni_http_res_free(sc->res);
-	sc->res = NULL;
-
-	if (sc->close) {
-		http_sconn_close(sc);
-		return;
-	}
-
-	sc->handler = NULL;
-	nni_http_req_reset(sc->req);
-	nni_http_read_req(sc->conn, sc->req, sc->rxaio);
+	nni_http_read_full(sc->conn, sc->rxaio);
 }
 
 static void
@@ -738,24 +729,37 @@ http_sconn_rxdone(void *arg)
 				return;
 			}
 			nng_http_req_get_data(req, &iov.iov_buf, &iov.iov_len);
+			// Hold the handler across both the interim response and
+			// the body read. A disconnect can cancel either operation.
+			nni_atomic_inc64(&h->ref);
+			sc->release = h;
 			sc->handler = h;
 			nni_mtx_unlock(&s->mtx);
 			nni_aio_set_iov(sc->rxaio, 1, &iov);
+			if (needhost &&
+			    ((val = nni_http_req_get_header(req, "Expect")) != NULL) &&
+			    (nni_strcasecmp(val, "100-continue") == 0)) {
+				static const char cont[] =
+				    "HTTP/1.1 100 Continue\r\n\r\n";
+				iov.iov_buf = (void *) cont;
+				iov.iov_len = sizeof(cont) - 1;
+				nni_aio_set_iov(sc->txdataio, 1, &iov);
+				nni_http_write_full(sc->conn, sc->txdataio);
+				return;
+			}
 			nni_http_read_full(sc->conn, aio);
 			return;
 		}
 	}
 
-finish:
+	// A deferred body read already holds this reference.
+	nni_atomic_inc64(&h->ref);
 	sc->release = h;
+finish:
 	sc->handler = NULL;
 	nni_aio_set_input(sc->cbaio, 0, sc->req);
 	nni_aio_set_input(sc->cbaio, 1, h);
 	nni_aio_set_input(sc->cbaio, 2, sc->conn);
-
-	// Set a reference -- this because the callback may be running
-	// asynchronously even after it gets removed from the server.
-	nni_atomic_inc64(&h->ref);
 
 	// Documented that we call this on behalf of the callback.
 	if (nni_aio_begin(sc->cbaio) != 0) {
@@ -849,7 +853,7 @@ http_sconn_init(http_sconn **scp, nng_stream *stream)
 	if (((rv = nni_http_req_alloc(&sc->req, NULL)) != 0) ||
 	    ((rv = nni_aio_alloc(&sc->rxaio, http_sconn_rxdone, sc)) != 0) ||
 	    ((rv = nni_aio_alloc(&sc->txaio, http_sconn_txdone, sc)) != 0) ||
-	    ((rv = nni_aio_alloc(&sc->txdataio, http_sconn_txdatdone, sc)) !=
+	    ((rv = nni_aio_alloc(&sc->txdataio, http_sconn_continue_done, sc)) !=
 	        0) ||
 	    ((rv = nni_aio_alloc(&sc->cbaio, http_sconn_cbdone, sc)) != 0)) {
 		// Can't even accept the incoming request.  Hard close.
@@ -909,8 +913,9 @@ http_server_acccb(void *arg)
 }
 
 static void
-http_server_fini(nni_http_server *s)
+http_server_fini(void *arg)
 {
+	nni_http_server  *s = arg;
 	nni_http_handler *h;
 	http_error *      epage;
 
@@ -935,30 +940,21 @@ http_server_fini(nni_http_server *s)
 
 	nni_aio_free(s->accaio);
 	nni_mtx_fini(&s->mtx);
-	nni_strfree(s->hostname);
+	nni_strfree(s->address);
 	NNI_FREE_STRUCT(s);
 }
 
 static int
-http_server_init(nni_http_server **serverp, const nni_url *url)
+http_server_init(nni_http_server **serverp, const nni_url *stream,
+    const char *address, int port)
 {
 	nni_http_server *s;
 	int              rv;
-	nng_url          my_url;
-	const char *     scheme;
-
-	if ((scheme = nni_http_stream_scheme(url->u_scheme)) == NULL) {
-		return (NNG_EADDRINVAL);
-	}
-	// Rewrite URLs to either TLS or TCP.
-	memcpy(&my_url, url, sizeof(my_url));
-	my_url.u_scheme = (char *) scheme;
 
 	if ((s = NNI_ALLOC_STRUCT(s)) == NULL) {
 		return (NNG_ENOMEM);
 	}
 	nni_mtx_init(&s->mtx);
-	nni_mtx_init(&s->errors_mtx);
 	NNI_LIST_INIT(&s->handlers, nni_http_handler, node);
 	NNI_LIST_INIT(&s->conns, http_sconn, node);
 
@@ -970,16 +966,14 @@ http_server_init(nni_http_server **serverp, const nni_url *url)
 		return (rv);
 	}
 
-	// NB: We only support number port numbers, and the URL framework
-	// expands empty port numbers to 80 or 443 as appropriate.
-	s->port = atoi(url->u_port);
-
-	if ((s->hostname = nni_strdup(url->u_hostname)) == NULL) {
+	s->uds  = strcmp(stream->u_scheme, "ipc") == 0;
+	s->port = port;
+	if ((s->address = nni_strdup(address)) == NULL) {
 		http_server_fini(s);
 		return (NNG_ENOMEM);
 	}
 
-	if ((rv = nng_stream_listener_alloc_url(&s->listener, &my_url)) != 0) {
+	if ((rv = nng_stream_listener_alloc_url(&s->listener, stream)) != 0) {
 		http_server_fini(s);
 		return (rv);
 	}
@@ -994,11 +988,22 @@ nni_http_server_init(nni_http_server **serverp, const nni_url *url)
 {
 	int              rv;
 	nni_http_server *s;
+	nni_url          stream;
+	const char *     address;
+	int              port;
+	bool             uds;
+
+	if ((rv = nni_http_stream_url(&stream, url)) != 0) {
+		return (rv);
+	}
+	uds     = strcmp(stream.u_scheme, "ipc") == 0;
+	address = uds ? url->u_path : url->u_hostname;
+	port    = uds ? 0 : atoi(url->u_port);
 
 	nni_mtx_lock(&http_servers_lk);
 	NNI_LIST_FOREACH (&http_servers, s) {
-		if ((!s->closed) && (atoi(url->u_port) == s->port) &&
-		    (strcmp(url->u_hostname, s->hostname) == 0)) {
+		if (!s->closed && (uds == s->uds) && (port == s->port) &&
+		    (strcmp(address, s->address) == 0)) {
 			*serverp = s;
 			s->refcnt++;
 			nni_mtx_unlock(&http_servers_lk);
@@ -1007,7 +1012,7 @@ nni_http_server_init(nni_http_server **serverp, const nni_url *url)
 	}
 
 	// We didn't find a server, try to make a new one.
-	if ((rv = http_server_init(&s, url)) == 0) {
+	if ((rv = http_server_init(&s, &stream, address, port)) == 0) {
 		nni_list_append(&http_servers, s);
 		*serverp = s;
 	}
@@ -1023,7 +1028,7 @@ http_server_start(nni_http_server *s)
 	if ((rv = nng_stream_listener_listen(s->listener)) != 0) {
 		return (rv);
 	}
-	if (s->port == 0) {
+	if (!s->uds && (s->port == 0)) {
 		nng_stream_listener_get_int(
 		    s->listener, NNG_OPT_TCP_BOUND_PORT, &s->port);
 	}
@@ -1057,7 +1062,7 @@ http_server_close(nni_http_server *s)
 
 	nni_aio_close(s->accaio);
 
-	// Close the TCP endpoint that is listening.
+	// Close the listening endpoint.
 	if (s->listener) {
 		nng_stream_listener_close(s->listener);
 	}
@@ -1547,11 +1552,31 @@ http_handle_dir(nni_aio *aio)
 	char *            pn;
 
 	len = strlen(base);
+	if (len == 0 || uri[0] != '/' || strlen(uri) < len) {
+		nni_aio_finish_error(aio, NNG_EINVAL);
+		return;
+	}
 	if (base[1] != '\0' && // Allows "/" as base
 	    ((strncmp(uri, base, len) != 0) ||
 	        ((uri[len] != 0) && (uri[len] != '/')))) {
 		// This should never happen!
 		nni_aio_finish_error(aio, NNG_EINVAL);
+		return;
+	}
+
+	// The request parser rejects these characters, but check again before
+	// building a filesystem path in case a request reaches this handler by
+	// another route.  A fragment is not part of an HTTP request-target, and a
+	// backslash is a directory separator on Windows.
+	if ((strchr(uri + len, '#') != NULL) ||
+	    (strchr(uri + len, '\\') != NULL)) {
+		if ((rv = nni_http_res_alloc_error(
+		         &res, NNG_HTTP_STATUS_BAD_REQUEST)) != 0) {
+			nni_aio_finish_error(aio, rv);
+			return;
+		}
+		nni_aio_set_output(aio, 0, res);
+		nni_aio_finish(aio, 0, 0);
 		return;
 	}
 

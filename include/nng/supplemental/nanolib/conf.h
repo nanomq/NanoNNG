@@ -36,7 +36,10 @@ extern "C" {
 #define CONF_WS_URL_DEFAULT "nmq-ws://0.0.0.0:8083/mqtt"
 #define CONF_WSS_URL_DEFAULT "nmq-wss://0.0.0.0:8086/mqtt"
 
+#define CONF_UDS_DEFAULT_PERMISSIONS 0600
+
 #define BROKER_NMQ_TCP_URL_PREFIX "nmq-tcp"
+#define BROKER_NMQ_UDS_URL_PREFIX "nmq-uds"
 #define BROKER_NMQ_TCP_TLS_URL_PREFIX "tls+nmq-tcp"
 #define BROKER_NMQ_WS_URL_PREFIX "nmq-ws"
 #define BROKER_NMQ_WSS_URL_PREFIX "nmq-wss"
@@ -120,6 +123,17 @@ typedef struct {
 	size_t     count;
 	conf_tcp **nodes;
 } conf_tcp_list;
+
+typedef struct {
+	bool  enable;
+	char *uds_url; // nmq-uds:// followed by an absolute path
+	int   permissions;
+} conf_uds;
+
+typedef struct {
+	size_t     count;
+	conf_uds **nodes;
+} conf_uds_list;
 
 struct conf_sqlite {
 	bool   enable;
@@ -225,9 +239,14 @@ struct conf_http_server {
 	conf_jwt    jwt;
 	conf_tls    tls;
 	nng_socket *broker_sock;
+	char       *uds_url; // absolute socket path, overrides IP and port
+	int         uds_permissions;
+	bool        uds_invalid;
 };
 
 typedef struct conf_http_server conf_http_server;
+NNG_DECL bool conf_http_server_cred_check(
+    conf_http_server *http, const char *userpass, size_t len);
 
 struct conf_websocket {
 	bool  enable;
@@ -345,6 +364,7 @@ struct conf_bridge_node {
 	conf_tcp     tcp;
 	conf_sqlite *sqlite;
 	nng_aio    **bridge_aio;
+	size_t       bridge_aio_count; // allocated per-work sender slots
 	nng_aio		*resend_aio;
 	nng_dialer  *dialer;
 	nng_lmq		*ctx_msgs;  // only cache qos msg blocked by aio busy
@@ -449,6 +469,7 @@ struct conf_exchange_node {
 	nng_socket        *sock;
 	nng_mtx           *mtx;
 	char              *exchange_url;
+	int                uds_permissions;
 
 	conf_exchange_encryption encryption;
 };
@@ -676,6 +697,7 @@ struct conf_web_hook {
 
 	// TODO not support yet
 	conf_tls tls;
+	char    *uds_url; // absolute socket path, separate from the HTTP URL
 };
 
 typedef struct conf_web_hook  conf_web_hook;
@@ -751,6 +773,11 @@ struct conf {
 	uint32_t   await_rel_timeout;
 	uint32_t   qos_duration;
 
+	bool                 uds_invalid; // reject invalid endpoints before listening
+	bool                 uds_enable;
+	char                *uds_url;
+	int                  uds_permissions;
+	conf_uds_list        uds_list;
 	conf_tcp_list        tcp_list;
 	conf_tls_list        tls_list;
 	conf_sqlite          sqlite;
@@ -801,6 +828,8 @@ NNG_DECL int  get_time(const char *str, uint64_t *second);
 NNG_DECL int  get_time_ms(const char *str, uint64_t *second);
 NNG_DECL void conf_parse(conf *nanomq_conf);
 NNG_DECL void conf_parse_ver2(conf *nanomq_conf, bool is_reload);
+// Parse into a candidate configuration without changing live log callbacks.
+NNG_DECL int  conf_parse_reload(conf *config, bool hocon);
 NNG_DECL void conf_parse_cipher(conf *nanomq_conf, const char *key, const char *key2, const char *key3);
 #if defined(SUPP_PARQUET) || defined(SUPP_LICENSE_STD)
 NNG_DECL void conf_bridge_node_parse_cipher_password(conf_bridge_node *bridge, const char *key);
@@ -814,6 +843,13 @@ NNG_DECL void conf_vsomeip_gateway_parse_ver2(vsomeip_gateway_conf *config);
 NNG_DECL void conf_dds_gateway_init(dds_gateway_conf *config);
 NNG_DECL void conf_dds_gateway_parse_ver2(dds_gateway_conf *config);
 NNG_DECL void conf_dds_gateway_destory(dds_gateway_conf *config);
+// Initialize an unpublished configuration without starting the NNG runtime.
+NNG_DECL void conf_init_default(conf *nanomq_conf);
+// Allocate resources before publishing the config. To configure NNG threads,
+// call on the startup thread with final settings, before any other NNG startup.
+// On failure, retry or release the configuration with conf_fini().
+NNG_DECL int  conf_init_late(conf *nanomq_conf);
+// Compatibility initializer for callers that need a ready-to-use config.
 NNG_DECL void conf_init(conf *nanomq_conf);
 NNG_DECL void print_conf(conf *nanomq_conf);
 NNG_DECL void conf_set_threads(conf *nanomq_conf);

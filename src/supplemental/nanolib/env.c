@@ -1,5 +1,6 @@
 #include "nng/supplemental/nanolib/env.h"
 #include "core/nng_impl.h"
+#include "conf_uds.h"
 #include "nng/nng.h"
 #include "nng/supplemental/nanolib/file.h"
 
@@ -104,9 +105,9 @@ set_log_uds_addr(conf_log *log)
 	char *uds_addr = NULL;
 	set_string_var(&uds_addr, NANOMQ_LOG_UDS_ADDR);
 	if (uds_addr != NULL) {
-		log->uds_addr = nng_strdup(uds_addr);
+		nng_strfree(log->uds_addr);
+		log->uds_addr = uds_addr;
 	}
-	nng_strfree(uds_addr);
 }
 
 static void
@@ -175,13 +176,30 @@ read_env_pid_file()
 }
 
 void
+read_env_threads(conf *config)
+{
+	set_int_var(&config->num_taskq_thread, NANOMQ_NUM_TASKQ_THREAD);
+	set_int_var(&config->max_taskq_thread, NANOMQ_MAX_TASKQ_THREAD);
+}
+
+/** Applies supported environment variables to the NanoMQ configuration. */
+void
 read_env_conf(conf *config)
 {
 	set_string_var(&config->url, NANOMQ_BROKER_URL);
 	set_bool_var(&config->enable, NANOMQ_TCP_ENABLE);
+	const char *uds = getenv(NANOMQ_UDS_URL);
+	if (uds != NULL) {
+		nng_strfree(config->uds_url);
+		config->uds_url    = nni_conf_uds_url(uds, NNI_UDS_MQTT);
+		config->uds_enable = config->uds_url != NULL;
+		if (config->uds_url == NULL) {
+			config->uds_invalid = true;
+		}
+	}
+	set_bool_var(&config->uds_enable, NANOMQ_UDS_ENABLE);
 	set_bool_var(&config->daemon, NANOMQ_DAEMON);
-	set_int_var(&config->num_taskq_thread, NANOMQ_NUM_TASKQ_THREAD);
-	set_int_var(&config->max_taskq_thread, NANOMQ_MAX_TASKQ_THREAD);
+	read_env_threads(config);
 	set_long_var((long *) &config->parallel, NANOMQ_PARALLEL);
 	set_size_t_var(&config->property_size, NANOMQ_PROPERTY_SIZE);
 	set_long_var(
@@ -197,6 +215,18 @@ read_env_conf(conf *config)
 	set_string_var(&config->websocket.tls_url, NANOMQ_WEBSOCKET_TLS_URL);
 	set_bool_var(&config->http_server.enable, NANOMQ_HTTP_SERVER_ENABLE);
 	set_string_var(&config->http_server.ip_addr, NANOMQ_HTTP_SERVER_URL);
+	uds = getenv(NANOMQ_HTTP_SERVER_UDS_URL);
+	if (uds != NULL) {
+		nng_strfree(config->http_server.uds_url);
+		config->http_server.uds_url = nni_conf_uds_url(uds, NNI_UDS_HTTP);
+		config->http_server.uds_invalid =
+		    config->http_server.uds_url == NULL;
+		if (config->http_server.uds_invalid) {
+			config->http_server.enable = false;
+			fprintf(stderr, "Invalid " NANOMQ_HTTP_SERVER_UDS_URL
+			                ", disabling HTTP listener\n");
+		}
+	}
 	set_int_var(
 	    (int *) &config->http_server.port, NANOMQ_HTTP_SERVER_PORT);
 	set_long_var((long *) &config->http_server.parallel,

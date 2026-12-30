@@ -123,4 +123,5 @@ where supported by the underlying platform.
 xref:nng_sockaddr.5.adoc[nng_sockaddr(5)],
 xref:nng_ipc_options.5.adoc[nng_ipc_options(5)],
 xref:nng_options.5.adoc[nng_options(5)],
+xref:nng_uds.7.adoc[nng_uds(7)],
 xref:nng.7.adoc[nng(7)]

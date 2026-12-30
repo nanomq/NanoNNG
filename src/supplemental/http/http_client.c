@@ -134,6 +134,7 @@ nni_http_client_fini(nni_http_client *c)
 	// schedule a cancel func to reap
 	if ((nni_aio_schedule(c->aio, http_dial_free, c)) != 0) {
 		log_error("cancel fn schedule failed!");
+		nni_mtx_unlock(&c->mtx);
 		return;
 	}
 	if (nni_aio_list_active(c->aio))
@@ -167,17 +168,12 @@ nni_http_client_init(nni_http_client **cp, const nni_url *url)
 	int              rv;
 	nni_http_client *c;
 	nng_url          my_url;
-	const char *     scheme;
 
-	if ((scheme = nni_http_stream_scheme(url->u_scheme)) == NULL) {
-		return (NNG_EADDRINVAL);
+	if ((rv = nni_http_stream_url(&my_url, url)) != 0) {
+		return (rv);
 	}
-	// Rewrite URLs to either TLS or TCP.
-	memcpy(&my_url, url, sizeof(my_url));
-	my_url.u_scheme = (char *) scheme;
-
-	if (strlen(url->u_hostname) == 0) {
-		// We require a valid hostname.
+	if ((strcmp(my_url.u_scheme, "ipc") != 0) &&
+	    ((url->u_hostname == NULL) || (url->u_hostname[0] == '\0'))) {
 		return (NNG_EADDRINVAL);
 	}
 
@@ -312,6 +308,7 @@ http_txn_cb(void *arg)
 	const char *    str;
 	char *          end;
 	int             rv;
+	uint16_t        status;
 	uint64_t        len;
 	nni_iov         iov;
 	char *          dst;
@@ -340,6 +337,16 @@ http_txn_cb(void *arg)
 		return;
 
 	case HTTP_RECVING:
+		// A transaction ends at the final response or a protocol
+		// switch. Leave individual responses visible to read_res users.
+		status = nni_http_res_get_status(txn->res);
+		if (status >= 100 && status < 200 &&
+		    status != NNG_HTTP_STATUS_SWITCHING) {
+			nni_http_res_reset(txn->res);
+			nni_http_read_res(txn->conn, txn->res, txn->aio);
+			nni_mtx_unlock(&http_txn_lk);
+			return;
+		}
 
 		// Detect chunked encoding.  You poor bastard.
 		if (((str = nni_http_res_get_header(

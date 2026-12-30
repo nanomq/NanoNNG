@@ -98,10 +98,15 @@ struct subinfo {
 	uint8_t       no_local : 1;
 	uint8_t       rap : 1; // Retain As Publish
 	uint8_t       retain_handling : 2;
-
-	char *        topic;
+	uint8_t       pending_opt; // Nonzero only during a batch update.
+	uint16_t      topic_len;
 	int           subid;
 	nni_list_node node;
+
+	// Transient rollback links, one per distinct filter in a SUBSCRIBE.
+	subinfo      *prev_change;
+	subinfo      *restore_before;
+	char          topic[]; // NUL-terminated, owned by this node.
 };
 
 struct nni_pipe {

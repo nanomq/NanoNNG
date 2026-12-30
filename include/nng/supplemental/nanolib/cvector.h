@@ -2,6 +2,7 @@
 #ifndef CVECTOR_H_
 #define CVECTOR_H_
 
+#include <stdint.h>
 #include <assert.h> /* for assert */
 #include <stdlib.h> /* for malloc/realloc/free */
 
@@ -57,6 +58,23 @@
  * @return non-zero if empty, zero if non-empty
  */
 #define cvector_empty(vec) (cvector_size(vec) == 0)
+
+// Allocate an empty vector up front when the caller needs to handle failure.
+// Pushing at most count elements will not invoke cvector_grow.
+static inline void *
+cvector_alloc_checked(size_t count, size_t elem_size)
+{
+	if (elem_size == 0 || count > (SIZE_MAX - 2 * sizeof(size_t)) / elem_size) {
+		return NULL;
+	}
+	size_t *storage = (size_t *) malloc(2 * sizeof(size_t) + count * elem_size);
+	if (storage == NULL) {
+		return NULL;
+	}
+	storage[0] = 0;
+	storage[1] = count;
+	return storage + 2;
+}
 
 /**
  * @brief cvector_grow - For internal use, ensures that the vector is at least

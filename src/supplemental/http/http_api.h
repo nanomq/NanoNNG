@@ -389,8 +389,8 @@ extern void nni_http_transact_conn(
 extern void nni_http_transact(
     nni_http_client *, nni_http_req *, nni_http_res *, nni_aio *);
 
-// nni_http_stream_scheme returns the underlying stream scheme for a given
-// upper layer scheme.
-extern const char *nni_http_stream_scheme(const char *);
+// Map a connection URL to its underlying stream. The result borrows
+// the original URL's strings and must not be freed separately.
+extern int nni_http_stream_url(nni_url *, const nni_url *);
 
 #endif // NNG_SUPPLEMENTAL_HTTP_HTTP_API_H

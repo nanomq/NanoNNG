@@ -28,6 +28,11 @@
 
 #define le64toh(x) (x)
 
+#elif defined(NNG_PLATFORM_QNX)
+
+#include <gulliver.h>
+#define le64toh(x) ENDIAN_LE64(x)
+
 #else
 
 #include <endian.h>
@@ -246,94 +251,51 @@ str_append(char **dest, const char *str)
 	return strlen(new_str);
 }
 
-/**
- * @brief safe copy limit size of src data to dest
- * 	  return null and -1 strlen if buffer overflow
- * @param src 
- * @param pos the index cursor of processed packet, will be moved
- * @param str_len target size of data
- * @param limit max size of data copied
- * @return uint8_t* NULL if overflow or not utf-8
- */
-uint8_t *
-copyn_utf8_str(const uint8_t *src, uint32_t *pos, int *str_len, int limit)
+// Both binary and UTF-8 fields start with a two-byte length. Only an
+// explicit zero length denotes an empty field. Errors return length -1.
+static inline uint8_t *
+copy_mqtt_string(const uint8_t *src, uint32_t *pos, int *str_len, int limit,
+    bool validate_utf8)
 {
-	*str_len      = 0;
-	uint8_t *dest = NULL;
-	int      max;
+	uint16_t len;
+	uint8_t *dest;
 
-	// remaining length must > 2 for a valid length
-	if (limit < 2)
-		return NULL;
-	max = limit + *pos;
-
-	NNI_GET16(src + (*pos), *str_len);
-	*pos = (*pos) + 2;
-	if (*str_len > (limit-2)) {
-		//buffer overflow
-		*str_len = -1;
+	*str_len = -1;
+	if (src == NULL || pos == NULL || limit < 2 ||
+	    *pos > UINT32_MAX - (uint32_t) limit) {
 		return NULL;
 	}
-	if (*str_len > 0) {
-		if (utf8_check((const char *) (src + *pos), *str_len) ==
-		    ERR_SUCCESS) {
-			if ((dest = nng_alloc(*str_len + 1)) == NULL) {
-				*str_len = 0;
-				return NULL;
-			}
-			memcpy(dest, src + (*pos), *str_len);
-			dest[*str_len] = '\0';
-			*pos           = (*pos) + (*str_len);
-			if ((int)*pos > max) {
-				nng_free(dest, *str_len + 1);
-				*str_len = -1;
-				return NULL;
-			}
-		} else {
-			log_warn("UTF-8 check failed!");
-			*str_len = -1;
-		}
-	}
-	return dest;
-}
-
-/**
- * copy size of limit binary string to dst without utf8_check
- *
- * @param dest output string
- * @param src input bytes
- * @param pos
- * @return string length 0: empty string, >0 : normal utf-8
- * string
- */
-uint8_t *
-copyn_str(const uint8_t *src, uint32_t *pos, int *str_len, int limit)
-{
-	*str_len      = 0;
-	uint8_t *dest = NULL;
-
-	if (!src || !pos || limit < 2) {
+	NNI_GET16(src + *pos, len);
+	*pos += 2;
+	if (len == 0) {
 		*str_len = 0;
 		return NULL;
 	}
-
-	NNI_GET16(src + (*pos), *str_len);
-
-	*pos = (*pos) + 2;
-	if (*str_len > (limit-2)) {
-		//buffer overflow
-		*str_len = -1;
+	if (len > limit - 2 ||
+	    (validate_utf8 && utf8_check((const char *) src + *pos, len) !=
+	            ERR_SUCCESS)) {
+		return NULL;
 	}
-	if (*str_len > 0) {
-		if ((dest = nng_zalloc(*str_len + 1)) == NULL) {
-			*str_len = 0;
-			return NULL;
-		}
-		memcpy(dest, src + (*pos), *str_len);
-		dest[*str_len] = '\0';
-		*pos           = (*pos) + (*str_len);
+	if ((dest = nng_alloc(len + 1)) == NULL) {
+		return NULL;
 	}
+	memcpy(dest, src + *pos, len);
+	dest[len] = '\0';
+	*pos += len;
+	*str_len = len;
 	return dest;
+}
+
+uint8_t *
+copyn_utf8_str(const uint8_t *src, uint32_t *pos, int *str_len, int limit)
+{
+	return copy_mqtt_string(src, pos, str_len, limit, true);
+}
+
+uint8_t *
+copyn_str(const uint8_t *src, uint32_t *pos, int *str_len, int limit)
+{
+	return copy_mqtt_string(src, pos, str_len, limit, false);
 }
 
 int
@@ -557,35 +519,53 @@ conn_param_set_will_property(conn_param *cparam, property *prop)
 int32_t
 conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 {
-	uint32_t len, tmp, pos = 0;
-	uint8_t  rm_len = 0, len_of_var = 0;
-	int      len_of_str = 0;
-	int32_t  rv         = 0;
+	uint32_t len, tmp, pos;
+	int      len_of_str;
+	int32_t  rv = 0;
 
-	if (packet[pos] != CMD_CONNECT) {
+	if (max < 2 || packet[0] != CMD_CONNECT) {
 		return PROTOCOL_ERROR;
-	} else {
-		pos++;
 	}
-	// remaining length
-	len = get_var_integer(packet + pos, &rm_len);
-	pos += rm_len;
-	log_trace("remaining length: %d", len);
+	struct pos_buf header = {
+		.curpos = packet + 1,
+		.endpos = packet + (max < 5 ? max : 5),
+	};
+	if (read_variable_integer(&header, &len) != MQTT_SUCCESS) {
+		return PROTOCOL_ERROR;
+	}
+	pos = (uint32_t) (header.curpos - packet);
+	if (len > max - pos) {
+		return PROTOCOL_ERROR;
+	}
+	// A trailing credential must fit in this CONNECT, even if more
+	// data follows in the caller's buffer.
+	max = pos + len;
 	// protocol name
 	cparam->pro_name.body =
 	    (char *) copyn_utf8_str(packet, &pos, &len_of_str, max - pos);
+	if (cparam->pro_name.body == NULL || max - pos < 4) {
+		return PROTOCOL_ERROR;
+	}
 	cparam->pro_name.len = len_of_str;
-	// At least 4 bytes left in valid CONNECT & proname must be valid
-	rv = (cparam->pro_name.body == NULL || len_of_str < 0 || pos + 4 > max)
-	    ? PROTOCOL_ERROR
-	    : 0;
-	if (rv != 0)
-		return rv;
 	log_trace("pro_name: %s", cparam->pro_name.body);
-	// protocol ver
-	cparam->pro_ver = packet[pos];
+	// Only the high bit is reserved for bridge connections (e.g. 0x84).
+	uint8_t ver = packet[pos++] & 0x7f;
+	if (len_of_str == 4 &&
+	    memcmp(cparam->pro_name.body, MQTT_PROTOCOL_NAME, 4) == 0) {
+		if (ver != MQTT_PROTOCOL_VERSION_v311 &&
+		    ver != MQTT_PROTOCOL_VERSION_v5) {
+			return UNSUPPORTED_PROTOCOL_VERSION;
+		}
+	} else if (len_of_str == 6 &&
+	    memcmp(cparam->pro_name.body, MQTT_PROTOCOL_NAME_v31, 6) == 0) {
+		if (ver != MQTT_PROTOCOL_VERSION_v31) {
+			return UNSUPPORTED_PROTOCOL_VERSION;
+		}
+	} else {
+		return PROTOCOL_ERROR;
+	}
+	cparam->pro_ver = ver;
 	log_trace("pro_ver: %d", cparam->pro_ver);
-	pos++;
 	// connect flag
 	cparam->con_flag    = packet[pos];
 	cparam->clean_start = (cparam->con_flag & 0x02) >> 1;
@@ -599,10 +579,7 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 	}
 
 	log_trace("conn flag:%x", cparam->con_flag);
-	if ((cparam->will_flag == 1 && cparam->will_qos > 2) ||
-	    (strncmp(cparam->pro_name.body, MQTT_PROTOCOL_NAME, 4) != 0 &&
-	    strncmp(cparam->pro_name.body, MQTT_PROTOCOL_NAME_v31, 6) != 0) ||
-	    cparam->pro_ver > 5 || cparam->pro_ver < 3) {
+	if (cparam->will_flag && cparam->will_qos > 2) {
 		log_info("Malformed CONNECT: Invalid cparam %d %d %s ver %d",
 				 cparam->will_flag, cparam->will_qos, cparam->pro_name.body, cparam->pro_ver);
 		return PROTOCOL_ERROR;
@@ -615,36 +592,10 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 
 	// properties
 	if (cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
-		// check length
-		log_trace("Decoding MQTT V5 Properties");
-		if (pos + 3 > max) {
-			log_warn("Malformed CONNECT: incomplete len");
+		// The property decoder checks the variable length and its span.
+		if (max - pos < 3) { // Property length and Client ID length
 			return PROTOCOL_ERROR;
 		}
-		// cparam->prop_len = (uint32_t) get_var_integer(packet + pos,
-		// 											  &len_of_var);
-		int     i = 0;
-		uint8_t temp;
-
-		len_of_var = 0;
-		do {
-			temp             = *(packet + pos + len_of_var);
-			cparam->prop_len = cparam->prop_len +
-			    (uint32_t) (temp & 0x7f) * (power(0x80, i));
-			len_of_var++;
-			if (pos + len_of_var >= max) {
-				log_warn("Malformed CONNECT: var len > packet len");
-				return PROTOCOL_ERROR;
-			}
-		} while ((temp & 0x80) > 0 && i++ < 4);
-
-		if (cparam->prop_len >
-		    (max - pos - 1 - cparam->will_flag * 2)) {
-			log_warn("Malformed CONNECT: incomplete len");
-			return PROTOCOL_ERROR;
-		}
-		log_debug("remain len %d max len %d prop len %d pos %d",
-				   len, max, cparam->prop_len, pos);
 		cparam->properties = decode_buf_properties(
 		    packet, max, &pos, &cparam->prop_len, true);
 		if (cparam->prop_len == (uint32_t)-1) {
@@ -653,7 +604,7 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 		}
 		if (cparam->properties) {
 			conn_param_set_property(cparam, cparam->properties);
-			if ((rv = check_properties(cparam->properties, NULL)) != SUCCESS) {
+			if ((rv = check_properties(cparam->properties, NULL)) != NNG_MQTT_SUCCESS) {
 				log_warn("Malformed CONNECT: property check failed");
 				return rv;
 			}
@@ -665,13 +616,18 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 	cparam->clientid.body =
 	    (char *) copyn_utf8_str(packet, &pos, &len_of_str, max - pos);
 	cparam->clientid.len = len_of_str;
-	log_trace("id is %s", cparam->clientid.body);
 
 	if (len_of_str == 0) {
+		if (cparam->pro_ver != MQTT_PROTOCOL_VERSION_v5 &&
+		    !cparam->clean_start) {
+			return CLIENT_IDENTIFIER_NOT_VALID;
+		}
 		char clientid_r[20] = {0};
 		snprintf(clientid_r, 20, "nanomq-%08x", nni_random());
 		clientid_r[19]        = '\0';
-		cparam->clientid.body = nng_strdup(clientid_r);
+		if ((cparam->clientid.body = nng_strdup(clientid_r)) == NULL) {
+			return SERVER_UNAVAILABLE;
+		}
 		cparam->clientid.len  = strlen(clientid_r);
 		cparam->assignedid    = true;
 	} else if (len_of_str < 0) {
@@ -682,7 +638,6 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 		log_info("CLIENT_IDENTIFIER_NOT_VALID: clientid invalid!");
 		return (CLIENT_IDENTIFIER_NOT_VALID);
 	}
-	log_trace("clientid: [%s] [%d]", cparam->clientid.body, len_of_str);
 	log_trace("pos after clientid: [%d]", pos);
 
 	if (cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5 && cparam->assignedid) {
@@ -706,11 +661,15 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 			if (cparam->will_properties) {
 				conn_param_set_will_property(
 				    cparam, cparam->will_properties);
-				if ((rv = check_properties(
-						cparam->will_properties, NULL)) != SUCCESS) {
+				if ((rv = check_will_properties(
+						cparam->will_properties)) != NNG_MQTT_SUCCESS) {
 					log_info("Malformed CONNECT: check will property failed");
-					return PROTOCOL_ERROR;
+					return rv;
 				}
+				// will_delay_interval is valid on reception
+				// but not when publishing the will message
+				property_remove(cparam->will_properties,
+				    WILL_DELAY_INTERVAL);
 			} else {
 				log_warn("property decode failed!");
 			}
@@ -725,7 +684,6 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 			log_warn("NULL will topic detected!");
 			return PROTOCOL_ERROR;
 		}
-		log_trace("will_topic: %s %d", cparam->will_topic.body, rv);
 		log_trace("pos after will topic body: [%d]", pos);
 		// will msg
 		if (rv == 0 && cparam->payload_format_indicator == 0) {
@@ -741,55 +699,37 @@ conn_handler(uint8_t *packet, conn_param *cparam, size_t max)
 			return PROTOCOL_ERROR;
 		}
 		cparam->will_msg.len = len_of_str;
-		log_trace("will_msg: %s %d", cparam->will_msg.body, rv);
 		log_trace("pos after will msg: [%d]", pos);
 	} else if (cparam->will_flag == 0 && cparam->will_qos != 0) {
 		log_warn("will qos must be set to 0 if will flag is 0!");
 		return PROTOCOL_ERROR;
 	}
 
-	// username
-	if (rv == 0 && (cparam->con_flag & 0x80) > 0) {
+	// MQTT 3.1 lets Remaining Length override a credential flag at
+	// the end of CONNECT. A partial length prefix is still invalid.
+	bool legacy = cparam->pro_ver == MQTT_PROTOCOL_VERSION_v31;
+	if ((cparam->con_flag & 0x80) && !(legacy && pos == max)) {
 		cparam->username.body =
-		    (char *) copyn_utf8_str(packet, &pos, &len_of_str, max-pos);
-		cparam->username.len = len_of_str;
-		rv                   = len_of_str <= 0 ? PAYLOAD_FORMAT_INVALID : 0;
-		if (len_of_str == 0) {
-			log_warn("0 length of username found! It is a malformed CONNECT!\
-					  But we let it bypass rules due to compatiblity.");
-			rv = 0;
-		} else if (rv != 0) {
-			return rv;
+		    (char *) copyn_utf8_str(packet, &pos, &len_of_str, max - pos);
+		if (len_of_str < 0) {
+			return PAYLOAD_FORMAT_INVALID;
 		}
-		log_trace(
-		    "username: %s %d", cparam->username.body, len_of_str);
-		log_trace("pos after username: [%d]", pos);
+		cparam->username.len = len_of_str;
 	}
-	// password
-	if (rv == 0 && (cparam->con_flag & 0x40) > 0) {
+	if ((cparam->con_flag & 0x40) && !(legacy && pos == max)) {
 		if (cparam->username.body == NULL &&
 		    cparam->pro_ver != MQTT_PROTOCOL_VERSION_v5) {
-			log_warn("Got password but no username!");
 			return PROTOCOL_ERROR;
 		}
 		cparam->password.body =
-		    copyn_utf8_str(packet, &pos, &len_of_str, max-pos);
-		cparam->password.len = len_of_str;
-		rv                   = len_of_str <= 0 ? PAYLOAD_FORMAT_INVALID : 0;
-		if (len_of_str == 0) {
-			log_warn("0 length of passwd found! It is a malformed CONNECT!\
-					  But we let it bypass rules due to compatiblity.");
-			rv = 0;
-		} else if (rv != 0) {
-			log_warn("MQTT Packet password parsing error!");
-			return rv;
+		    copyn_utf8_str(packet, &pos, &len_of_str, max - pos);
+		if (len_of_str < 0) {
+			return PAYLOAD_FORMAT_INVALID;
 		}
-		log_trace(
-		    "password: %s [%d]", cparam->password.body, len_of_str);
-		log_trace("pos after password: [%d]", pos);
+		cparam->password.len = len_of_str;
 	}
 	log_trace("pos: [%d] len: [%d]", pos, len);
-	if (len + rm_len + 1 != pos) {
+	if (pos != max) {
 		log_error("Protocol error in connect handler");
 		rv = PROTOCOL_ERROR;
 	}
@@ -862,6 +802,8 @@ nmq_connack_session(nng_msg *msg, bool session)
 static void
 conn_param_init(conn_param *cparam)
 {
+	cparam->pro_ver         = 0;
+	cparam->con_flag        = 0;
 	cparam->pro_name.len    = 0;
 	cparam->pro_name.body   = NULL;
 	cparam->clientid.len    = 0;
@@ -1197,6 +1139,10 @@ nano_dismsg_composer(reason_code code, char* rstr, uint8_t *ref, property *prop)
 		buf[0] = (uint8_t)PROTOCOL_ERROR;
 		nng_msg_append(msg, buf, 1);
 		break;
+	case MALFORMED_PACKET:
+		buf[0] = (uint8_t)MALFORMED_PACKET;
+		nng_msg_append(msg, buf, 1);
+		break;
 	case NOT_AUTHORIZED:
 	case BANNED:
 		buf[0] = (uint8_t)NOT_AUTHORIZED;
@@ -1355,18 +1301,29 @@ nano_msg_notify(conn_param *cparam, uint8_t code, uint8_t retain, bool online)
 	nni_msg *   msg = NULL;
 	mqtt_string string, topic;
 	char        buff[512];
+	const char *username = "";
+	const char *clientid = "";
+	const char *proto_name = "";
+	const char *ip_addr = cparam->ip_addr_v4;
 
+	if (cparam->username.body != NULL) {
+		username = (const char *) cparam->username.body;
+	}
+	if (cparam->clientid.body != NULL) {
+		clientid = (const char *) cparam->clientid.body;
+	}
+	if (cparam->pro_name.body != NULL) {
+		proto_name = (const char *) cparam->pro_name.body;
+	}
 	if (online) {
-		snprintf(buff, 256, CONNECT_MSG, cparam->username.body,
-		    nni_timestamp(), cparam->pro_name.body, cparam->keepalive_mqtt,
-		    code, cparam->pro_ver, cparam->clientid.body, cparam->clean_start, cparam->ip_addr_v4);
-		log_warn("*** online!", cparam->clientid.body);
-		log_debug("%s online!", cparam->clientid.body);
+		snprintf(buff, 256, CONNECT_MSG, username, nni_timestamp(),
+		    proto_name, cparam->keepalive_mqtt, code, cparam->pro_ver,
+		    clientid, cparam->clean_start, ip_addr);
+		log_warn("*** online!");
 	} else {
-		snprintf(buff, 256, DISCONNECT_MSG, (char *) cparam->username.body,
-		    nni_timestamp(), code, (char *) cparam->clientid.body, cparam->ip_addr_v4);
-		log_warn("*** offline!", cparam->clientid.body);
-		log_debug("%s offline!", cparam->clientid.body);
+		snprintf(buff, 256, DISCONNECT_MSG, username, nni_timestamp(),
+		    code, clientid, ip_addr);
+		log_warn("*** offline!");
 	}
 
     string.body = buff;
@@ -1376,7 +1333,7 @@ nano_msg_notify(conn_param *cparam, uint8_t code, uint8_t retain, bool online)
 
 	msg = nano_encode_publish_msg(cparam->pro_ver, 0, retain, false,
 	    (uint8_t *) string.body, string.len, NULL, topic.body,
-	    cparam->clientid.body);
+	    clientid);
 
 	return msg;
 }
@@ -1401,6 +1358,8 @@ nano_msg_get_subtopic(nni_msg *msg, nano_pipe_db *root, conn_param *cparam)
 
 	if (nni_msg_get_type(msg) != CMD_SUBSCRIBE)
 		return NULL;
+	if (nni_msg_len(msg) < 2)
+		return NULL;
 
 	if (root != NULL) {
 		db = root;
@@ -1410,6 +1369,8 @@ nano_msg_get_subtopic(nni_msg *msg, nano_pipe_db *root, conn_param *cparam)
 	}
 
 	if (cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
+		if (nni_msg_len(msg) < 3)
+			return NULL;
 		len = get_var_integer(
 		    (uint8_t *) nni_msg_body(msg) + 2, &len_of_varint);
 		payload_ptr =
@@ -1425,8 +1386,6 @@ nano_msg_get_subtopic(nni_msg *msg, nano_pipe_db *root, conn_param *cparam)
 
 		if (len_of_topic != 0) {
 
-			log_trace("The current process topic is %s",
-			    payload_ptr + bpos + 2);
 			iter = root;
 			while (iter) {
 				if (strlen(iter->topic) == len_of_topic &&
@@ -1494,7 +1453,6 @@ nano_msg_get_subtopic(nni_msg *msg, nano_pipe_db *root, conn_param *cparam)
 
 		db->qos  = *(payload_ptr + bpos);
 		db->next = NULL;
-		log_trace("sub topic: %s qos : %x\n", db->topic, db->qos);
 		bpos += 1;
 	}
 
@@ -1550,395 +1508,427 @@ nano_msg_ubsub_free(nano_pipe_db *db)
 	return;
 }
 
-static int
-nmq_subinfol_add_or(nni_list *l, struct subinfo *n)
+// Check the span before adding its offset and length or deriving a pointer.
+static bool
+nmq_span_valid(size_t length, size_t offset, size_t count)
 {
-	struct subinfo *sn = NULL;
-	NNI_LIST_FOREACH(l, sn) {
-		if (0 == strcmp(n->topic, sn->topic)) {
-			nni_list_remove(l, sn);
-			nng_free(sn->topic, strlen(sn->topic));
-			nng_free(sn, sizeof(*sn));
-			break;
-		}
-	}
-	nni_list_append(l, n);
-	return 0;
+	return offset <= length && count <= length - offset;
 }
 
-static void *
-nmq_subinfol_rm_or(nni_list *l, struct subinfo *n)
+// The packet parser already checked the filter span. Printable ASCII
+// without wildcards is valid without a second pass.
+static inline int
+mqtt_check_filter(const uint8_t *s, size_t len)
 {
-	struct subinfo *sn = NULL;
-	NNI_LIST_FOREACH(l, sn) {
-		if (0 == strcmp(n->topic, sn->topic)) {
-			break;
+	uint8_t special = 0;
+	for (size_t i = 0; i < len; i++) {
+		special |= (uint8_t) (s[i] - 0x20) > 0x5e;
+		special |= s[i] == '+' || s[i] == '#';
+	}
+	if (!special) {
+		return ERR_SUCCESS;
+	}
+	if (utf8_check((const char *) s, len) != ERR_SUCCESS) {
+		return ERR_MALFORMED_UTF8;
+	}
+	for (size_t i = 0; i < len; i++) {
+		if (s[i] != '+' && s[i] != '#') {
+			continue;
+		}
+		// A wildcard occupies a whole level. Only + may precede /.
+		if ((i > 0 && s[i - 1] != '/') ||
+		    (i + 1 < len && (s[i] == '#' || s[i + 1] != '/'))) {
+			return ERR_INVAL;
 		}
 	}
-	if (sn) {
-		nni_list_remove(l, sn);
-		return sn;
-	}
-	return NULL;
+	return ERR_SUCCESS;
 }
-/**
- * @brief decode sub for subid, topics and RAP to subinfol
- * warning only use with sub msg & V5 client
- *
- * @param msg
- * @param ptr to subinfol
- * @return int -1: protocol error; -2: unknown error; num:numbers of topics
- */
+
+enum filter_action {
+	FILTER_COLLECT,
+	FILTER_SUBSCRIBE,
+	FILTER_UNSUBSCRIBE,
+};
+
+// Check packet structure and options before changing subscriptions.
+// Keep the first span so a single-filter request reads its length once.
+static int
+nmq_parse_filters(nng_msg *msg, uint8_t ver, enum filter_action action,
+    mqtt_buf *first, uint32_t *subid)
+{
+	bool     subscribe    = action != FILTER_UNSUBSCRIBE;
+	size_t   pos          = 2;
+	size_t   body_len;
+	uint32_t parsed_subid = 0;
+
+	if (msg == NULL) {
+		return -1;
+	}
+	body_len = nni_msg_len(msg);
+	if (body_len < pos) {
+		return subscribe ? -1 : -3;
+	}
+	uint8_t *body = nni_msg_body(msg);
+	uint16_t pid;
+	NNI_GET16(body, pid);
+	if (pid == 0) {
+		return -2;
+	}
+	// MQTT 3.1 permits DUP on retries. Later versions reserve all four
+	// flags. Body-only callers have no fixed header to validate.
+	uint8_t mask = ver == MQTT_PROTOCOL_VERSION_v31 ? 0x07 : 0x0f;
+	if (nni_msg_header_len(msg) != 0 &&
+	    (*(uint8_t *) nni_msg_header(msg) & mask) != 0x02) {
+		return -1;
+	}
+
+	if (ver == MQTT_PROTOCOL_VERSION_v5) {
+		uint32_t prop_len;
+		// A variable byte integer occupies at most four bytes.
+		struct pos_buf buf = {
+			.curpos = body + pos,
+			.endpos = body + pos +
+			    (body_len - pos < 4 ? body_len - pos : 4),
+		};
+
+		if (read_variable_integer(&buf, &prop_len) != MQTT_SUCCESS) {
+			return -1;
+		}
+		pos = (size_t) (buf.curpos - body);
+		if (!nmq_span_valid(body_len, pos, prop_len)) {
+			return -1;
+		}
+		buf.endpos = buf.curpos + prop_len;
+		while (buf.curpos < buf.endpos) {
+			switch (*buf.curpos++) {
+			case USER_PROPERTY:
+				for (int j = 0; j < 2; j++) {
+					mqtt_buf str;
+					if (read_str_data(&buf, &str) != MQTT_SUCCESS) {
+						return -3;
+					}
+				}
+				break;
+			case SUBSCRIPTION_IDENTIFIER:
+				if (!subscribe) {
+					return -2;
+				}
+				if (read_variable_integer(&buf, &parsed_subid) !=
+				    MQTT_SUCCESS) {
+					return -3;
+				}
+				if (parsed_subid == 0) {
+					return -1;
+				}
+				break;
+			default:
+				log_error("Invalid property id");
+				return -2;
+			}
+		}
+		pos = (size_t) (buf.curpos - body);
+	}
+
+	// Both SUBSCRIBE and UNSUBSCRIBE require at least one filter.
+	if (pos >= body_len) {
+		return -1;
+	}
+	size_t opt_size = subscribe ? 1 : 0;
+	int    count = 0;
+	while (pos < body_len) {
+		uint16_t len;
+		if (body_len - pos < 2 + opt_size) {
+			return -3;
+		}
+		NNI_GET16(body + pos, len);
+		pos += 2;
+		if (len == 0) {
+			return -1;
+		}
+		if (len + opt_size > body_len - pos) {
+			return -3;
+		}
+		// Only the subscription cache can reuse already validated text
+		// on an exact match. It checks new text before inserting it.
+		const uint8_t *topic = body + pos;
+		if (action != FILTER_SUBSCRIBE &&
+		    mqtt_check_filter(topic, len) != ERR_SUCCESS) {
+			return -1;
+		}
+		if (len >= 7 && memcmp(topic, "$share/", 7) == 0) {
+			const uint8_t *group = topic + 7;
+			const uint8_t *slash = memchr(group, '/', len - 7);
+			if (slash == NULL || slash == group || slash + 1 == topic + len ||
+			    memchr(group, '+', slash - group) != NULL ||
+			    (subscribe && (body[pos + len] & 0x04))) {
+				return -1;
+			}
+		}
+		if (subscribe) {
+			uint8_t opt = body[pos + len];
+			if (ver == MQTT_PROTOCOL_VERSION_v5) {
+				if ((opt & 0xc0) || (opt & 3) == 3 ||
+				    (opt & 0x30) == 0x30) {
+					return -1;
+				}
+			} else if (opt > 2) {
+				return -1;
+			}
+		}
+		if (count++ == 0) {
+			first->buf = body + pos;
+			first->length = len;
+		}
+		pos += len + opt_size;
+	}
+	if (subid != NULL) {
+		*subid = parsed_subid;
+	}
+	return count;
+}
+
+// Call only for subsequent filters counted by nmq_parse_filters.
+static void
+nmq_next_filter(mqtt_buf *filter, bool subscribe)
+{
+	uint8_t *next = filter->buf + filter->length + (subscribe ? 1 : 0);
+	NNI_GET16(next, filter->length);
+	filter->buf = next + 2;
+}
+
+// Publish the owned topic queue only after every allocation succeeds.
 int
 nmq_subtopic_decode(nng_msg *msg, uint8_t ver, topic_queue **ptq)
 {
-	char           *topic;
-	uint8_t         *payload_ptr, len_of_varint = 0, *var_ptr;
-	uint32_t        num = 0, len, len_of_str = 0, subid = 0;
-	uint16_t        len_of_topic = 0;
-	size_t          bpos = 0, remain = 0;
-	topic_queue     *tq = NULL;
-	topic_queue     *curtq = NULL;
+	mqtt_buf     filter;
+	topic_queue *tq = NULL;
+	topic_queue *curtq = NULL;
+	int          num;
 
-	if (!msg)
-		return (-1);
-
-	var_ptr = nni_msg_body(msg);
-	len = 0;
-	len_of_varint = 0;
-	// get variable length of properties
-	if (ver == MQTT_PROTOCOL_VERSION_v5) {
-		len = get_var_integer(
-		    (uint8_t *) nni_msg_body(msg) + 2, &len_of_varint);
-		if (len > nni_msg_len(msg))
-			return -1;
+	if (ptq == NULL) {
+		return -1;
 	}
-	log_trace("prop len %d varint %d remain %d", len, len_of_varint, nni_msg_len(msg));
-	payload_ptr = (uint8_t *) nni_msg_body(msg) + 2 + len + len_of_varint;
+	num = nmq_parse_filters(msg, ver, FILTER_COLLECT, &filter, NULL);
+	if (num < 0) {
+		return num;
+	}
 
-	size_t pos = 2 + len_of_varint;
-	size_t target_pos = 2 + len_of_varint + len;
-	while (pos < target_pos) {
-		switch (*(var_ptr + pos)) {
-		case USER_PROPERTY:
-			pos++;
-			for (int j = 0; j < 2; j++) {
-				len_of_str = 0;
-				if (pos + 2 > target_pos)
-					return (-3);
-				NNI_GET16(var_ptr + pos, len_of_str);
-				pos += (2 + len_of_str);
-				if (pos > target_pos)
-					return (-3);
-			}
-			break;
-		case SUBSCRIPTION_IDENTIFIER:
-			pos++;
-			if (pos >= target_pos)
-				return (-3);
-			uint8_t prop_varint_len = 0;
-			subid = get_var_integer(var_ptr + pos, &prop_varint_len);
-			if (subid == 0)
-				return (-1);
-			pos += prop_varint_len;
-			break;
-		default:
-			log_error("Invalid property id");
-			return (-2);
+	for (int i = 0; i < num; i++) {
+		if (i != 0) {
+			nmq_next_filter(&filter, true);
 		}
-	}
 
-	if (pos > target_pos || nni_msg_len(msg) < target_pos)
-		return (-2);
-
-	remain = nni_msg_len(msg) - target_pos;
-	while (bpos < remain) {
-		// Check the index of topic len
-		if (bpos + 2 > remain)
-			return (-3);
-		NNI_GET16(payload_ptr + bpos, len_of_topic);
-		if (len_of_str > remain)
-			return -1;
-		bpos += 2;
-
-		if (len_of_topic == 0)
-			continue;
-		// Check the index of topic body
-		if (bpos + len_of_topic > remain)
-			return (-3);
-
-		if ((topic = nng_alloc(len_of_topic + 1)) == NULL)
-			return (-2);
-
-		strncpy(topic, (char *) payload_ptr + bpos, len_of_topic);
-		topic[len_of_topic] = 0x00;
-
+		topic_queue *node = topic_queue_init(
+		    (char *) filter.buf, filter.length);
+		if (node == NULL) {
+			topic_queue_release(tq);
+			return -2;
+		}
 		if (tq == NULL) {
-			tq = nng_alloc(sizeof(topic_queue));
-			curtq = tq;
-			curtq->topic = topic;
-			curtq->next = NULL;
+			tq = node;
 		} else {
-			curtq->next = nng_alloc(sizeof(topic_queue));
-			curtq->next->topic = topic;
-			curtq = curtq->next;
-			curtq->next = NULL;
+			curtq->next = node;
 		}
-
-		bpos += len_of_topic;
-
-		//Ensure at least 1 byte is left for subscription options
-		if (bpos >= remain)
-			return (-3);
-
-		bpos += 1;
-		num++;
+		curtq = node;
 	}
 	*ptq = tq;
 
 	return num;
 }
 
-/**
- * @brief decode sub for subid, topics and RAP to subinfol
- * warning only use with sub msg & V5 client
- *
- * @param msg
- * @param ptr to subinfol
- * @return int -1: protocol error; -2: unknown error; num:numbers of topics
- */
+static subinfo *
+nmq_subinfo_find(nni_list *list, const mqtt_buf *filter)
+{
+	// Filters are nonempty. Check the last byte first to skip comparing
+	// long common prefixes when only the device suffix differs.
+	const size_t last = filter->length - 1;
+	subinfo     *sn;
+	NNI_LIST_FOREACH(list, sn) {
+		if (sn->topic_len == filter->length &&
+		    (uint8_t) sn->topic[last] == filter->buf[last] &&
+		    memcmp(sn->topic, filter->buf, last) == 0) {
+			return sn;
+		}
+	}
+	return NULL;
+}
+
+static void
+nmq_subinfo_free(nni_list *list, subinfo *sn)
+{
+	nni_list_remove(list, sn);
+	nni_free(sn, sizeof(*sn) + sn->topic_len + 1);
+}
+
+static subinfo *
+nmq_subinfo_new(const mqtt_buf *filter)
+{
+	subinfo *sn = nni_alloc(sizeof(*sn) + filter->length + 1);
+	if (sn == NULL) {
+		return NULL;
+	}
+	sn->pending_opt = 0;
+	sn->topic_len = filter->length;
+	memcpy(sn->topic, filter->buf, filter->length);
+	sn->topic[filter->length] = '\0';
+	NNI_LIST_NODE_INIT(&sn->node);
+	return sn;
+}
+
+void
+nni_mqtt_subinfo_clear(nni_list *list)
+{
+	subinfo *sn;
+	while ((sn = nni_list_first(list)) != NULL) {
+		nmq_subinfo_free(list, sn);
+	}
+}
+
+static void
+nmq_subinfo_set(subinfo *sn, uint32_t subid, uint8_t opt)
+{
+	sn->subid           = subid;
+	sn->qos             = opt & 0x03;
+	sn->no_local        = (opt & 0x04) >> 2;
+	sn->rap             = (opt & 0x08) >> 3;
+	sn->retain_handling = (opt & 0x30) >> 4;
+}
+
+// Changed nodes form a suffix in wire order. Remember each node's first
+// move only, so repeating a filter needs no additional allocation.
+static int
+nmq_subinfo_batch(nni_list *list, mqtt_buf filter, int num, uint32_t subid)
+{
+	subinfo *changes = NULL;
+	int      rv = num;
+
+	for (int i = 0; i < num; i++) {
+		if (i != 0) {
+			nmq_next_filter(&filter, true);
+		}
+		subinfo *sn = nmq_subinfo_find(list, &filter);
+		if (sn == NULL) {
+			if (mqtt_check_filter(filter.buf, filter.length) !=
+			    ERR_SUCCESS) {
+				rv = -1;
+				break;
+			}
+			if ((sn = nmq_subinfo_new(&filter)) == NULL) {
+				rv = -2;
+				break;
+			}
+			sn->restore_before = sn; // New node, remove on rollback.
+		} else {
+			if (sn->pending_opt == 0) {
+				// Only untouched successors belong to the original prefix.
+				subinfo *next = nni_list_next(list, sn);
+				sn->restore_before = next && next->pending_opt == 0
+				    ? next : NULL;
+			}
+			nni_list_remove(list, sn);
+		}
+		if (sn->pending_opt == 0) {
+			sn->prev_change = changes;
+			changes = sn;
+		}
+		// Bit 7 is reserved on the wire. Mark even a zero option as pending.
+		sn->pending_opt = filter.buf[filter.length] | 0x80;
+		nni_list_append(list, sn);
+	}
+
+	// In reverse order, an original successor is back in place before
+	// we need it. Defer changing the options until every filter succeeds.
+	while (changes != NULL) {
+		subinfo *sn = changes;
+		changes = sn->prev_change;
+		if (rv >= 0) {
+			nmq_subinfo_set(sn, subid, sn->pending_opt);
+		} else if (sn->restore_before == sn) {
+			nmq_subinfo_free(list, sn);
+			continue;
+		} else {
+			nni_list_remove(list, sn);
+			if (sn->restore_before == NULL) {
+				nni_list_append(list, sn);
+			} else {
+				nni_list_insert_before(list, sn, sn->restore_before);
+			}
+		}
+		sn->pending_opt = 0;
+		sn->prev_change = NULL;
+		sn->restore_before = NULL;
+	}
+	return rv;
+}
+
 int
 nmq_subinfo_decode(nng_msg *msg, void *l, uint8_t ver)
 {
-	char           *topic;
-	uint8_t        *payload_ptr, len_of_varint = 0, *var_ptr;
-	uint32_t        num = 0, len = 0, len_of_str = 0, subid = 0;
-	uint16_t        len_of_topic = 0;
-	size_t          bpos = 0, remain = 0;
-	struct subinfo *sn = NULL;
-	nni_list       *ll = l;
+	uint32_t subid;
+	mqtt_buf filter;
+	subinfo *sn;
+	int      num;
 
-	if (!l || !msg)
-		return (-1);
-
-	var_ptr = nni_msg_body(msg);
-
-	// get variable length of properties
-	if (ver == MQTT_PROTOCOL_VERSION_v5) {
-		len = get_var_integer((uint8_t *) var_ptr + 2, &len_of_varint);
-		if (len > nni_msg_len(msg))
-			return -1;
+	if (l == NULL) {
+		return -1;
+	}
+	num = nmq_parse_filters(msg, ver, FILTER_SUBSCRIBE, &filter, &subid);
+	if (num < 0) {
+		return num;
 	}
 
-	uint32_t pid = 0;
-	NNI_GET16(var_ptr, pid);
-	if (pid == 0) {
-		log_warn("0 Packetid in subscribe request");
-		return -2;
+	if (num > 1 && !nni_list_empty(l)) {
+		return nmq_subinfo_batch(l, filter, num, subid);
 	}
 
-	log_trace("prop len %d varint %d remain %d", len, len_of_varint,
-	    nni_msg_len(msg));
-	payload_ptr = (uint8_t *) var_ptr + 2 + len + len_of_varint;
-
-	size_t pos        = 2 + len_of_varint;
-	size_t target_pos = 2 + len_of_varint + len;
-
-	while (pos < target_pos) {
-		switch (*(var_ptr + pos)) {
-		case USER_PROPERTY:
-			pos++;
-			for (int j = 0; j < 2; j++) {
-				len_of_str = 0;
-				if (pos + 2 > target_pos)
-					return (-3);
-				NNI_GET16(var_ptr + pos, len_of_str);
-				pos += (2 + len_of_str);
-				if (pos > target_pos)
-					return (-3);
-			}
-			break;
-		case SUBSCRIPTION_IDENTIFIER:
-			pos++;
-			if (pos >= target_pos)
-				return (-3);
-			uint8_t prop_varint_len = 0;
-			subid = get_var_integer(var_ptr + pos, &prop_varint_len);
-			if (subid == 0)
-				return (-1);
-			pos += prop_varint_len;
-			break;
-		default:
-			log_error("Invalid property id");
-			return (-2);
+	// A single filter or a first subscription needs no undo log.
+	for (int i = 0; i < num; i++) {
+		if (i != 0) {
+			nmq_next_filter(&filter, true);
 		}
-	}
-
-	if (pos > target_pos || nni_msg_len(msg) < target_pos)
-		return (-2);
-
-	remain = nni_msg_len(msg) - target_pos;
-
-	while (bpos < remain) {
-		// Check the index of topic len
-		if (bpos + 2 > remain)
-			return (-3);
-
-		NNI_GET16(payload_ptr + bpos, len_of_topic);
-		bpos += 2;
-		if (len_of_topic + 1 > remain - bpos)
-			return (-3);
-
-		if (len_of_topic == 0) {
-			bpos += 1; // Skip the option byte even if topic is empty
-			continue;
-		}
-
-		if ((sn = nng_alloc(sizeof(struct subinfo))) == NULL)
-			return (-2);
-
-		if ((topic = nng_alloc(len_of_topic + 1)) == NULL) {
-			nng_free(sn, sizeof(struct subinfo));
-			return (-2);
-		}
-
-		memcpy(topic, payload_ptr + bpos, len_of_topic);
-		topic[len_of_topic] = '\0';
-
-		sn->topic = topic;
-		bpos += len_of_topic;
-
-		sn->subid = subid;
-
-		uint8_t opt         = payload_ptr[bpos];
-		sn->qos             = opt & 0x03;        // Bit 0,1
-		sn->no_local        = (opt & 0x04) >> 2; // Bit 2
-		sn->rap             = (opt & 0x08) >> 3; // Bit 3
-		sn->retain_handling = (opt & 0x30) >> 4; // Bit 4,5
-
-		NNI_LIST_NODE_INIT(&sn->node);
-
-		if (0 != nmq_subinfol_add_or(ll, sn)) {
-			// already exists
-			nng_free(sn->topic, len_of_topic + 1);
-			nng_free(sn, sizeof(*sn));
+		sn = (i == 0 && num > 1) ? NULL : nmq_subinfo_find(l, &filter);
+		if (sn != NULL) {
+			nni_list_remove(l, sn);
 		} else {
-			num++;
+			bool valid = mqtt_check_filter(
+			    filter.buf, filter.length) == ERR_SUCCESS;
+			if (!valid || (sn = nmq_subinfo_new(&filter)) == NULL) {
+				// Any earlier filters were added to an empty list.
+				if (i != 0) {
+					nni_mqtt_subinfo_clear(l);
+				}
+				return valid ? -2 : -1;
+			}
 		}
-
-		bpos += 1;
+		nmq_subinfo_set(sn, subid, filter.buf[filter.length]);
+		nni_list_append(l, sn);
 	}
-
 	return num;
 }
 
-/**
- * @brief decode unsub and remove subid, topics and RAP from subinfol
- * 	  warning only use with unsub msg & V5 client
- *
- * @param msg
- * @param ptr to subinfol
- * @return int -1: protocol error; -2: unknown error; num:numbers of topics
- */
 int
 nmq_unsubinfo_decode(nng_msg *msg, void *l, uint8_t ver)
 {
-	char    *topic;
-	uint8_t  len_of_topic = 0, len_of_varint = 0, *payload_ptr, *var_ptr;
-	uint32_t num = 0, len = 0, len_of_str = 0;
-	size_t   bpos = 0, remain = 0;
-	struct subinfo *sn = NULL, *sn2, snode;
-	nni_list       *ll = l;
+	mqtt_buf filter;
+	int      num;
 
-	if (!l || !msg)
-		return (-1);
-	// Check the index of property length
-	if (nni_msg_len(msg) < 3)
-		return (-3);
-	if (ver == MQTT_PROTOCOL_VERSION_v5) {
-		// get Property variable Length
-		len = get_var_integer(
-		    (uint8_t *) nni_msg_body(msg) + 2, &len_of_varint);
-		if (len > nni_msg_len(msg))
-			return -1;
+	if (l == NULL) {
+		return -1;
+	}
+	num = nmq_parse_filters(msg, ver, FILTER_UNSUBSCRIBE, &filter, NULL);
+	if (num < 0) {
+		return num;
 	}
 
-	var_ptr     = (uint8_t *) nni_msg_body(msg);
-	payload_ptr = (uint8_t *) nni_msg_body(msg) + 2 + len + len_of_varint;
-	size_t pos = 2 + len_of_varint, target_pos = 2 + len_of_varint + len;
-	uint32_t pid = 0;
-	NNI_GET16(var_ptr, pid);
-	if (pid == 0) {
-		log_warn(" 0 Packetid in unsubscribe request");
-		return -2;
-	}
-	while (pos < target_pos) {
-		switch (*(var_ptr + pos)) {
-		case USER_PROPERTY:
-			// ID Length
-			pos++;
-			for (int j = 0; j < 2; j++) {
-				len_of_str = 0;
-				if (pos + 2 > target_pos)
-					return (-3);
-				// key/Value length
-				NNI_GET16(var_ptr + pos, len_of_str);
-				pos += (2 + len_of_str);
-				// Check the index of properties
-				if (pos > target_pos)
-					return (-3);
-			}
-			break;
-		default:
-			log_error("Invalid property id");
-			return (-2);
+	for (int i = 0; i < num; i++) {
+		if (i != 0) {
+			nmq_next_filter(&filter, false);
+		}
+		subinfo *sn = nmq_subinfo_find(l, &filter);
+		if (sn != NULL) {
+			nmq_subinfo_free(l, sn);
 		}
 	}
-	if (pos > target_pos || nni_msg_len(msg) < target_pos)
-		return (-2);
-
-	remain = nni_msg_len(msg) - target_pos;
-
-	while (bpos < remain) {
-		// Check the index of topic len
-		if (bpos + 2 > remain)
-			return (-3);
-		NNI_GET16(payload_ptr + bpos, len_of_topic);
-		bpos += 2;
-
-		if (len_of_topic == 0)
-			continue;
-		// Check the index of topic body
-		if (bpos + len_of_topic > remain)
-			return (-3);
-
-		log_trace(
-		    "The current process topic is %s", payload_ptr + bpos);
-		if ((topic = nng_alloc(len_of_topic + 1)) == NULL)
-			return (-2);
-
-		strncpy(topic, (char *) payload_ptr + bpos, len_of_topic);
-		topic[len_of_topic] = 0x00;
-
-		bpos += len_of_topic;
-		// Check the index of topic option
-		if (bpos > remain) {
-			nng_free(topic, len_of_topic + 1);
-			return (-3);
-		}
-
-		snode.topic = topic;
-		sn = &snode;
-		if (NULL != (sn2 = nmq_subinfol_rm_or(ll, sn))) {
-			log_trace("Topic %s free from subinfol", sn2->topic);
-			nng_free(sn2->topic, strlen(sn2->topic));
-			nng_free(sn2, sizeof(*sn2));
-		}
-		nng_free(topic, len_of_topic+1);
-
-		num++;
-	}
-
 	return num;
 }
 
@@ -1991,7 +1981,7 @@ topic_parse(const char *topic)
 	int         row   = 0;
 	int         len   = 2;
 	const char *b_pos = topic;
-	char *      pos   = NULL;
+	const char *pos   = NULL;
 
 	int cnt = topic_count(topic);
 
@@ -2212,7 +2202,7 @@ nng_sub0_extract_payload(nng_sub0_payload_ctx *ctx)
 	ctx->topic_len   = ctx->remote_len;
 	ctx->payload_off = ctx->remote_len;
 
-	if (ctx->body_len <= ctx->remote_len + ctx->delimiter_len ||
+	if (ctx->body_len - ctx->remote_len <= ctx->delimiter_len ||
 	    memcmp(ctx->body + ctx->remote_len, ctx->delimiter,
 	        ctx->delimiter_len) != 0) {
 		return false;
@@ -2273,11 +2263,13 @@ nng_sub0_resolve_dest_topic(nng_sub0_dest_topic_ctx *ctx)
  *
  * @param origin original NNG sub msg
  * @param snode  NNG subscription node config, used for topic mapping
- * @return nng_msg, or NULL if the message does not exactly match any rule
- *         (in which case the message is discarded by the caller)
+ * @param default_topic Optional topic for the entire unmatched message.
+ *        Pass NULL to discard an unmatched message.
+ * @return A new MQTT message or NULL. The caller retains origin.
  */
 nng_msg *
-nng_sub0_msg_adapter(nng_msg *origin, conf_nng_sub_node *snode)
+nng_sub0_msg_adapter_with_default(
+    nng_msg *origin, conf_nng_sub_node *snode, const char *default_topic)
 {
 	nng_msg       *mqtt_msg          = NULL;
 	char          *dynamic_topic     = NULL;
@@ -2292,8 +2284,7 @@ nng_sub0_msg_adapter(nng_msg *origin, conf_nng_sub_node *snode)
 
 	const uint8_t *payload_data   = body;
 	size_t         payload_len    = body_len;
-	const char    *matched_remote = NULL;
-	char          *dest_topic     = NULL;
+	const char    *dest_topic     = default_topic;
 	uint8_t        qos            = 0;
 
 	if (snode != NULL && snode->sub_list != NULL) {
@@ -2322,7 +2313,7 @@ nng_sub0_msg_adapter(nng_msg *origin, conf_nng_sub_node *snode)
 			if (remote_len == 0) {
 				continue;
 			}
-			if (body_len < remote_len || body[0] != topic->remote_topic[0] ||
+			if (body_len < remote_len ||
 			    memcmp(body, topic->remote_topic, remote_len) != 0) {
 				continue;
 			}
@@ -2340,7 +2331,6 @@ nng_sub0_msg_adapter(nng_msg *origin, conf_nng_sub_node *snode)
 				continue;
 			}
 
-			matched_remote = topic->remote_topic;
 			nng_sub0_dest_topic_ctx dest_ctx = {
 				.topic             = topic,
 				.body              = body,
@@ -2364,23 +2354,10 @@ nng_sub0_msg_adapter(nng_msg *origin, conf_nng_sub_node *snode)
 		}
 	}
 
-	if (matched_remote == NULL) {
-		log_warn("NNG sub0 msg does not exactly match any remote_topic, "
-		         "discard it");
-		return NULL;
-	}
-
 	if (dest_topic == NULL) {
-		log_error("No destination topic configured for NNG sub0 msg");
-		if (dynamic_topic != NULL) {
-			nng_free(dynamic_topic, dynamic_topic_len + 1);
-		}
+		log_debug("Discarding unmatched NNG sub0 message");
 		return NULL;
 	}
-
-	log_debug("nng sub0 msg matched remote_topic %s, mapped to %s",
-	    matched_remote ? matched_remote : "NULL",
-	    dest_topic ? dest_topic : "NULL");
 
 	mqtt_msg = nano_encode_publish_msg(MQTT_PROTOCOL_VERSION_v311, qos,
 	    false, false, payload_data, payload_len, NULL, dest_topic, NULL);
@@ -2392,6 +2369,12 @@ nng_sub0_msg_adapter(nng_msg *origin, conf_nng_sub_node *snode)
 		nng_free(dynamic_topic, dynamic_topic_len + 1);
 	}
 	return mqtt_msg;
+}
+
+nng_msg *
+nng_sub0_msg_adapter(nng_msg *origin, conf_nng_sub_node *snode)
+{
+	return nng_sub0_msg_adapter_with_default(origin, snode, NULL);
 }
 
 bool

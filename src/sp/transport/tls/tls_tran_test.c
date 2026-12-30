@@ -26,6 +26,7 @@ tls_server_config(void)
 	return (c);
 }
 
+#ifdef NNG_SUPP_TLS_PSK
 static nng_tls_config *
 tls_config_psk(nng_tls_mode mode, const char *name, uint8_t *key, size_t len)
 {
@@ -34,6 +35,7 @@ tls_config_psk(nng_tls_mode mode, const char *name, uint8_t *key, size_t len)
 	NUTS_PASS(nng_tls_config_psk(c, name, key, len));
 	return (c);
 }
+#endif
 
 static nng_tls_config *
 tls_client_config(void)
@@ -115,9 +117,10 @@ test_tls_port_zero_bind(void)
 	NUTS_PASS(nng_listener_get_addr(l, NNG_OPT_LOCADDR, &sa));
 	NUTS_TRUE(sa.s_in.sa_family == NNG_AF_INET);
 	NUTS_TRUE(sa.s_in.sa_port != 0);
-	NUTS_TRUE(sa.s_in.sa_addr = nuts_be32(0x7f000001));
+	NUTS_TRUE(sa.s_in.sa_addr == nuts_be32(0x7f000001));
 	NUTS_PASS(nng_dial(s2, addr, NULL, 0));
 	nng_strfree(addr);
+	NUTS_PASS(nng_listener_close(l));
 	NUTS_CLOSE(s2);
 	NUTS_CLOSE(s1);
 	nng_tls_config_free(c1);
@@ -378,13 +381,22 @@ test_tls_recv_max(void)
 void
 test_tls_psk(void)
 {
-	char            msg[256];
+#ifndef NNG_SUPP_TLS_PSK
+	nng_tls_config *cfg;
+	uint8_t         key[32] = { 0 };
+
+	NUTS_PASS(nng_tls_config_alloc(&cfg, NNG_TLS_MODE_CLIENT));
+	NUTS_FAIL(nng_tls_config_psk(cfg, "identity", key, sizeof(key)),
+	    NNG_ENOTSUP);
+	nng_tls_config_free(cfg);
+#else
+	char            msg[256] = "PSK message";
 	char            buf[256];
 	nng_socket      s0;
 	nng_socket      s1;
 	nng_tls_config *c0, *c1;
 	nng_listener    l;
-	size_t          sz;
+	size_t          sz = sizeof(buf);
 	char           *addr;
 	uint8_t         key[32];
 
@@ -407,11 +419,75 @@ test_tls_psk(void)
 	NUTS_PASS(nng_dial(s1, addr, NULL, 0));
 	NUTS_PASS(nng_send(s1, msg, 95, 0));
 	NUTS_PASS(nng_recv(s0, buf, &sz, 0));
-	NUTS_TRUE(sz == 95);
+	NUTS_TRUE(sz == 95 && memcmp(buf, msg, 95) == 0);
 	NUTS_PASS(nng_close(s0));
 	NUTS_CLOSE(s1);
 	nng_tls_config_free(c0);
 	nng_tls_config_free(c1);
+#endif
+}
+
+// Closing a listener must reap a pipe that finished negotiating while the
+// socket had no accept pending.  After an accept fails with NNG_EPROTO the
+// socket backs off for 100 ms, so a bogus SP header on one connection
+// leaves the next negotiated pipe waiting on the endpoint.
+void
+test_tls_close_waiting_pipe(void)
+{
+	nng_socket         s;
+	nng_tls_config    *sc;
+	nng_tls_config    *cc;
+	nng_stream_dialer *d;
+	nng_aio           *aio;
+	nng_stream        *bad;
+	nng_stream        *good;
+	char              *addr;
+	uint8_t            hdr[8];
+	uint8_t            bogus[8] = { 'X', 'X', 'X', 'X', 'X', 'X', 'X', 'X' };
+	uint8_t            sp[8]    = { 0, 'S', 'P', 0, 0, 0, 0, 0 };
+
+	NUTS_ADDR(addr, "tls+tcp");
+	sc = tls_server_config();
+	cc = tls_client_config();
+	NUTS_OPEN(s);
+	nng_socket_set_ptr(s, NNG_OPT_TLS_CONFIG, sc);
+	NUTS_PASS(nng_listen(s, addr, NULL, 0));
+	NUTS_PASS(nng_stream_dialer_alloc(&d, addr));
+	NUTS_PASS(nng_stream_dialer_set_ptr(d, NNG_OPT_TLS_CONFIG, cc));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	nng_aio_set_timeout(aio, 5000);
+
+	nng_stream_dialer_dial(d, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	bad = nng_aio_get_output(aio, 0);
+
+	nng_stream_dialer_dial(d, aio);
+	nng_aio_wait(aio);
+	NUTS_PASS(nng_aio_result(aio));
+	good = nng_aio_get_output(aio, 0);
+
+	// Both pipes are negotiating and have sent their headers.
+	NUTS_PASS(nuts_stream_wait(nuts_stream_recv_start(bad, hdr, 8)));
+	NUTS_PASS(nuts_stream_wait(nuts_stream_recv_start(good, hdr, 8)));
+
+	// The bogus header fails the pending accept; the transport closes
+	// the connection, and the socket does not accept again for 100 ms.
+	NUTS_PASS(nuts_stream_wait(nuts_stream_send_start(bad, bogus, 8)));
+	NUTS_TRUE(nuts_stream_wait(nuts_stream_recv_start(bad, hdr, 8)) != 0);
+
+	// This negotiation completes with nobody to hand the pipe to.
+	NUTS_PASS(nuts_stream_wait(nuts_stream_send_start(good, sp, 8)));
+	NUTS_SLEEP(20);
+
+	NUTS_CLOSE(s);
+
+	nng_stream_free(good);
+	nng_stream_free(bad);
+	nng_stream_dialer_free(d);
+	nng_aio_free(aio);
+	nng_tls_config_free(cc);
+	nng_tls_config_free(sc);
 }
 
 NUTS_TESTS = {
@@ -427,5 +503,6 @@ NUTS_TESTS = {
 	{ "tls keep alive option", test_tls_keep_alive_option },
 	{ "tls recv max", test_tls_recv_max },
 	{ "tls preshared key", test_tls_psk },
+	{ "tls close waiting pipe", test_tls_close_waiting_pipe },
 	{ NULL, NULL },
 };

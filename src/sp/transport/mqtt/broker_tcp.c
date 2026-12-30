@@ -1,5 +1,5 @@
 //
-// Copyright 2022 NanoMQ Team, Inc. <jaylin@emqx.io>
+// Copyright 202 NanoMQ Team, Inc. <jaylin@emqx.io>
 //
 // This software is supplied under the terms of the MIT License, a
 // copy of which should be located in the distribution where this
@@ -36,7 +36,9 @@ struct tcptran_pipe {
 	size_t          rcvmax; // duplicate with conf->max_packet_size
 	size_t          gotrxhead;
 	size_t          wantrxhead;
-	bool            busy; // protect the completeness of each msg
+	bool            busy;  // protect the completeness of each msg
+	bool            saved; // Indicator of QoS cached, don't duplicate msg
+	bool            refusing; // negoaio is writing a refusal CONNACK
 	uint8_t         txlen[NANO_MIN_PACKET_LEN];
 	uint8_t         rxlen[NNI_NANO_MAX_HEADER_SIZE];
 	uint8_t         pro_ver;
@@ -44,8 +46,7 @@ struct tcptran_pipe {
 	uint8_t        *qos_buf; // msg trunk for qos & V4/V5 conversion
 	nni_aio        *txaio;
 	nni_aio        *rxaio;
-	nni_aio        *rpaio;   // reply DISCONNECT/PING
-	nni_aio        *negoaio; // deal with connect
+	nni_aio        *negoaio; // CONNECT negotiation
 	nni_msg        *rxmsg, *cnmsg;
 	nni_mtx         mtx;
 	conn_param     *tcp_cparam;
@@ -57,8 +58,9 @@ struct tcptran_pipe {
 	nni_atomic_bool closed;
 	nni_reap_node   reap;
 	// MQTT V5
-	uint16_t qrecv_quota;
-	uint32_t qsend_quota;
+	uint16_t   qrecv_quota;
+	uint32_t   qsend_quota;
+	nni_id_map inflight;
 };
 
 struct tcptran_ep {
@@ -87,7 +89,6 @@ struct tcptran_ep {
 static void tcptran_pipe_send_start(tcptran_pipe *);
 static void tcptran_pipe_recv_start(tcptran_pipe *);
 static void nmq_tcptran_pipe_send_cb(void *);
-static void nmq_tcptran_pipe_rp_send_cb(void *arg);
 static void tcptran_pipe_recv_cb(void *);
 static void tcptran_pipe_nego_cb(void *);
 static void tcptran_ep_fini(void *);
@@ -128,21 +129,8 @@ tcptran_pipe_close(void *arg)
 	}
 	nni_atomic_set_bool(&p->closed, true);
 	nni_mtx_lock(&p->mtx);
-	// Freed here
-	struct subinfo *s = NULL;
 	if (p->npipe->subinfol != NULL) {
-		while (!nni_list_empty(p->npipe->subinfol)) {
-			s = nni_list_last(p->npipe->subinfol);
-			if (s->topic != NULL) {
-				nni_list_remove(p->npipe->subinfol, s);
-				nng_free(s->topic, strlen(s->topic) + 1);
-				nng_free(s, sizeof(*s));
-			} else {
-				log_error("Invalid node/topic detected in subinfol !");
-				nni_list_remove(p->npipe->subinfol, s);
-				nng_free(s, sizeof(*s));
-			}
-		}
+		nni_mqtt_subinfo_clear(p->npipe->subinfol);
 		nni_free(p->npipe->subinfol, sizeof(nni_list));
 		p->npipe->subinfol = NULL;
 	}
@@ -150,7 +138,6 @@ tcptran_pipe_close(void *arg)
 
 	nng_stream_close(p->conn);
 	nni_aio_close(p->rxaio);
-	nni_aio_close(p->rpaio);
 	nni_aio_close(p->txaio);
 	nni_aio_close(p->negoaio);
 
@@ -162,7 +149,6 @@ tcptran_pipe_stop(void *arg)
 {
 	tcptran_pipe *p = arg;
 
-	nni_aio_stop(p->rpaio);
 	nni_aio_stop(p->rxaio);
 	nni_aio_stop(p->txaio);
 	nni_aio_stop(p->negoaio);
@@ -172,20 +158,14 @@ tcptran_pipe_stop(void *arg)
 static int
 tcptran_pipe_init(void *arg, nni_pipe *npipe)
 {
-	int           rv;
-	char         *cid;
 	tcptran_pipe *p            = arg;
-	uint32_t      clientid_key = 0;
 
 	nni_pipe_set_conn_param(npipe, p->tcp_cparam);
-	cid = (char *) conn_param_get_clientid(p->tcp_cparam);
-	clientid_key = nanomq_siphash_32(cid, conn_param_get_clientid_len(p->tcp_cparam), NULL);
-	rv = nni_pipe_set_pid(npipe, clientid_key);
-	log_info("change p_id by hashing *** to %d rv %d", clientid_key, rv);
-	log_debug("change p_id by hashing %s to %d rv %d", cid, clientid_key, rv);
+
 	p->npipe    = npipe;
 	p->conn_buf = NULL;
 	p->busy     = false;
+	p->saved    = false;
 
 	p->qos_buf = nng_zalloc(16 + NNI_NANO_MAX_PACKET_SIZE);
 	p->npipe->subinfol = nni_zalloc(sizeof(nni_list));
@@ -193,6 +173,8 @@ tcptran_pipe_init(void *arg, nni_pipe *npipe)
 		return (NNG_ENOMEM);
 	}
 	NNI_LIST_INIT(p->npipe->subinfol, struct subinfo, node);
+	// Unmatched connections have only the transport reference.
+	conn_param_clone(p->tcp_cparam);
 	log_trace(" ************ tcptran_pipe_init [%p] ************ ", p);
 	return (0);
 }
@@ -214,9 +196,12 @@ tcptran_pipe_fini(void *arg)
 		nni_mtx_unlock(&ep->mtx);
 	}
 	nni_mtx_lock(&p->mtx);
+	void *nano_qos_db = NULL;
+	if (p->npipe != NULL) {
+		nano_qos_db = p->npipe->nano_qos_db;
+	}
 	if (p->npipe != NULL && p->conf != NULL &&
-	    !p->conf->sqlite.enable && p->npipe->nano_qos_db != NULL) {
-		void *nano_qos_db = p->npipe->nano_qos_db;
+	    !p->conf->sqlite.enable && nano_qos_db != NULL) {
 		nni_qos_db_remove_all_msg(
 		    false, nano_qos_db, tran_close_unack_msg_cb);
 		nni_qos_db_fini_id_hash(nano_qos_db);
@@ -232,10 +217,10 @@ tcptran_pipe_fini(void *arg)
 	nni_mtx_unlock(&p->mtx);
 
 	nng_stream_free(p->conn);
-	nni_aio_free(p->rpaio);
 	nni_aio_free(p->rxaio);
 	nni_aio_free(p->txaio);
 	nni_aio_free(p->negoaio);
+	nni_id_map_fini(&p->inflight);
 	nni_mtx_fini(&p->mtx);
 	NNI_FREE_STRUCT(p);
 }
@@ -261,8 +246,8 @@ tcptran_pipe_alloc(tcptran_pipe **pipep)
 		return (NNG_ENOMEM);
 	}
 	nni_mtx_init(&p->mtx);
+	nni_id_map_init(&p->inflight, 1, UINT16_MAX, false);
 	if (((rv = nni_aio_alloc(&p->txaio, nmq_tcptran_pipe_send_cb, p)) != 0) ||
-	    ((rv = nni_aio_alloc(&p->rpaio, nmq_tcptran_pipe_rp_send_cb, p)) != 0) ||
 	    ((rv = nni_aio_alloc(&p->rxaio, tcptran_pipe_recv_cb, p)) != 0) ||
 	    ((rv = nni_aio_alloc(&p->negoaio, tcptran_pipe_nego_cb, p)) != 0)) {
 		tcptran_pipe_fini(p);
@@ -312,23 +297,43 @@ tcptran_pipe_nego_cb(void *arg)
 	tcptran_ep   *ep  = p->ep;
 	nni_aio      *aio = p->negoaio;
 	nni_iov       iov;
+	size_t        reply_len     = 0;
 	uint8_t       len_of_varint = 0;
 	uint32_t      len;
-	reason_code   code = SUCCESS;
+	reason_code   code = NNG_MQTT_SUCCESS;
 	int           rv;
+
+	nni_mtx_lock(&ep->mtx);
+	// A refused connection never gets an nni_pipe. Serialize write
+	// submission with listener shutdown, just like the CONNECT reads.
+	if (p->refusing) {
+		size_t sent = nni_aio_count(aio);
+		if (!ep->closed && nni_aio_result(aio) == 0 && sent != 0) {
+			nni_aio_iov_advance(aio, sent);
+			if (nni_aio_iov_count(aio) != 0) {
+				nng_stream_send(p->conn, aio);
+				nni_mtx_unlock(&ep->mtx);
+				return;
+			}
+		}
+		nni_list_remove(&ep->negopipes, p);
+		nni_mtx_unlock(&ep->mtx);
+		tcptran_pipe_reap(p);
+		return;
+	}
 
 	log_trace("start tcptran_pipe_nego_cb max len %ld pipe_addr %p gotrx "
 	          "%d wantrx %d\n",
 	    NANO_CONNECT_PACKET_LEN, p, p->gotrxhead, p->wantrxhead);
-	nni_mtx_lock(&ep->mtx);
 
 	if ((rv = nni_aio_result(aio)) != 0) {
 		log_warn("nego aio error: %s", nng_strerror(rv));
-		if (p->conn_buf != NULL) {
-			nng_free(p->conn_buf, p->wantrxhead);
-			p->conn_buf = NULL;
-		}
 		code = NORMAL_DISCONNECTION;
+		goto error;
+	}
+
+	if (ep->closed) {
+		rv = NNG_ECLOSED;
 		goto error;
 	}
 
@@ -369,13 +374,24 @@ tcptran_pipe_nego_cb(void *arg)
 			code = MALFORMED_PACKET;
 			goto error;
 		}
+		// p->conf is assigned only after CONNECT negotiation succeeds.
+		if (ep->conf != NULL &&
+		    p->wantrxhead > ep->conf->max_packet_size) {
+			rv   = NNG_EMSGSIZE;
+			code = PACKET_TOO_LARGE;
+			goto error;
+		}
 	}
 
 	// we have finished the fixed header
 	if (p->gotrxhead < p->wantrxhead) {
 		iov.iov_len = p->wantrxhead - p->gotrxhead;
 		if (p->conn_buf == NULL) {
-			p->conn_buf = nng_alloc(p->wantrxhead);
+			if ((p->conn_buf = nng_alloc(p->wantrxhead)) == NULL) {
+				rv   = NNG_ENOMEM;
+				code = SERVER_UNAVAILABLE;
+				goto error;
+			}
 			// copy fixed header to conn_buf
 			memcpy(p->conn_buf, p->rxlen, p->gotrxhead);
 		}
@@ -391,15 +407,13 @@ tcptran_pipe_nego_cb(void *arg)
 
 	if (p->gotrxhead >= p->wantrxhead) {
 		if (0 != conn_param_alloc(&p->tcp_cparam)) {
-			rv   = NNG_EPROTO;
+			rv   = NNG_ENOMEM;
 			code = SERVER_UNAVAILABLE;
 			goto error;
 		}
 		if ((rv = conn_handler(p->conn_buf, p->tcp_cparam, p->wantrxhead)) == 0) {
 			nng_free(p->conn_buf, p->wantrxhead);
 			p->conn_buf = NULL;
-			// connection packet handled successfully. clone it for protocol or app layer
-			conn_param_clone(p->tcp_cparam);
 			// Connection is accepted.
 			p->pro_ver = p->tcp_cparam->pro_ver;
 			if (p->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
@@ -415,90 +429,39 @@ tcptran_pipe_nego_cb(void *arg)
 			tcptran_ep_match(ep);
 			nni_mtx_unlock(&ep->mtx);
 			return;
-		} else {
-			log_info("Disconnect Client due to %d parse CONNECT failed", rv);
-			nng_free(p->conn_buf, p->wantrxhead);
-			rv   = NNG_EPROTO;
-			code = MALFORMED_PACKET;
-			if (p->tcp_cparam->pro_ver == 5) {
-				goto close;
-			} else {
-				goto error;
-			}
 		}
+		reply_len = nni_mqtt_connack_refusal(
+		    p->txlen, p->tcp_cparam->pro_ver, rv);
+		code = (reason_code) rv;
+		rv   = NNG_EPROTO;
 	}
 
-	nni_mtx_unlock(&ep->mtx);
-	log_error("connect nego error rv:(%d) %s MQTT reason code %d", rv,
-	    nng_strerror(rv), (uint8_t)code);
-	return;
-
-close:
-	// if a malformated CONNECT packet is received
-	// reply CONNACK here for MQTT V5
-	// otherwise deal with it in protocol layer
-	nng_aio_wait(p->rpaio);
-	p->txlen[0] = CMD_CONNACK;
-	p->txlen[1] = 0x03;
-	p->txlen[2] = 0x00;
-	p->txlen[3] = code;
-	p->txlen[4] = 0x00;
-	iov.iov_len = 5;
-	iov.iov_buf = &p->txlen;
-	// send connack down...
-	nni_aio_set_iov(p->rpaio, 1, &iov);
-	nng_stream_send(p->conn, p->rpaio);
 error:
-	// If the connection is closed, we need to pass back a different
-	// error code.  This is necessary to avoid a problem where the
-	// closed status is confused with the accept file descriptor being closed.
-	if (p->tcp_cparam) {
+	// Also release the packet if allocating conn_param failed.
+	if (p->conn_buf != NULL) {
+		nng_free(p->conn_buf, p->wantrxhead);
+		p->conn_buf = NULL;
+	}
+	if (p->tcp_cparam != NULL) {
 		conn_param_free(p->tcp_cparam);
 		p->tcp_cparam = NULL;
 	}
-	if (rv == NNG_ECLOSED) {
-		rv = NNG_ECONNSHUT;
+	// Only this client failed. Keep the listener accept pending and
+	// let the last negotiation callback reap the pipe.
+	if (reply_len != 0) {
+		p->refusing = true;
+		iov.iov_buf = p->txlen;
+		iov.iov_len = reply_len;
+		nni_aio_set_iov(aio, 1, &iov);
+		nng_stream_send(p->conn, aio);
+	} else {
+		nni_list_remove(&ep->negopipes, p);
 	}
-	nng_stream_close(p->conn);
-
-	nni_list_remove(&ep->negopipes, p);
-	// A negotiation failure belongs to this client pipe. Keep the listener
-	// accept aio pending so one bad or aborted MQTT CONNECT does not report
-	// accept failure for unrelated clients.
 	nni_mtx_unlock(&ep->mtx);
-	tcptran_pipe_reap(p);
-	log_error("connect nego error rv:(%d)", rv);
-	return;
-}
-
-static void
-nmq_tcptran_pipe_rp_send_cb(void *arg)
-{
-	tcptran_pipe *p = arg;
-	nni_aio      *rpaio = p->rpaio;
-	size_t        n;
-	int           rv;
-
-	if ((rv = nni_aio_result(rpaio)) != 0) {
-		log_warn(" send aio error %s", nng_strerror(rv));
-		// pipe is reaped in nego_cb
-		return;
+	log_error("connect nego error rv:(%d) MQTT reason code %d", rv, code);
+	if (reply_len == 0) {
+		tcptran_pipe_reap(p);
 	}
-
-	nni_mtx_lock(&p->mtx);
-	n = nni_aio_count(rpaio);
-	nni_aio_iov_advance(rpaio, n);
-
-	// more bytes to send
-	if (nni_aio_iov_count(rpaio) > 0) {
-		nng_stream_send(p->conn, rpaio);
-		nni_mtx_unlock(&p->mtx);
-		return;
-	}
-
-	p->busy = false;
-	nni_mtx_unlock(&p->mtx);
-	return;
 }
 
 static void
@@ -555,11 +518,12 @@ nmq_tcptran_pipe_send_cb(void *arg)
 
 	if (nni_aio_get_prov_data(txaio) != NULL) {
 		// msgs left behind due to multiple topics matched
+		// Keep the protocol AIO's packet ID for retransmissions.
 		if (p->pro_ver == MQTT_PROTOCOL_VERSION_v311 ||
 		    p->pro_ver == MQTT_PROTOCOL_VERSION_v31)
-			nmq_pipe_send_start_v4(p, msg, txaio);
+			nmq_pipe_send_start_v4(p, msg, aio);
 		else if (p->pro_ver == MQTT_PROTOCOL_VERSION_v5)
-			nmq_pipe_send_start_v5(p, msg, txaio);
+			nmq_pipe_send_start_v5(p, msg, aio);
 		else {
 			log_error("pro_ver of the msg is not 3, 4 or 5.");
 			nni_aio_finish_error(txaio, NNG_EPROTO);
@@ -590,7 +554,6 @@ nmq_tcptran_pipe_send_cb(void *arg)
 		(cmd == CMD_PUBCOMP || cmd == CMD_PUBACK) ? p->qrecv_quota++
 		                                            : p->qrecv_quota;
 	}
-	// nni_pipe_bump_tx(p->npipe, n);
 	nni_mtx_unlock(&p->mtx);
 
 	nni_aio_set_msg(aio, NULL);
@@ -687,12 +650,12 @@ tcptran_pipe_recv_cb(void *arg)
 		log_trace("pipe %p header got: %x %x %x %x %x, %ld!!\n", p,
 		    p->rxlen[0], p->rxlen[1], p->rxlen[2], p->rxlen[3],
 		    p->rxlen[4], p->wantrxhead);
-		// Make sure the message payload is not too big.  If it is
-		// the caller will shut down the pipe.
-		if (len > p->conf->max_packet_size) {
+		// Limit the complete MQTT packet, including its fixed header.
+		// The caller will shut down the pipe if it is too big.
+		if (p->wantrxhead > p->conf->max_packet_size) {
 			log_error("Size of packet exceeds limitation: 0x95\n");
-			// rv = NMQ_PACKET_TOO_LARGE;
-			// goto recv_error;
+			rv = NMQ_PACKET_TOO_LARGE;
+			goto recv_error;
 		}
 
 		if ((rv = nni_msg_alloc(&p->rxmsg, (size_t) len)) != 0) {
@@ -720,9 +683,7 @@ tcptran_pipe_recv_cb(void *arg)
 		}
 	}
 
-	// We read a message completely.  Let the user know the good news. use
-	// as application message callback of users
-	nni_aio_list_remove(aio);
+	// Keep the receive request queued until the packet is accepted.
 	msg      = p->rxmsg;
 	type     = p->rxlen[0] & 0xf0;
 	p->rxmsg = NULL;
@@ -814,20 +775,29 @@ tcptran_pipe_recv_cb(void *arg)
 		if (p->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
 			log_debug("free property & reduce send quota");
 			property_free(prop);
-			p->qsend_quota++;
+			if (nni_id_get(&p->inflight, packet_id) != NULL) {
+				nni_id_remove(&p->inflight, packet_id);
+				if (p->qsend_quota < p->tcp_cparam->rx_max) {
+					p->qsend_quota++;
+				}
+			}
 		}
 		uint8_t *ptr = nni_msg_body(msg);
 		uint16_t    ackid;
 		NNI_GET16(ptr, ackid);
 		nni_msg *qos_msg;
-		if ((qos_msg = nni_qos_db_get(p->conf->sqlite.enable, p->npipe->nano_qos_db,
-		         p->npipe->p_id, ackid)) != NULL) {
-			nni_qos_db_remove_msg(
-			    p->conf->sqlite.enable, p->npipe->nano_qos_db, qos_msg);
-			nni_qos_db_remove(
-			    p->conf->sqlite.enable, p->npipe->nano_qos_db, p->npipe->p_id, ackid);
+		if ((qos_msg = nni_qos_db_get(p->conf->sqlite.enable,
+		         p->npipe->nano_qos_db, p->npipe->p_id, ackid)) != NULL) {
+			nni_qos_db_remove_delivery(p->conf->sqlite.enable,
+			    p->npipe->nano_qos_db, p->npipe->p_id, ackid, qos_msg);
 		} else {
-			log_warn("ACK failed! qos msg %d not found!", ackid);
+			// false warning if there are multiple topic matches of 1 msg
+			log_info("ACK failed! qos msg %d not found!", ackid);
+			// skip ACK msg to avoid of msg duplicate at batch resend mode
+			nni_msg_free(msg);
+			tcptran_pipe_recv_start(p);
+			nni_mtx_unlock(&p->mtx);
+			return;
 		}
 
 	} else if (type == CMD_UNSUBSCRIBE) {
@@ -868,19 +838,15 @@ tcptran_pipe_recv_cb(void *arg)
 		ack = false;
 	}
 
+	nni_aio_list_remove(aio);
 	// keep connection & Schedule next receive
 	if (!nni_list_empty(&p->recvq)) {
 		tcptran_pipe_recv_start(p);
 	}
-
 	nni_mtx_unlock(&p->mtx);
 
 	nni_aio_set_msg(aio, msg);
-	if (type == CMD_SUBSCRIBE) {
-		nni_aio_finish(aio, 0, nni_msg_len(msg));
-	} else {
-		nni_aio_finish_sync(aio, 0, nni_msg_len(msg));
-	}
+	nni_aio_finish_sync(aio, 0, nni_msg_len(msg));
 	log_trace("end of tcptran_pipe_recv_cb: synch! %p\n", p);
 	return;
 
@@ -927,10 +893,12 @@ tcptran_pipe_send_cancel(nni_aio *aio, void *arg, int rv)
 }
 
 /**
- * @brief send msg to V4 client
+ * @brief send msg to V4 client while keeping zero-copy feature
+ *        and optimal IOV layout.
  *
  * @param p
  * @param msg
+ * @param aio
  */
 static inline void
 nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
@@ -961,7 +929,8 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 	}
 
 	bool      is_sqlite = p->conf->sqlite.enable;
-	int       qlen = 0, topic_len = 0;
+	int       qlen = 0;
+	uint16_t  topic_len = 0;
 	char     *topic       = nni_msg_get_pub_topic(msg, &topic_len);
 	subinfo  *tinfo = NULL, *info = NULL;
 	nni_list *subinfol = p->npipe->subinfol;
@@ -978,24 +947,17 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 
 		tinfo = NULL;
 
-		char *sub_topic = info->topic;
-		if (sub_topic[0] == '$') {
-			if (0 == strncmp(sub_topic, "$share/", strlen("$share/"))) {
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-			}
-		}
-		// And we never modify msg itself
+		const char *sub_topic = shared_filter_skip(info->topic);
+
 		if (false == topic_filtern(sub_topic, topic, topic_len)) {
 			continue;
 		}
+
 		if (niov > 4) {
-			// donot send too many msgs at a time
 			nni_aio_set_prov_data(txaio, info);
 			break;
 		}
+
 		int       len_offset = 0;
 		uint8_t  *body, *header, qos_pac, property_bytes = 0;
 		uint8_t   var_extra[2], fixheader, tmp[4] = { 0 }, pos = 1;
@@ -1027,9 +989,6 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 				property_len = get_var_integer(
 				    body + 2 + tlen, &property_bytes);
 			}
-			// V5 msg sent to V4 client
-			// caculate property length and delete it
-
 			plength = property_len + property_bytes;
 		} else if (nni_msg_cmd_type(msg) == CMD_PUBLISH) {
 			if (qos_pac == 0) {
@@ -1045,7 +1004,6 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 					iov[niov].iov_len = nni_msg_len(msg);
 					niov++;
 				}
-				// save time & space for QoS 0 publish
 				continue;
 			}
 		}
@@ -1062,6 +1020,13 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 		// get final qos
 		qos = qos_pac > qos ? qos : qos_pac;
 
+		// DUP belongs to this delivery, not the incoming PUBLISH.
+		// A nonzero provider packet ID marks a broker retransmission.
+		fixheader &= ~0x08;
+		if (qos > 0 && nni_aio_get_prov_data(aio) != NULL) {
+			fixheader |= 0x08;
+		}
+
 		// alter qos according to sub qos
 		if (qos_pac > qos) {
 			if (qos == 1) {
@@ -1074,71 +1039,64 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 				len_offset = len_offset - 2;
 			}
 		}
-		// copy remaining length
+
 		rlen = put_var_integer(
 		    tmp, get_var_integer(header, &pos) + len_offset - plength);
 		*(p->qos_buf + qlen) = fixheader;
-		// rlen : max 4 bytes
 		memcpy(p->qos_buf + 1 + qlen, tmp, rlen);
-
-		// 1st part of variable header: topic
-		len_offset = 0; // now use it to indicates the pid length
-		// packet id
-		if (qos > 0) {
-			// set pid
-			len_offset = 2;
-			nni_msg *old;
-			// to differ resend msg
-			pid = (uint16_t) (size_t) nni_aio_get_prov_data(aio);
-			if (pid == 0) {
-				// first time send this msg
-				pid = nni_pipe_inc_packetid(pipe);
-				// store msg for qos retrying
-				nni_msg_clone(msg);
-				if ((old = nni_qos_db_get(is_sqlite,
-				         pipe->nano_qos_db, pipe->p_id, pid)) != NULL) {
-					// TODO packetid already exists.
-					// do we need to replace old with new
-					// one ? print warning to users
-					log_error("packet id %ld duplicates in "
-					          "nano_qos_db", pid);
-
-					nni_qos_db_remove_msg(
-					    is_sqlite, pipe->nano_qos_db, old);
-				}
-				old = msg;
-				nni_qos_db_set(is_sqlite, pipe->nano_qos_db,
-				    pipe->p_id, pid, old);
-				log_debug("QoS msg of %ld cached %ld",pipe->p_id, pid);
-				nni_qos_db_remove_oldest(is_sqlite,
-				    pipe->nano_qos_db,
-				    p->conf->sqlite.disk_cache_size);
-			}
-			NNI_PUT16(var_extra, pid);
-		} else if (qos_pac > 0) {
-			len_offset += 2;
-		}
-		// fixed header
 		iov[niov].iov_buf = p->qos_buf + qlen;
 		iov[niov].iov_len = 1 + rlen;
 		niov++;
-		qlen += rlen + 1;
-		// topic + tlen
+		qlen += 1 + rlen;
+
+		// IOV 1: original Topic  [Topic Length 2B + Topic String]
 		iov[niov].iov_buf = body;
 		iov[niov].iov_len = 2 + tlen;
 		niov++;
+
 		// packet id if any
+		len_offset = 0; // now use it to indicates the pid length
 		if (qos > 0) {
-			// copy packet id
-			memcpy(p->qos_buf + 5 + qlen, var_extra, 2);
-			iov[niov].iov_buf = p->qos_buf + 5 + qlen;
+			len_offset = 2;
+			nni_msg *old;
+			pid = (uint16_t) (size_t) nni_aio_get_prov_data(aio);
+			if (pid == 0) {
+				pid = nni_pipe_inc_packetid(pipe);
+				if (!p->saved) {
+					nni_msg_clone(msg);
+					if ((old = nni_qos_db_get(is_sqlite,
+							pipe->nano_qos_db, pipe->p_id, pid)) != NULL) {
+						log_error("packet id duplicates in "
+								"nano_qos_db");
+
+						nni_qos_db_remove_msg(
+							is_sqlite, pipe->nano_qos_db, old);
+					}
+					old = msg;
+					nni_qos_db_set(is_sqlite, pipe->nano_qos_db,
+						pipe->p_id, pid, old);
+					nni_qos_db_remove_oldest(is_sqlite,
+						pipe->nano_qos_db,
+						p->conf->sqlite.disk_cache_size);
+					// only cache QoS msg by once not matched topics
+					p->saved = true;
+				}
+			}
+			NNI_PUT16(var_extra, pid);
+
+			// IOV 2: Packet ID
+			memcpy(p->qos_buf + qlen, var_extra, 2);
+			iov[niov].iov_buf = p->qos_buf + qlen;
 			iov[niov].iov_len = 2;
 			niov++;
 			qlen += 2;
+		} else if (qos_pac > 0) {
+			len_offset += 2;
 		}
-		// payload
-		if (mlen > 0) {
-			// determine if it needs to skip packet id field
+
+		// === 5. Payload ===
+		if (mlen > 2 + tlen + len_offset + plength) {
+			// IOV 3: Payload
 			iov[niov].iov_buf =
 			    body + 2 + tlen + len_offset + plength;
 			iov[niov].iov_len =
@@ -1146,9 +1104,9 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 			niov++;
 		}
 	}
+
 send:
 	if (niov == 0) {
-		// V4 shall not has such condition
 		log_error("niov 0 detected! Report it to NanoMQ official!");
 		nni_aio_set_prov_data(txaio, NULL);
 		nni_aio_begin(txaio);
@@ -1161,9 +1119,29 @@ send:
 	return;
 }
 
+static inline void
+tcptran_qos_save_once(tcptran_pipe *p, nni_pipe *pipe, uint16_t pid,
+    nni_msg *msg, bool is_sqlite)
+{
+	if (p->saved) {
+		return;
+	}
+	nni_msg *old;
+	nni_msg_clone(msg);
+	if ((old = nni_qos_db_get(is_sqlite, pipe->nano_qos_db,
+	         pipe->p_id, pid)) != NULL) {
+		log_error("packet id duplicates in nano_qos_db");
+		nni_qos_db_remove_msg(is_sqlite, pipe->nano_qos_db, old);
+	}
+	nni_qos_db_set(is_sqlite, pipe->nano_qos_db, pipe->p_id, pid, msg);
+	nni_qos_db_remove_oldest(is_sqlite, pipe->nano_qos_db,
+	    p->conf->sqlite.disk_cache_size);
+	p->saved = true;
+}
+
 /**
- * @brief we consider memory saving is prior to performance due
- * 	  to the requirement of our boss. so we use fragmented iov.
+ * @brief send msg to V5 client while keeping zero-copy feature
+ *        and optimal IOV layout.
  *
  * @param p
  * @param msg
@@ -1195,14 +1173,12 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 		goto send;
 	}
 
-	// never modify the original msg
-
 	uint8_t      *body, *header, qos_pac, prop_bytes = 0;
 	target_prover target_prover = 0;
 	int           len_offset = 0, sub_id = 0, qos = 0;
-	uint16_t      pid;
-	uint32_t tprop_bytes, id_bytes = 0, property_len = 0;
-	size_t   tlen, rlen, mlen, hlen, qlength, plength;
+	uint16_t      pid = 0;
+	uint32_t      tprop_bytes, id_bytes = 0, property_len = 0;
+	size_t        tlen, rlen, mlen, hlen, qlength, plength;
 
 	bool is_sqlite = p->conf->sqlite.enable;
 
@@ -1217,22 +1193,21 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 	qos_pac = nni_msg_get_pub_qos(msg);
 
 	NNI_GET16(body, tlen);
+
 	if (qos_pac == 0) {
-		// simply set DUP flag to 0 & correct error from client
 		*header &= ~(1 << 3);
 	}
-	// check max packet size for this client/msg
+
 	uint32_t total_len = mlen + hlen;
 	if (total_len > p->tcp_cparam->max_packet_size) {
-		// drop msg and finish aio
-		// pretend it has been sent
 		log_warn("msg dropped due to exceed max packet size %ld %ld!",
-				total_len, p->tcp_cparam->max_packet_size);
+		    total_len, p->tcp_cparam->max_packet_size);
 		nni_aio_begin(txaio);
 		nni_aio_set_iov(txaio, 0, NULL);
 		nni_aio_finish(txaio, 0, 0);
 		return;
 	}
+
 	if (nni_msg_cmd_type(msg) == CMD_PUBLISH_V5) {
 		if (qos_pac > 0) {
 			property_len =
@@ -1244,11 +1219,11 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 		target_prover = MQTTV5;
 		tprop_bytes   = prop_bytes;
 	}
-	// subid
+
 	subinfo *info, *tinfo;
 	tinfo = nni_aio_get_prov_data(txaio);
-
 	nni_aio_set_prov_data(txaio, NULL);
+
 	NNI_LIST_FOREACH (p->npipe->subinfol, info) {
 		if (tinfo != NULL && info != tinfo) {
 			continue;
@@ -1257,24 +1232,20 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 		    p->npipe->p_id == nni_msg_get_pipe(msg)) {
 			continue;
 		}
-		tinfo           = NULL;
-		len_offset      = 0;
-		char *sub_topic = info->topic;
-		if (sub_topic[0] == '$') {
-			if (0 ==
-			    strncmp(sub_topic, "$share/", strlen("$share/"))) {
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-			}
-		}
-		if (topic_filtern(sub_topic, (char *) (body + 2), tlen)) {
-			if (niov >= 8) {
-				// nng aio only allow 2 msgs at a time
+		tinfo      = NULL;
+		len_offset = 0;
+
+		const char *sub_topic = shared_filter_skip(info->topic);
+
+		// === 2. compare with valid topic str ===
+		if (topic_filtern(sub_topic, (char *) body + 2, tlen)) {
+
+			// limit to 4 niov and below, leave the rest for next send aio
+			if (niov > 4) {
 				nni_aio_set_prov_data(txaio, info);
 				break;
 			}
+
 			uint8_t  pos = 1, var_extra[2], fixheader, tmp[4] = { 0 };
 			uint8_t  proplen[4] = { 0 }, var_subid[5] = { 0 };
 			sub_id       = info->subid;
@@ -1282,7 +1253,6 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 
 			fixheader = *header;
 			if (nni_msg_cmd_type(msg) == CMD_PUBLISH) {
-				// V4 to V5 add 0 property length
 				target_prover = MQTTV4_V5;
 				prop_bytes    = 1;
 				tprop_bytes   = 1;
@@ -1300,75 +1270,86 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 				len_offset +=
 				    (tprop_bytes - prop_bytes + 1 + id_bytes);
 			}
-			// get final qos
+
 			qos = qos_pac > qos ? qos : qos_pac;
 
-			// alter qos according to sub qos
+			uint16_t retry_pid = (uint16_t) (size_t) nni_aio_get_prov_data(aio);
+			bool     in_flight =
+			    (qos > 0 && retry_pid != 0 &&
+			        nni_id_get(&p->inflight, retry_pid) != NULL);
+
+			// DUP belongs to this delivery, not the incoming PUBLISH.
+			// A nonzero provider packet ID marks a broker retransmission.
+			fixheader &= ~0x08;
+			if (qos > 0 && retry_pid != 0) {
+				fixheader |= 0x08;
+			}
+
 			if (qos_pac > qos) {
 				if (qos == 1) {
-					// set qos to 1
 					fixheader = fixheader & 0xF9;
 					fixheader = fixheader | 0x02;
 				} else {
-					// set qos to 0
 					fixheader  = fixheader & 0xF9;
 					len_offset = len_offset - 2;
 				}
 			}
-			// fixed header + remaining length
+			// MQTT 5.0 §4.9: retries of in-flight packet IDs must not
+			// consume quota; when quota is exhausted on initial send,
+			// persist the QoS 1/2 message for deferred delivery.
+			if (qos > 0) {
+				pid = retry_pid;
+				if (!in_flight) {
+					if (p->qsend_quota == 0) {
+						if (pid == 0 && !p->saved) {
+							pid = nni_pipe_inc_packetid(pipe);
+							tcptran_qos_save_once(p, pipe, pid, msg, is_sqlite);
+						}
+						continue;
+					}
+					if (pid == 0) {
+						pid = nni_pipe_inc_packetid(pipe);
+					}
+					if (nni_id_set(&p->inflight, pid,
+					        (void *) (uintptr_t) 1) == 0) {
+						p->qsend_quota--;
+					}
+				}
+			}
+			// === 3. Remaining Length ===
 			pos  = 1;
 			rlen = put_var_integer(
 			    tmp, get_var_integer(header, &pos) + len_offset);
-			// or just copy to qosbuf directly?
+
 			*(p->qos_buf + qlength) = fixheader;
 			memcpy(p->qos_buf + qlength + 1, tmp, rlen);
+
+			// === 4. Fixed Header & Topic Length merge as one IOV ===
 			iov[niov].iov_buf = p->qos_buf + qlength;
-			iov[niov].iov_len = rlen + 1;
+			iov[niov].iov_len = 1 + rlen;
 			niov++;
-			qlength += rlen + 1;
-			// 1st part of variable header: topic + topic len
+			qlength += 1 + rlen;
+
+			// IOV 1: original Topic [Topic Length 2B + Topic String]
 			iov[niov].iov_buf = body;
 			iov[niov].iov_len = tlen + 2;
 			niov++;
-			// len to indicate the offset in packet
+
 			len_offset = 0;
 			plength    = 0;
 			if (qos > 0) {
-				// set pid
 				len_offset = 2;
-				nni_msg *old;
-				// packetid in aio to differ resend msg
-				pid = (uint16_t) (size_t) nni_aio_get_prov_data(aio);
-				if (pid == 0) {
-					// first time send this msg
-					pid = nni_pipe_inc_packetid(pipe);
-					// store msg for qos retry
-					nni_msg_clone(msg);
-					if ((old = nni_qos_db_get(is_sqlite, pipe->nano_qos_db,
-											  pipe->p_id, pid)) != NULL) {
-						// TODO packetid already exists. do we need to
-						// replace old with new one ? print warning to users
-						log_error("packet id duplicates in nano_qos_db");
-						nni_qos_db_remove_msg(
-						    is_sqlite, pipe->nano_qos_db, old);
-					}
-					old = msg;
-					nni_qos_db_set(is_sqlite,
-					    pipe->nano_qos_db, pipe->p_id, pid, old);
-					nni_qos_db_remove_oldest(is_sqlite,
-					    pipe->nano_qos_db,
-					    p->conf->sqlite.disk_cache_size);
+				if (retry_pid == 0) {
+					tcptran_qos_save_once(p, pipe, pid, msg, is_sqlite);
 				}
 				NNI_PUT16(var_extra, pid);
-				// copy packet id
 				memcpy(p->qos_buf + qlength, var_extra, 2);
 				qlength += 2;
 				plength += 2;
 			} else if (qos_pac > 0) {
-				// ignore the packet id of original packet
 				len_offset += 2;
 			}
-			// prop len + sub id if any
+
 			if (sub_id != 0) {
 				memcpy(p->qos_buf + qlength, proplen,
 				    tprop_bytes);
@@ -1381,41 +1362,31 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 				if (target_prover == MQTTV5)
 					len_offset += prop_bytes;
 			} else {
-				// need to add 0 len for V4 msg
 				if (target_prover == MQTTV4_V5) {
-					// add proplen even 0
 					memcpy(p->qos_buf + qlength, proplen,
 					    tprop_bytes);
 					qlength += tprop_bytes;
 					plength += tprop_bytes;
 				}
 			}
-			// 2nd part of variable header: pid +
-			// proplen+0x0B+subid
-			iov[niov].iov_buf = p->qos_buf + qlength - plength;
-			iov[niov].iov_len = plength;
-			niov++;
-			// prop + body
-			iov[niov].iov_buf = body + 2 + tlen + len_offset;
-			iov[niov].iov_len = mlen - 2 - len_offset - tlen;
-			niov++;
+
+			// IOV 2: Packet ID + Properties
+			if (plength > 0) {
+				iov[niov].iov_buf = p->qos_buf + qlength - plength;
+				iov[niov].iov_len = plength;
+				niov++;
+			}
+
+			// IOV 3: original Property restpart + Payload
+			size_t payload_len = mlen - 2 - len_offset - tlen;
+			if (payload_len > 0) {
+				iov[niov].iov_buf = body + 2 + tlen + len_offset;
+				iov[niov].iov_len = payload_len;
+				niov++;
+			}
 		}
 	}
 
-	// MQTT V5 flow control
-	if (qos > 0) {
-		if (p->qsend_quota > 0) {
-			p->qsend_quota--;
-		} else {
-			// what should broker does when exceed
-			// max quota? msg lost, make it look like a
-			// normal send. qos msg will be resend afterwards
-			nni_aio_begin(txaio);
-			nni_aio_set_iov(txaio, 0, NULL);
-			nni_aio_finish(txaio, 0, 0);
-			return;
-		}
-	}
 send:
 	if (niov == 0) {
 		nni_aio_set_prov_data(txaio, NULL);
@@ -1427,7 +1398,6 @@ send:
 		nng_stream_send(p->conn, txaio);
 	}
 	return;
-
 }
 
 /**
@@ -1467,6 +1437,8 @@ tcptran_pipe_send_start(tcptran_pipe *p)
 		return;
 	}
 
+	// clear cached flag for each new sending action
+	p->saved = false;
 	if (p->pro_ver == MQTT_PROTOCOL_VERSION_v311 ||
 	    p->pro_ver == MQTT_PROTOCOL_VERSION_v31) {
 		nmq_pipe_send_start_v4(p, msg, aio);
@@ -1505,7 +1477,7 @@ tcptran_pipe_send(void *arg, nni_aio *aio)
 		return;
 	}
 	if (nni_atomic_get_bool(&p->npipe->cache)) {
-		int        tlen_pac = 0;
+		uint16_t   tlen_pac = 0;
 		uint8_t    qos_pac = 0, qos = 0;
 		uint16_t   packetid;
 		char      *pld_pac  = NULL;
@@ -1516,7 +1488,7 @@ tcptran_pipe_send(void *arg, nni_aio *aio)
 		}
 		subinfo *info = NULL;
 
-		if (p->npipe->subinfol != NULL) {
+		if (p->npipe->subinfol != NULL && pld_pac != NULL) {
 			NNI_LIST_FOREACH(p->npipe->subinfol, info) {
 				if (!info)
 					continue;
@@ -1559,7 +1531,6 @@ tcptran_pipe_send(void *arg, nni_aio *aio)
 			log_info("Drop msg due to qos == 0");
 			nni_msg_free(msg);
 		}
-		// nni_msg_free(msg);
 		nni_mtx_unlock(&p->mtx);
 		nni_aio_set_msg(aio, NULL);
 		nni_aio_finish(aio, 0, 0);
@@ -1658,36 +1629,26 @@ tcptran_pipe_getopt(
 			// but the invariant should not depend on that)
 			msg = MQTT_DB_GET_MSG_POINTER(msg);
 
-			nni_msg       *rmsg = msg;
-			property      *prop = NULL;
-			property_data *data = NULL;
-
-			// p->ws_param->pro_ver
-			if (p->tcp_cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
-				if (nni_msg_get_proto_data(rmsg) != NULL)
-					prop = nni_mqtt_msg_get_publish_property(rmsg);
-			}
-			if (prop) {
-				data = property_get_value(prop, MESSAGE_EXPIRY_INTERVAL);
-			}
+			// SQLite restores the wire bytes without decoded properties.
+			// Inspect the source PUBLISH, regardless of subscriber version.
+			uint32_t seconds;
 			nni_time ntime = nni_clock();
-			nni_time mtime = nni_msg_get_timestamp(rmsg);
-
-			if (data && ntime > mtime + (nni_time) ((uint64_t) data->p_value.u32 * 1000)) {
+			nni_time mtime = nni_msg_get_timestamp(msg);
+			if (nni_msg_cmd_type(msg) == CMD_PUBLISH_V5 &&
+			    nni_mqtt_msg_read_expiry(msg, &seconds) &&
+			    ntime > mtime + (nni_time) seconds * 1000) {
 				log_info("QoS msg id %u of pipe %u expired!",
 				    pid, p->npipe->p_id);
-				nni_qos_db_remove_msg(
-				    is_sqlite, p->npipe->nano_qos_db, rmsg);
-				nni_qos_db_remove(is_sqlite,
-				    p->npipe->nano_qos_db, p->npipe->p_id, pid);
-				// sqlite get_one returns a solely-owned deserialized
-				// msg; free it on the expired path like the sibling
-				// branch below does, otherwise it leaks
-				if (is_sqlite) {
-					nni_msg_free(rmsg);
+				nni_qos_db_remove_delivery(is_sqlite,
+				    p->npipe->nano_qos_db, p->npipe->p_id, pid, msg);
+				if (p->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
+				    nni_id_get(&p->inflight, pid) != NULL) {
+					nni_id_remove(&p->inflight, pid);
+					if (p->qsend_quota < p->tcp_cparam->rx_max) {
+						p->qsend_quota++;
+					}
 				}
 				continue;
-
 			} else if ((ntime - mtime) >= (long unsigned) qos_duration * 1250) {
 				if (!is_sqlite) {
 					nni_msg_clone(msg);
@@ -1808,10 +1769,13 @@ tcptran_ep_close(void *arg)
 		nng_stream_listener_close(ep->listener);
 	}
 	NNI_LIST_FOREACH (&ep->negopipes, p) {
-		tcptran_pipe_close(p);
+		// The negotiation callback owns cleanup until handoff.
+		nng_stream_close(p->conn);
 	}
-	NNI_LIST_FOREACH (&ep->waitpipes, p) {
-		tcptran_pipe_close(p);
+	// Waiting connections have completed negotiation but have no nni_pipe.
+	while ((p = nni_list_first(&ep->waitpipes)) != NULL) {
+		nni_list_remove(&ep->waitpipes, p);
+		tcptran_pipe_reap(p);
 	}
 	NNI_LIST_FOREACH (&ep->busypipes, p) {
 		tcptran_pipe_close(p);
@@ -1983,13 +1947,15 @@ tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 	tcptran_ep *ep;
 	int         rv;
 	nni_sock   *sock = nni_listener_sock(nlistener);
+	nng_url     stream_url = *url;
 
-	// Check for invalid URL components.
-	if ((strlen(url->u_path) != 0) && (strcmp(url->u_path, "/") != 0)) {
-		return (NNG_EADDRINVAL);
-	}
-	if ((url->u_fragment != NULL) || (url->u_userinfo != NULL) ||
-	    (url->u_query != NULL)) {
+	// Keep the public MQTT URL on the endpoint. Only the byte stream
+	// uses the IPC driver, without an NNG messaging handshake.
+	if (strcmp(url->u_scheme, "nmq-uds") == 0) {
+		stream_url.u_scheme = "ipc";
+	} else if ((url->u_path[0] != '\0' && strcmp(url->u_path, "/") != 0) ||
+	    url->u_fragment != NULL || url->u_userinfo != NULL ||
+	    url->u_query != NULL) {
 		return (NNG_EADDRINVAL);
 	}
 
@@ -1999,7 +1965,8 @@ tcptran_listener_init(void **lp, nng_url *url, nni_listener *nlistener)
 
 	if (((rv = nni_aio_alloc(&ep->connaio, tcptran_accept_cb, ep)) != 0) ||
 	    ((rv = nni_aio_alloc(&ep->timeaio, tcptran_timer_cb, ep)) != 0) ||
-	    ((rv = nng_stream_listener_alloc_url(&ep->listener, url)) != 0)) {
+	    ((rv = nng_stream_listener_alloc_url(&ep->listener, &stream_url)) !=
+	        0)) {
 		tcptran_ep_fini(ep);
 		return (rv);
 	}
@@ -2032,7 +1999,7 @@ tcptran_ep_get_url(void *arg, void *v, size_t *szp, nni_opt_type t)
 	int         rv;
 	int         port = 0;
 
-	if (ep->listener != NULL) {
+	if (ep->listener != NULL && ep->url->u_port != NULL) {
 		(void) nng_stream_listener_get_int(
 		    ep->listener, NNG_OPT_TCP_BOUND_PORT, &port);
 	}
@@ -2148,8 +2115,6 @@ tcptran_ep_accept(void *arg, nni_aio *aio)
 static uint16_t
 tcptran_pipe_peer(void *arg)
 {
-	int           rv = 0;
-	subinfo      *info;
 	nni_pipe     *npipe, *cpipe;
 	tcptran_pipe *p = arg;
 
@@ -2157,39 +2122,11 @@ tcptran_pipe_peer(void *arg)
 	npipe = (nni_pipe *) cpipe->tpipe; // target pipe
 
 	nni_mtx_lock(&p->mtx);
-	if (cpipe->subinfol != NULL && npipe->subinfol != NULL) {
-		NNI_LIST_FOREACH(cpipe->subinfol, info) {
-			if (!info) {
-				log_error("got error topic from subinfol!");
-				break;
-			}
-			char           *topic;
-			struct subinfo *sn = NULL;
-			if ((sn = nng_zalloc(sizeof(struct subinfo))) == NULL) {
-				nni_mtx_unlock(&p->mtx);
-				return (1);
-			}
-			log_debug("info topic : %s %d %d", info->topic, info->qos,
-				strlen(info->topic));
-			if ((topic = nng_zalloc(strlen(info->topic) + 1)) == NULL) {
-				nng_free(sn, sizeof(struct subinfo));
-				nni_mtx_unlock(&p->mtx);
-				return (1);
-			}
-			memcpy(topic, info->topic, strlen(info->topic) + 1);
-			log_debug("copy topic %s %d", topic, strlen(topic));
-			sn->topic           = topic;
-			sn->qos             = info->qos;
-			sn->subid           = info->subid;
-			sn->no_local        = info->no_local;
-			sn->rap             = info->rap;
-			sn->retain_handling = info->retain_handling;
-			NNI_LIST_NODE_INIT(&sn->node);
-			nni_list_append(npipe->subinfol, sn);
-		}
-	} else {
-		rv = 2;
+	if (npipe == NULL || cpipe->subinfol == NULL || npipe->subinfol == NULL) {
+		nni_mtx_unlock(&p->mtx);
+		return NNG_ECLOSED;
 	}
+	nni_mqtt_subinfo_move(&npipe->subinfol, &cpipe->subinfol);
 	// replace nano_qos_db and pid with old one.
 	npipe->packet_id = cpipe->packet_id;
 	npipe->nano_qos_db = cpipe->nano_qos_db;
@@ -2199,7 +2136,7 @@ tcptran_pipe_peer(void *arg)
 	nni_atomic_swap_bool(&cpipe->cache, false);
 	cpipe->nano_qos_db = NULL;
 	nni_mtx_unlock(&p->mtx);
-	return rv;
+	return 0;
 }
 
 static nni_sp_pipe_ops tcptran_pipe_ops = {
@@ -2319,6 +2256,16 @@ static nni_sp_tran tcp6_tran_mqtt = {
 	.tran_fini     = tcptran_fini,
 };
 
+#if defined(NNG_TRANSPORT_IPC) && defined(NNG_PLATFORM_POSIX)
+static nni_sp_tran uds_tran_mqtt = {
+	.tran_scheme   = "nmq-uds",
+	.tran_listener = &tcptran_listener_ops,
+	.tran_pipe     = &tcptran_pipe_ops,
+	.tran_init     = tcptran_init,
+	.tran_fini     = tcptran_fini,
+};
+#endif
+
 #ifndef NNG_ELIDE_DEPRECATED
 int
 nmq_mqtt_tcp_register(void)
@@ -2336,4 +2283,7 @@ nni_nmq_broker_tcp_register(void)
 	nni_sp_tran_register(&tcp__tran_mqtt);
 	nni_sp_tran_register(&tcp4__tran_mqtt);
 	nni_sp_tran_register(&tcp6__tran_mqtt);
+#if defined(NNG_TRANSPORT_IPC) && defined(NNG_PLATFORM_POSIX)
+	nni_sp_tran_register(&uds_tran_mqtt);
+#endif
 }

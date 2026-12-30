@@ -36,7 +36,7 @@ static void    set_db_pragma(sqlite3 *db);
 static void    remove_oldest_msg(
        sqlite3 *db, const char *table_name, const char *col_name, uint64_t limit) NNG_DEPRECATED;
 static void    remove_oldest_client_msg(sqlite3 *db, const char *table_name,
-       const char *col_name, uint64_t limit, const char *config_name);
+       uint64_t limit, const char *config_name);
 static int64_t get_id_by_msg(sqlite3 *db, nni_msg *msg);
 static int64_t insert_msg(sqlite3 *db, nni_msg *msg);
 static int64_t get_id_by_pipe(sqlite3 *db, uint32_t pipe_id);
@@ -109,7 +109,9 @@ create_pipe_client_table(sqlite3 *db)
 	char sql[] = "CREATE TABLE IF NOT EXISTS " table_pipe_client ""
 	             "(id INTEGER PRIMARY KEY  AUTOINCREMENT, "
 	             " pipe_id    INTEGER NOT NULL, "
-	             " client_id  TEXT NOT NULL)";
+	             " client_id  TEXT NOT NULL);"
+	             "CREATE INDEX IF NOT EXISTS idx_pipe_id ON "
+	             table_pipe_client "(pipe_id)";
 	return sqlite3_exec(db, sql, 0, 0, 0);
 }
 
@@ -123,7 +125,11 @@ create_main_table(sqlite3 *db)
 	             " qos  TINYINT NOT NULL , "
 	             " m_id INTEGER NOT NULL , "
 	             " ts DATETIME DEFAULT CURRENT_TIMESTAMP "
-	             " )";
+	             " );"
+	             "CREATE INDEX IF NOT EXISTS idx_main_pipe_packet ON "
+	             table_main "(p_id, packet_id);"
+	             "CREATE INDEX IF NOT EXISTS idx_main_message ON "
+	             table_main "(m_id)";
 
 	return sqlite3_exec(db, sql, 0, 0, 0);
 }
@@ -678,13 +684,36 @@ nni_mqtt_qos_db_get_one(sqlite3 *db, uint32_t pipe_id, uint16_t *packet_id)
 	return msg;
 }
 
+int
+nni_mqtt_qos_db_foreach_id(
+    sqlite3 *db, uint32_t pipe_id, nni_qos_db_id_cb cb, void *arg)
+{
+	const char sql[] = "SELECT packet_id FROM " table_main
+	    " WHERE p_id = (SELECT id FROM " table_pipe_client
+	    " WHERE pipe_id = ?) AND m_id > 0 ORDER BY id";
+	sqlite3_stmt *stmt;
+	int           rc, rv = 0;
+
+	if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+		return NNG_EINTERNAL;
+	}
+	sqlite3_bind_int64(stmt, 1, pipe_id);
+	while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+		if ((rv = cb(arg, (uint16_t) sqlite3_column_int(stmt, 0))) != 0) {
+			break;
+		}
+	}
+	sqlite3_finalize(stmt);
+	return rv != 0 || rc == SQLITE_DONE ? rv : NNG_EINTERNAL;
+}
+
 void
 nni_mqtt_qos_db_remove(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id)
 {
 	sqlite3_stmt *stmt;
-	char *sql = "DELETE FROM " table_main " AS main WHERE main.p_id = "
-	            "(SELECT pipe.id FROM " table_pipe_client ""
-	            " AS pipe where  pipe.pipe_id = ? AND packet_id = ?)";
+	char *sql = "DELETE FROM " table_main " WHERE p_id = "
+	            "(SELECT id FROM " table_pipe_client " WHERE pipe_id = ?)"
+	            " AND packet_id = ?";
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -875,7 +904,7 @@ nni_mqtt_qos_db_find_retain(sqlite3 *db, const char *topic_pattern)
 			nni_mqtt_msg_decode(msg);
 		}
 		if (is_msg_expired(msg)) {
-			uint32_t tlen = 0;
+			uint16_t tlen = 0;
             const char *real_topic = nni_msg_get_pub_topic(msg, &tlen);
             if (real_topic != NULL && tlen > 0) {
                 cvector_push_back(expired_topics, nng_strndup(real_topic, tlen));
@@ -895,7 +924,7 @@ nni_mqtt_qos_db_find_retain(sqlite3 *db, const char *topic_pattern)
         nng_strfree(expired_topics[i]);
     }
     cvector_free(expired_topics);
-	
+
 	nng_strfree(topic_str);
 
 	return msg_vec;
@@ -1049,19 +1078,29 @@ nni_mqtt_qos_db_reset_client_msg_pipe_id(sqlite3 *db, const char *config_name)
 }
 
 static void
-remove_oldest_client_msg(sqlite3 *db, const char *table_name,
-    const char *col_name, uint64_t limit, const char *config_name)
+remove_oldest_client_msg(
+    sqlite3 *db, const char *table_name, uint64_t limit, const char *config_name)
 {
 	sqlite3_stmt *stmt;
-	char          sql[256] = { 0 };
+	char          sql[512] = { 0 };
 
-	snprintf(sql, 256,
-	    "DELETE FROM %s WHERE %s NOT IN ( SELECT %s FROM %s WHERE info_id "
-	    "= (SELECT id "
-	    "FROM " table_client_info
-	    " WHERE config_name = ? LIMIT 1) ORDER BY"
-	    " %s DESC LIMIT ?)",
-	    table_name, col_name, col_name, table_name, col_name);
+	// 0 means "no cap": the shipped configs document it as
+	// "( 0 means ineffective )". Without this, LIMIT 0 makes the subquery
+	// empty and NOT IN () deletes the whole table.
+	if (limit == 0) {
+		return;
+	}
+
+	// Both the outer DELETE and the subquery must be scoped to this bridge;
+	// filtering only the subquery let one bridge's flush delete another
+	// bridge's cached rows (#2445). Order by id: it is unique and grows with
+	// insertion order, unlike the one-second ts.
+	snprintf(sql, sizeof(sql),
+	    "DELETE FROM %s WHERE info_id = (SELECT id FROM " table_client_info
+	    " WHERE config_name = ?1 LIMIT 1) AND id NOT IN (SELECT id FROM %s"
+	    " WHERE info_id = (SELECT id FROM " table_client_info
+	    " WHERE config_name = ?1 LIMIT 1) ORDER BY id DESC LIMIT ?2)",
+	    table_name, table_name);
 
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
@@ -1080,7 +1119,7 @@ nni_mqtt_qos_db_remove_oldest_client_msg(
     sqlite3 *db, uint64_t limit, const char *config_name)
 {
 	remove_oldest_client_msg(
-	    db, table_client_msg, "ts", limit, config_name);
+	    db, table_client_msg, limit, config_name);
 }
 
 nni_msg *
@@ -1175,6 +1214,11 @@ nni_mqtt_qos_db_set_client_offline_msg_batch(
 	for (size_t i = 0; i < lmq_len; i++) {
 		nni_msg *msg;
 		if (nni_lmq_get(lmq, &msg) == 0) {
+			// Raw transport ACKs belong to the closing pipe only.
+			if (nni_msg_get_proto_data(msg) == NULL) {
+				nni_msg_free(msg);
+				continue;
+			}
 			size_t   len  = 0;
 			uint8_t *blob = nni_mqtt_msg_serialize(msg, &len, proto_ver);
 			if (!blob) {
@@ -1261,7 +1305,7 @@ nni_mqtt_qos_db_remove_oldest_client_offline_msg(
     sqlite3 *db, uint64_t limit, const char *config_name)
 {
 	remove_oldest_client_msg(
-	    db, table_client_offline_msg, "ts", limit, config_name);
+	    db, table_client_offline_msg, limit, config_name);
 }
 
 int
@@ -1395,7 +1439,7 @@ nni_mqtt_msg_serialize(nni_msg *msg, size_t *out_len, uint8_t proto_ver)
 	return bytes;
 
 out:
-	free(bytes);
+	nni_free(bytes, len);
 	return NULL;
 }
 
@@ -1498,7 +1542,7 @@ nni_msg_serialize(nni_msg *msg, size_t *out_len)
 	return bytes;
 
 out:
-	free(bytes);
+	nni_free(bytes, len);
 	return NULL;
 }
 

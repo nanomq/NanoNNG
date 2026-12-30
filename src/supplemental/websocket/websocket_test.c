@@ -14,6 +14,8 @@
 
 #include <nuts.h>
 
+#define WS_OPT_MSGMODE "ws:msgmode"
+
 void
 test_websocket_wildcard(void)
 {
@@ -122,6 +124,24 @@ test_websocket_wildcard(void)
 	nng_stream_dialer_free(d);
 }
 
+// Let the OS reserve the port before constructing the matching dialer.
+// Preselecting a port races other parallel TCP and TLS tests.
+static int
+ws_listen_and_dialer(nng_stream_listener *l, nng_stream_dialer **d, const char *path)
+{
+	nng_sockaddr address;
+	char         uri[64];
+	int          rv;
+
+	if ((rv = nng_stream_listener_listen(l)) != 0 ||
+	    (rv = nng_stream_listener_get_addr(l, NNG_OPT_LOCADDR, &address)) != 0) {
+		return rv;
+	}
+	(void) snprintf(uri, sizeof(uri), "ws://127.0.0.1:%u%s",
+	    (unsigned) nuts_be16(address.s_in.sa_port), path);
+	return nng_stream_dialer_alloc(d, uri);
+}
+
 void
 test_websocket_conn_props(void)
 {
@@ -134,21 +154,16 @@ test_websocket_conn_props(void)
 	nng_aio             *laio = NULL;
 	nng_stream          *c1   = NULL;
 	nng_stream          *c2   = NULL;
-	char                 uri[64];
 	bool                 on;
 	char                *str;
-	uint16_t             port = nuts_next_port();
-
-	(void) snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/test", port);
 
 	NUTS_PASS(nng_aio_alloc(&daio, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&laio, NULL, NULL));
 	nng_aio_set_timeout(daio, 5000); // 5 seconds
 	nng_aio_set_timeout(laio, 5000);
 
-	NUTS_PASS(nng_stream_listener_alloc(&l, uri));
-	NUTS_PASS(nng_stream_listener_listen(l));
-	NUTS_PASS(nng_stream_dialer_alloc(&d, uri));
+	NUTS_ASSERT(nng_stream_listener_alloc(&l, "ws://127.0.0.1:0/test") == 0);
+	NUTS_ASSERT(ws_listen_and_dialer(l, &d, "/test") == 0);
 
 	nng_stream_dialer_dial(d, daio);
 	nng_stream_listener_accept(l, laio);
@@ -160,8 +175,8 @@ test_websocket_conn_props(void)
 	NUTS_PASS(nng_aio_result(daio));
 	c1 = nng_aio_get_output(laio, 0);
 	c2 = nng_aio_get_output(daio, 0);
-	NUTS_TRUE(c1 != NULL);
-	NUTS_TRUE(c2 != NULL);
+	NUTS_ASSERT(c1 != NULL);
+	NUTS_ASSERT(c2 != NULL);
 
 	//  Let's compare the peer addresses
 	NUTS_PASS(nng_stream_get_addr(c1, NNG_OPT_LOCADDR, &sa1));
@@ -202,7 +217,7 @@ test_websocket_conn_props(void)
 
 	NUTS_PASS(nng_stream_get_string(
 	    c1, NNG_OPT_WS_REQUEST_HEADER "Sec-WebSocket-Version", &str));
-	NUTS_TRUE(str != NULL);
+	NUTS_ASSERT(str != NULL);
 	NUTS_TRUE(strcmp(str, "13") == 0);
 	nng_strfree(str);
 
@@ -227,14 +242,11 @@ test_websocket_text_mode(void)
 	nng_aio             *aio2 = NULL;
 	nng_stream          *c1   = NULL;
 	nng_stream          *c2   = NULL;
-	char                 uri[64];
 	char                 txb[5];
 	char                 rxb[5];
 	bool                 on;
-	uint16_t             port = nuts_next_port();
 	nng_iov              iov;
 
-	(void) snprintf(uri, sizeof(uri), "ws://127.0.0.1:%d/test", port);
 
 	NUTS_PASS(nng_aio_alloc(&daio, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&laio, NULL, NULL));
@@ -245,12 +257,12 @@ test_websocket_text_mode(void)
 	nng_aio_set_timeout(aio1, 5000);
 	nng_aio_set_timeout(aio2, 5000);
 
-	NUTS_PASS(nng_stream_listener_alloc(&l, uri));
-	NUTS_PASS(nng_stream_dialer_alloc(&d, uri));
-
+	NUTS_ASSERT(nng_stream_listener_alloc(&l, "ws://127.0.0.1:0/test") == 0);
 	on = true;
-	NUTS_PASS(nng_stream_dialer_set_bool(d, NNG_OPT_WS_SEND_TEXT, on));
 	NUTS_PASS(nng_stream_listener_set_bool(l, NNG_OPT_WS_RECV_TEXT, on));
+	NUTS_PASS(nng_stream_listener_set_bool(l, NNG_OPT_WS_SEND_TEXT, false));
+	NUTS_ASSERT(ws_listen_and_dialer(l, &d, "/test") == 0);
+	NUTS_PASS(nng_stream_dialer_set_bool(d, NNG_OPT_WS_SEND_TEXT, on));
 
 	NUTS_PASS(nng_stream_dialer_get_bool(d, NNG_OPT_WS_SEND_TEXT, &on));
 	NUTS_TRUE(on);
@@ -264,13 +276,11 @@ test_websocket_text_mode(void)
 
 	on = false;
 	NUTS_PASS(nng_stream_dialer_set_bool(d, NNG_OPT_WS_RECV_TEXT, on));
-	NUTS_PASS(nng_stream_listener_set_bool(l, NNG_OPT_WS_SEND_TEXT, on));
 	NUTS_PASS(nng_stream_listener_get_bool(l, NNG_OPT_WS_SEND_TEXT, &on));
 	NUTS_TRUE(on == false);
 	NUTS_PASS(nng_stream_dialer_get_bool(d, NNG_OPT_WS_RECV_TEXT, &on));
 	NUTS_TRUE(on == false);
 
-	NUTS_PASS(nng_stream_listener_listen(l));
 	nng_stream_dialer_dial(d, daio);
 	nng_stream_listener_accept(l, laio);
 
@@ -341,6 +351,90 @@ test_websocket_text_mode(void)
 	nng_stream_dialer_free(d);
 }
 
+void
+test_websocket_frame_limit(void)
+{
+	nng_stream_listener *l = NULL;
+	nng_stream_dialer   *d = NULL;
+	nng_stream          *c = NULL;
+	nng_stream          *s = NULL;
+	nng_aio             *daio = NULL;
+	nng_aio             *laio = NULL;
+	nng_aio             *raio = NULL;
+	nng_aio             *saio = NULL;
+	nng_msg             *msg;
+	const size_t         maxframes = 1U << 12;
+
+	NUTS_PASS(nng_aio_alloc(&daio, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&laio, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&raio, NULL, NULL));
+	NUTS_PASS(nng_aio_alloc(&saio, NULL, NULL));
+	nng_aio_set_timeout(daio, 5000);
+	nng_aio_set_timeout(laio, 5000);
+	nng_aio_set_timeout(raio, 5000);
+	nng_aio_set_timeout(saio, 5000);
+
+	NUTS_ASSERT(nng_stream_listener_alloc(&l, "ws://127.0.0.1:0/test") == 0);
+	NUTS_PASS(nng_stream_listener_set_bool(l, WS_OPT_MSGMODE, true));
+	NUTS_PASS(nng_stream_listener_set_size(l, NNG_OPT_WS_SENDMAXFRAME, 1));
+	NUTS_ASSERT(ws_listen_and_dialer(l, &d, "/test") == 0);
+	NUTS_PASS(nng_stream_dialer_set_bool(d, WS_OPT_MSGMODE, true));
+
+	nng_stream_listener_accept(l, laio);
+	nng_stream_dialer_dial(d, daio);
+	nng_aio_wait(laio);
+	nng_aio_wait(daio);
+	NUTS_PASS(nng_aio_result(laio));
+	NUTS_PASS(nng_aio_result(daio));
+	s = nng_aio_get_output(laio, 0);
+	c = nng_aio_get_output(daio, 0);
+
+	// Two messages at the limit must be accepted.  Receiving the first
+	// one verifies that the accounting is reset before receiving the next.
+	for (int i = 0; i < 2; i++) {
+		NUTS_PASS(nng_msg_alloc(&msg, maxframes));
+		memset(nng_msg_body(msg), 'A' + i, maxframes);
+		nng_aio_set_msg(saio, msg);
+		nng_stream_recv(c, raio);
+		nng_stream_send(s, saio);
+		nng_aio_wait(saio);
+		nng_aio_wait(raio);
+		NUTS_PASS(nng_aio_result(saio));
+		NUTS_PASS(nng_aio_result(raio));
+		msg = nng_aio_get_msg(raio);
+		NUTS_TRUE(nng_msg_len(msg) == maxframes);
+		nng_aio_set_msg(raio, NULL);
+		nng_msg_free(msg);
+	}
+
+	// One more fragment than the limit must close the receiver.
+	NUTS_PASS(nng_msg_alloc(&msg, maxframes + 1));
+	memset(nng_msg_body(msg), 'X', maxframes + 1);
+	nng_aio_set_msg(saio, msg);
+	nng_stream_recv(c, raio);
+	nng_stream_send(s, saio);
+	nng_aio_wait(raio);
+	NUTS_FAIL(nng_aio_result(raio), NNG_ECLOSED);
+	nng_aio_wait(saio);
+	NUTS_TRUE((nng_aio_result(saio) == 0) ||
+	    (nng_aio_result(saio) == NNG_ECLOSED));
+	if ((msg = nng_aio_get_msg(saio)) != NULL) {
+		nng_aio_set_msg(saio, NULL);
+		nng_msg_free(msg);
+	}
+
+	nng_stream_close(c);
+	nng_stream_free(c);
+	nng_stream_close(s);
+	nng_stream_free(s);
+	nng_aio_free(saio);
+	nng_aio_free(raio);
+	nng_aio_free(laio);
+	nng_aio_free(daio);
+	nng_stream_listener_free(l);
+	nng_stream_dialer_free(d);
+}
+
 typedef struct recv_state {
 	nng_stream  *c;
 	int          total;
@@ -395,8 +489,6 @@ test_websocket_fragmentation(void)
 	nng_stream_listener *l = NULL;
 	nng_stream_dialer   *d = NULL;
 	nng_stream          *c = NULL;
-	uint16_t             port;
-	char                 url[64];
 	nng_aio             *daio = NULL;
 	nng_aio             *laio = NULL;
 	nng_aio             *caio = NULL;
@@ -429,11 +521,7 @@ test_websocket_fragmentation(void)
 	nni_sha1(send_buf, state.total, sum1);
 	nni_sha1_init(&state.sum);
 
-	port = nuts_next_port();
-	(void) snprintf(url, sizeof(url), "ws://127.0.0.1:%u", port);
-
-	NUTS_PASS(nng_stream_listener_alloc(&l, url));
-	NUTS_PASS(nng_stream_dialer_alloc(&d, url));
+	NUTS_ASSERT(nng_stream_listener_alloc(&l, "ws://127.0.0.1:0") == 0);
 	NUTS_PASS(nng_aio_alloc(&daio, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&laio, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&caio, NULL, NULL));
@@ -441,7 +529,7 @@ test_websocket_fragmentation(void)
 	NUTS_PASS(nng_stream_listener_set_bool(l, NNG_OPT_TCP_NODELAY, true));
 	NUTS_PASS(
 	    nng_stream_listener_set_size(l, NNG_OPT_WS_SENDMAXFRAME, 1000000));
-	NUTS_PASS(nng_stream_listener_listen(l));
+	NUTS_ASSERT(ws_listen_and_dialer(l, &d, "") == 0);
 
 	nng_aio_set_timeout(laio, 2000);
 	nng_aio_set_timeout(daio, 2000);
@@ -516,5 +604,6 @@ NUTS_TESTS = {
 	{ "websocket conn properties", test_websocket_conn_props },
 	{ "websocket fragmentation", test_websocket_fragmentation },
 	{ "websocket text mode", test_websocket_text_mode },
+	{ "websocket frame limit", test_websocket_frame_limit },
 	{ NULL, NULL },
 };

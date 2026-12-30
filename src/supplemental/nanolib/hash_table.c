@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
+
 #define dbhash_check_init(name, h, lock) \
 	if (h == NULL) {                 \
 		h = kh_init(name);       \
@@ -129,10 +130,10 @@ siphash24(const void *src, size_t src_sz, const uint8_t key[16])
  * @param src_sz Length of the string
  * @param key Random seed key, 16 bytes (128 bits)
  * @return uint32_t Collision-resistant secure hash value generated
- *  
- * Cryptographic recommendation: XOR the high and low 32 bits 
- * of the 64-bit result for folding. This maximizes entropy 
- * preservation across both halves while ensuring extremely 
+ *
+ * Cryptographic recommendation: XOR the high and low 32 bits
+ * of the 64-bit result for folding. This maximizes entropy
+ * preservation across both halves while ensuring extremely
  * uniform distribution in the resulting 32-bit hash space.
  */
 uint32_t nanomq_siphash_32(const void *src, size_t src_sz, const uint8_t *key) {
@@ -249,11 +250,11 @@ dbhash_insert_atpair(uint32_t p, uint32_t a, const char *t)
 	return;
 }
 
-const char *
+char *
 dbhash_find_atpair(uint32_t p, uint32_t a)
 {
 	nni_rwlock_rdlock(&alias_lock);
-	const char *t = NULL;
+	char *t = NULL;
 
 	dbhash_atpair_t **vec = find_atpair_vec(p);
 	if (vec) {
@@ -261,8 +262,8 @@ dbhash_find_atpair(uint32_t p, uint32_t a)
 
 		if (true ==
 		    binary_search((void **) vec, 0, &index, &a, alias_cmp)) {
-			if (vec[index]) {
-				t = vec[index]->topic;
+			if (vec[index] && vec[index]->topic) {
+				t = nni_strdup(vec[index]->topic);
 			}
 		}
 	}
@@ -327,9 +328,9 @@ dbhash_destroy_pipe_table(void)
 dbhash_ptpair_t *
 dbhash_ptpair_alloc(uint32_t p, char *t)
 {
-	dbhash_ptpair_t *pt =
-	    (dbhash_ptpair_t *) nni_zalloc(sizeof(dbhash_ptpair_t));
+	dbhash_ptpair_t *pt = NULL;
 
+	pt = nni_zalloc(sizeof(*pt));
 	if (pt == NULL) {
 		return NULL;
 	}
@@ -343,10 +344,10 @@ dbhash_ptpair_free(dbhash_ptpair_t *pt)
 {
 	if (pt) {
 		if (pt->topic) {
-			free(pt->topic);
+			nni_strfree(pt->topic);
 			pt->topic = NULL;
 		}
-		free(pt);
+		nni_free(pt, 0);
 		pt = NULL;
 	}
 	return;
@@ -386,13 +387,19 @@ dbhash_get_ptpair_all(void)
 topic_queue *
 topic_queue_init(char *topic, int topic_len)
 {
-	topic_queue *tq = nni_alloc(sizeof(topic_queue));
+	topic_queue *tq = NULL;
+
+	if (topic == NULL || topic_len < 0) {
+		return NULL;
+	}
+
+	tq = nni_zalloc(sizeof(*tq));
 	if (tq == NULL) {
 		return NULL;
 	}
 	tq->topic = nni_alloc(topic_len + 1);
 	if (tq->topic == NULL) {
-		nni_free(tq, sizeof(topic_queue));
+		nni_free(tq, 0);
 		return NULL;
 	}
 	for(int i = 0; i < topic_len - 1; i++) {
@@ -412,9 +419,9 @@ topic_queue_release(topic_queue *tq)
 		topic_queue *tmp = tq;
 		tq = tq->next;
 		if (tmp->topic != NULL) {
-			nni_free(tmp->topic, strlen(tmp->topic) + 1);
+			nni_strfree(tmp->topic);
 		}
-		nni_free(tmp, sizeof(topic_queue));
+		nni_free(tmp, 0);
 	}
 
 	return;
@@ -428,13 +435,14 @@ init_topic_queue_with_topic_node(topic_node *tn)
 
 	while (tn != NULL) {
 		if (tq == NULL) {
-			tq = nng_alloc(sizeof(topic_queue));
+			tq = nni_zalloc(sizeof(*tq));
 			if (tq == NULL) {
 				log_error("nng_alloc failed");
 				return NULL;
 			}
 			curtq = tq;
-			curtq->topic = nng_strndup(tn->topic.body, tn->topic.len);
+			curtq->topic = nni_strndup(
+			    (const char *) tn->topic.body, tn->topic.len);
 			if (curtq->topic == NULL) {
 				log_error("nng_strdup failed");
 				topic_queue_release(tq);
@@ -442,14 +450,15 @@ init_topic_queue_with_topic_node(topic_node *tn)
 			}
 			curtq->next = NULL;
 		} else {
-			curtq->next = nng_alloc(sizeof(topic_queue));
+			curtq->next = nni_zalloc(sizeof(topic_queue));
 			if (curtq->next == NULL) {
 				log_error("nng_alloc failed");
 				topic_queue_release(tq);
 				return NULL;
 			}
 
-			curtq->next->topic = nng_strndup(tn->topic.body, tn->topic.len);
+			curtq->next->topic = nni_strndup(
+			    (const char *) tn->topic.body, tn->topic.len);
 			if (curtq->next->topic == NULL) {
 				log_error("nng_strdup failed");
 				topic_queue_release(tq);
@@ -470,12 +479,19 @@ dbhash_get_topic_queue_all(size_t *sz)
 	nni_rwlock_wrlock(&pipe_lock);
 	size_t size = kh_size(ph);
 
+	// Snapshot of the table's topic_queue pointers, not copies: free the array with nni_free(res, *sz * sizeof(topic_queue *)).
 	topic_queue **res =
-	    (topic_queue **) malloc(size * sizeof(topic_queue *));
+	    (topic_queue **) nni_alloc(size * sizeof(topic_queue *));
+	topic_queue **out = res;
 
+	if (res == NULL) {
+		nni_rwlock_unlock(&pipe_lock);
+		*sz = 0;
+		return NULL;
+	}
 	for (khint_t k = kh_begin(ph); k != kh_end(ph); ++k) {
 		if (kh_exist(ph, k)) {
-			*res++ = kh_value(ph, k);
+			*out++ = kh_value(ph, k);
 		}
 	}
 	nni_rwlock_unlock(&pipe_lock);
@@ -490,15 +506,15 @@ new_topic_queue(char *val, uint8_t qos)
 	struct topic_queue *tq  = NULL;
 	int                 len = strlen(val);
 
-	tq = (struct topic_queue *) malloc(sizeof(struct topic_queue));
+	tq = nni_zalloc(sizeof(*tq));
 	if (!tq) {
-		fprintf(stderr, "malloc: Out of memory\n");
+		fprintf(stderr, "nni_zalloc: Out of memory\n");
 		fflush(stderr);
 		abort();
 	}
-	tq->topic = (char *) malloc(sizeof(char) * (len + 1));
+	tq->topic = (char *) nni_alloc(sizeof(char) * (len + 1));
 	if (!tq->topic) {
-		fprintf(stderr, "malloc: Out of memory\n");
+		fprintf(stderr, "nni_alloc: Out of memory\n");
 		fflush(stderr);
 		abort();
 	}
@@ -515,13 +531,41 @@ delete_topic_queue(struct topic_queue *tq)
 {
 	if (tq) {
 		if (tq->topic) {
-			free(tq->topic);
+			nni_strfree(tq->topic);
 			tq->topic = NULL;
 		}
-		free(tq);
+		nni_free(tq, 0);
 		tq = NULL;
 	}
 	return;
+}
+
+void
+dbhash_del_topic_if(bool (*predicate)(uint32_t, char *, void *), void *arg)
+{
+	if (ph == NULL || predicate == NULL) {
+		return;
+	}
+	nni_rwlock_wrlock(&pipe_lock);
+	for (khint_t k = kh_begin(ph); k != kh_end(ph); ++k) {
+		if (!kh_exist(ph, k)) {
+			continue;
+		}
+		topic_queue **link = &kh_val(ph, k);
+		while (*link != NULL) {
+			topic_queue *topic = *link;
+			if (predicate(kh_key(ph, k), topic->topic, arg)) {
+				*link = topic->next;
+				delete_topic_queue(topic);
+			} else {
+				link = &topic->next;
+			}
+		}
+		if (kh_val(ph, k) == NULL) {
+			kh_del(pipe_table, ph, k);
+		}
+	}
+	nni_rwlock_unlock(&pipe_lock);
 }
 
 /*
@@ -601,6 +645,7 @@ dbhash_get_first_topic(uint32_t id)
 	if (k != kh_end(ph)) {
 		struct topic_queue *ret = kh_val(ph, k);
 		if (ret && ret->topic) {
+			// Detached copy for the caller; nni_strdup so its nng_strfree() matches.
 			topic = nni_strdup(ret->topic);
 		}
 	}
@@ -649,14 +694,16 @@ dbhash_copy_topic_queue(uint32_t id)
 				continue;
 			}
 
-			struct topic_queue *new_node = nng_zalloc(sizeof(struct topic_queue));
+			// nni_zalloc/nni_strdup: rest_api.c frees this with the nng family (separate heaps on Zephyr).
+			struct topic_queue *new_node = nni_zalloc(
+			    sizeof(struct topic_queue));
 			if (new_node == NULL) {
 				log_error("Mem alloc failed!");
 				break; 
 			}
 
 			new_node->qos = tq->qos;
-			new_node->topic = nng_strdup(tq->topic);
+			new_node->topic = nni_strdup(tq->topic);
 			new_node->next = NULL;
 
 			*tail = new_node;
@@ -892,10 +939,10 @@ delete_cached_topic_one(struct topic_queue *ctq)
 {
 	if (ctq) {
 		if (ctq->topic) {
-			free(ctq->topic);
+			nni_strfree(ctq->topic);
 			ctq->topic = NULL;
 		}
-		free(ctq);
+		nni_free(ctq, 0);
 		ctq = NULL;
 	}
 	return;
@@ -1055,8 +1102,9 @@ dbhash_atpair_alloc(uint32_t alias, const char *topic)
 	if (topic == NULL) {
 		log_error("Topic should not be NULL");
 	}
-	dbhash_atpair_t *atpair =
-	    (dbhash_atpair_t *) nni_zalloc(sizeof(dbhash_atpair_t));
+	dbhash_atpair_t *atpair = NULL;
+
+	atpair = nni_zalloc(sizeof(*atpair));
 	if (atpair == NULL) {
 		log_error("Memory alloc error.");
 		return NULL;
@@ -1072,10 +1120,10 @@ dbhash_atpair_free(dbhash_atpair_t *atpair)
 {
 	if (atpair) {
 		if (atpair->topic) {
-			free(atpair->topic);
+			nni_strfree(atpair->topic);
 			atpair->topic = NULL;
 		}
-		free(atpair);
+		nni_free(atpair, 0);
 		atpair = NULL;
 	}
 }

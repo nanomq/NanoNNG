@@ -253,14 +253,13 @@ nng_sendmsg(nng_socket s, nng_msg *msg, int flags)
 		return (rv);
 	}
 
-	nni_aio_init(&aio, NULL, NULL);
+	nni_aio_init_sendmsg(&aio, msg);
 	if ((flags & NNG_FLAG_NONBLOCK) == NNG_FLAG_NONBLOCK) {
 		nni_aio_set_timeout(&aio, NNG_DURATION_ZERO);
 	} else {
 		nni_aio_set_timeout(&aio, NNG_DURATION_DEFAULT);
 	}
 
-	nng_aio_set_msg(&aio, msg);
 	nni_sock_send(sock, &aio);
 	nni_sock_rele(sock);
 
@@ -338,12 +337,13 @@ nng_sock_replace(nng_socket s, nng_socket d)
 		return (rv);
 	}
 	if ((rv = nni_sock_find(&news, d.id)) != 0) {
+		nni_sock_rele(olds);
 		return (rv);
 	}
-	nni_sock_replace(olds, news);
+	rv = nni_sock_replace(olds, news);
 	nni_sock_rele(olds);
 	nni_sock_rele(news);
-	return (0);
+	return (rv);
 }
 
 int
@@ -475,14 +475,13 @@ nng_ctx_sendmsg(nng_ctx cid, nng_msg *msg, int flags)
 		return (rv);
 	}
 
-	nni_aio_init(&aio, NULL, NULL);
+	nni_aio_init_sendmsg(&aio, msg);
 	if ((flags & NNG_FLAG_NONBLOCK) == NNG_FLAG_NONBLOCK) {
 		nni_aio_set_timeout(&aio, NNG_DURATION_ZERO);
 	} else {
 		nni_aio_set_timeout(&aio, NNG_DURATION_DEFAULT);
 	}
 
-	nng_aio_set_msg(&aio, msg);
 	nni_ctx_send(ctx, &aio);
 	nni_ctx_rele(ctx);
 
@@ -2582,8 +2581,18 @@ conn_param_set_clientid(conn_param *cparam, const char *clientid)
 void
 conn_param_set_username(conn_param *cparam, const char *username)
 {
-	cparam->username.body = nng_strdup(username);
-	cparam->username.len  = strlen(username) + 1;
+	char *copy = username != NULL ? nng_strdup(username) : NULL;
+	if (username != NULL && copy == NULL) {
+		return;
+	}
+	nng_strfree(cparam->username.body);
+	cparam->username.body = copy;
+	cparam->username.len  = copy != NULL ? strlen(copy) + 1 : 0;
+	if (copy != NULL) {
+		cparam->con_flag |= 0x80;
+	} else {
+		cparam->con_flag &= ~0x80;
+	}
 }
 
 void

@@ -1441,13 +1441,14 @@ mqtt_quic_pipe_close(void *arg)
 		return 0;
 	}
 	nni_aio     *user_aio;
-	uint16_t 	 count = 0;
+	bool notified = false;
 	mqtt_quic_ctx *ctx;
 	nni_msg *tmsg = nano_msg_notify(p->cparam, s->disconnect_code, 1, false);
-	nni_msg_set_cmd_type(tmsg, CMD_DISCONNECT_EV);
-	// clone once for pub DISCONNECT_EV
-	conn_param_clone(p->cparam);
-	nni_msg_set_conn_param(tmsg, p->cparam);
+	if (tmsg != NULL) {
+		nni_msg_set_cmd_type(tmsg, CMD_DISCONNECT_EV);
+		conn_param_clone(p->cparam);
+		nni_msg_set_conn_param(tmsg, p->cparam);
+	}
 
 	// emulate disconnect notify msg as a normal publish
 	while ((ctx = nni_list_first(&s->recv_queue)) != NULL) {
@@ -1456,15 +1457,16 @@ mqtt_quic_pipe_close(void *arg)
 		nni_list_remove(&s->recv_queue, ctx);
 		user_aio       = ctx->raio;
 		ctx->raio = NULL;
-		nni_aio_set_msg(user_aio, tmsg);
-		// only return pipe closed error once for notification
-		// sync action to avoid NULL conn param
-		count == 0 ? nni_aio_finish_sync(user_aio, NNG_ECONNSHUT, 0)
-		           : nni_aio_finish_error(user_aio, NNG_ECLOSED);
-		// there should be no msg waiting
-		count++;
+		if (!notified && tmsg != NULL) {
+			notified = true;
+			nni_aio_set_msg(user_aio, tmsg);
+			nni_aio_finish_sync(user_aio, NNG_ECONNSHUT, 0);
+		} else {
+			nni_aio_set_msg(user_aio, NULL);
+			nni_aio_finish_error(user_aio, NNG_ECLOSED);
+		}
 	}
-	if (count == 0) {
+	if (!notified && tmsg != NULL) {
 		log_warn("disconnect msg of bridging is lost due to no ctx "
 		            "on receving");
 		nni_msg_free(tmsg);
@@ -1547,6 +1549,16 @@ mqtt_quic_ctx_send(void *arg, nni_aio *aio)
 		return;
 	}
 	nni_mqtt_packet_type ptype = nni_mqtt_msg_get_packet_type(msg);
+	p = s->pipe;
+	bool offline = p == NULL || nni_atomic_get_bool(&p->closed) || !p->ready;
+	// Reject a disconnected bridge request before assigning a packet ID
+	// or encoding it. The temporary context still owns the message.
+	if (offline && ctx != &s->master && s->bridge_conf != NULL &&
+	    (ptype == NNG_MQTT_SUBSCRIBE || ptype == NNG_MQTT_UNSUBSCRIBE)) {
+		nni_mtx_unlock(&s->mtx);
+		nni_aio_finish_error(aio, NNG_ECLOSED);
+		return;
+	}
 	switch (ptype)
 	{
 	case NNG_MQTT_PUBLISH:
@@ -1583,9 +1595,7 @@ mqtt_quic_ctx_send(void *arg, nni_aio *aio)
 		nni_aio_finish_error(aio, NNG_EPROTO);
 		return;
 	}
-	p = s->pipe;
-	if (p == NULL || nni_atomic_get_bool(&p->closed) || p->ready == false) {
-		// connection is lost or not established yet
+	if (offline) {
 #if defined(NNG_SUPP_SQLITE)
 		if (ptype == NNG_MQTT_PUBLISH) {
 			nni_mqtt_sqlite_option *sqlite =
