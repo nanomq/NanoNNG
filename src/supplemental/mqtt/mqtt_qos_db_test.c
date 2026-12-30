@@ -952,7 +952,85 @@ test_remove_retain_msg(void)
 	nni_mqtt_qos_db_close(db);
 }
 
+static void
+check_delivery_counts(sqlite3 *db, int deliveries, int messages)
+{
+	sqlite3_stmt *stmt;
+	const char sql[] = "SELECT (SELECT count(*) FROM t_main), "
+	    "(SELECT count(*) FROM t_msg)";
+	NUTS_ASSERT(sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK);
+	NUTS_ASSERT(sqlite3_step(stmt) == SQLITE_ROW);
+	TEST_CHECK(sqlite3_column_int(stmt, 0) == deliveries);
+	TEST_CHECK(sqlite3_column_int(stmt, 1) == messages);
+	sqlite3_finalize(stmt);
+}
+
+static void
+test_overlapping_deliveries(void)
+{
+	sqlite3 *db = NULL;
+	nni_msg *msg;
+	uint32_t pipe = UINT32_MAX;
+	uint32_t meta;
+	uint16_t pid = 1;
+
+	remove("test-overlap.db");
+	nni_mqtt_qos_db_init(&db, NULL, "test-overlap.db", true);
+	nni_mqtt_qos_db_set_pipe(db, pipe, "overlap");
+	NUTS_PASS(nni_msg_alloc(&msg, 0));
+	NUTS_PASS(nni_msg_header_append(msg, "\x34\x07", 2));
+	NUTS_PASS(nni_msg_append(msg, "\0\1a\0\1ok", 7));
+	// One payload, two different wire deliveries across PID wrap.
+	// The second has the largest Subscription Identifier, QoS 2 and RAP.
+	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, UINT16_MAX, msg, 1));
+	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, 1, msg, 0xfffffffdU));
+	TEST_CHECK(nni_mqtt_qos_db_store(db, pipe, 1, msg, 1) == NNG_EEXIST);
+	nni_msg_free(msg);
+	check_delivery_counts(db, 2, 1);
+	msg = MQTT_DB_GET_MSG_POINTER(nni_mqtt_qos_db_next(db, pipe, &pid, &meta));
+	NUTS_ASSERT(msg != NULL);
+	TEST_CHECK(pid == 1 && meta == 0xfffffffdU);
+	nni_msg_free(msg);
+	nni_mqtt_qos_db_remove(db, pipe, UINT16_MAX);
+	check_delivery_counts(db, 1, 1);
+	nni_mqtt_qos_db_suspend(db, pipe);
+	nni_mqtt_qos_db_set_pipe(db, --pipe, "overlap");
+	NUTS_PASS(nni_mqtt_qos_db_meta(db, pipe, 1, &meta, false));
+	TEST_CHECK(meta == 0xfffffffeU);
+	msg = MQTT_DB_GET_MSG_POINTER(nni_mqtt_qos_db_get(db, pipe, 1));
+	NUTS_ASSERT(msg != NULL);
+	TEST_CHECK(nni_msg_len(msg) == 7);
+	TEST_CHECK(memcmp(nni_msg_body(msg), "\0\1a\0\1ok", 7) == 0);
+	nni_msg_free(msg);
+	nni_mqtt_qos_db_remove(db, pipe, 1);
+	check_delivery_counts(db, 0, 0);
+
+	// Trimming a full cache cannot consume the only Receive Maximum
+	// slot forever. First drop queued copies, then retain just the
+	// ACK identity if an active payload must also be evicted.
+	NUTS_PASS(nni_msg_alloc(&msg, 0));
+	NUTS_PASS(nni_msg_header_append(msg, "\x32\x07", 2));
+	NUTS_PASS(nni_msg_append(msg, "\0\1a\0\1ok", 7));
+	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, 1, msg, 1));
+	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, 2, msg, 3));
+	nni_mqtt_qos_db_remove_oldest_and_unused(db, 1);
+	check_delivery_counts(db, 1, 1);
+	NUTS_PASS(nni_mqtt_qos_db_meta(db, pipe, 1, &meta, false));
+	NUTS_PASS(nni_mqtt_qos_db_store(db, pipe, 3, msg, 1));
+	nni_msg_free(msg);
+	nni_mqtt_qos_db_remove_oldest_and_unused(db, 1);
+	TEST_CHECK(nni_mqtt_qos_db_get(db, pipe, 1) == NULL);
+	NUTS_PASS(nni_mqtt_qos_db_meta(db, pipe, 1, &meta, false));
+	nni_mqtt_qos_db_suspend(db, pipe);
+	check_delivery_counts(db, 1, 1);
+	nni_mqtt_qos_db_remove(db, pipe, 3);
+	check_delivery_counts(db, 0, 0);
+	nni_mqtt_qos_db_close(db);
+	remove("test-overlap.db");
+}
+
 TEST_LIST = {
+	{ "overlapping_deliveries", test_overlapping_deliveries },
 	{ "db_init", test_db_init },
 	{ "db_pipe_set", test_pipe_set },
 	{ "db_set", test_qos_db_set },

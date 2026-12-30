@@ -172,6 +172,26 @@ nano_nni_lmq_fini(nni_lmq *lmq)
 	nni_free(lmq->lmq_msgs, lmq->lmq_alloc * sizeof(nng_msg *));
 }
 
+// The transport knows whether a cached PID has been sent before. Leave
+// the source PUBLISH untouched because several IDs may share its bytes.
+static void
+nano_pipe_resend(nano_pipe *p, bool pending_only)
+{
+	nmq_req req = { .packet_id = p->rid, .pending_only = pending_only };
+	size_t  sz = sizeof(req);
+
+	if (p->busy || !p->connacked ||
+	    nni_pipe_getopt(p->pipe, NMQ_OPT_MQTT_GET_QOS_RESEND,
+	        &req, &sz, NNI_TYPE_OPAQUE) != 0 || req.msg == NULL) {
+		return;
+	}
+	p->rid  = req.packet_id == UINT16_MAX ? 1 : req.packet_id + 1;
+	p->busy = true;
+	nni_aio_set_prov_data(&p->aio_send, (void *) (uintptr_t) req.packet_id);
+	nni_aio_set_msg(&p->aio_send, req.msg);
+	nni_pipe_send(p->pipe, &p->aio_send);
+}
+
 static void
 nano_pipe_timer_cb(void *arg)
 {
@@ -214,7 +234,7 @@ nano_pipe_timer_cb(void *arg)
 			nano_sock *s = p->broker;
 
 			old = nni_id_get(&s->cached_sessions, p->pipe->p_id);
-			if (old != NULL) {
+			if (old == p) {
 				old->event       = true;
 				nni_atomic_set_bool(&old->pipe->cache, false);
 #ifdef NNG_SUPP_SQLITE
@@ -260,28 +280,7 @@ nano_pipe_timer_cb(void *arg)
 	}
 	p->ka_refresh++;
 
-	if (!p->busy && p->connacked) {
-		nmq_req req;
-		uint16_t       pid = p->rid;
-		req.packet_id  = pid;
-		req.msg = NULL;
-		size_t         sz = sizeof(nmq_req);
-		int rv_opt = nni_pipe_getopt(p->pipe, NMQ_OPT_MQTT_GET_QOS_RESEND,
-		    &req, &sz, NNI_TYPE_OPAQUE);
-		if (rv_opt == 0 && req.msg != NULL) {
-			nni_msg *rmsg = req.msg;
-			uint16_t real_pid  = req.packet_id;
-			p->rid        = real_pid == 0xFFFF ? 1 : real_pid + 1;
-			p->busy       = true;
-			nano_msg_set_dup(rmsg);
-			nni_aio_set_prov_data(
-			    &p->aio_send, (void *) (uintptr_t) real_pid);
-			nni_aio_set_msg(&p->aio_send, rmsg);
-			log_info("resending qos msg id %u to pipe %u",
-				pid, p->id);
-			nni_pipe_send(p->pipe, &p->aio_send);
-		}
-	}
+	nano_pipe_resend(p, false);
 	nni_sleep_aio(qos_duration * 1000, &p->aio_timer);
 	nni_mtx_unlock(&p->lk);
 	return;
@@ -382,7 +381,7 @@ nano_ctx_send(void *arg, nni_aio *aio)
 				nni_msg_clone(msg);
 				nni_qos_db_set(is_sqlite, qos_db,
 				    pipe, tmp_id, msg);
-				tmp_id ++;
+				tmp_id = tmp_id == UINT16_MAX ? 1 : tmp_id + 1;
 				log_info("msg cached for preset session %u", pipe);
 			}
 		}
@@ -814,9 +813,6 @@ auth_verify:
 		nni_id_remove(&s->cached_sessions, p->pipe->p_id);
 		log_info("cleaning session %u from cache", p->pipe->p_id);
 	}
-#ifdef NNG_SUPP_SQLITE
-	nni_qos_db_set_pipe(is_sqlite, p->pipe->nano_qos_db, p->id, clientid);
-#endif
 	// pipe_id is just random value of id_dyn_val with self-increment.
 	nni_id_set(&s->pipes, p->id, p);
 	p->admitted = true;
@@ -828,6 +824,18 @@ auth_verify:
 	void *qos_db = NULL;
 	if (s->conf->ext_qos_db)
 		qos_db = nng_id_get(s->conf->ext_qos_db, p->pipe->p_id);
+#ifdef NNG_SUPP_SQLITE
+	if (is_sqlite) {
+		nni_qos_db_set_pipe(true, p->nano_qos_db, p->id, clientid);
+		// The database can outlive the broker. Only a resumed session
+		// or a configured preset may reuse its old packet identifiers.
+		if (p->conn_param->clean_start && qos_db == NULL) {
+			nni_qos_db_remove_by_pipe(true, p->nano_qos_db, p->id);
+		} else if (old == NULL) {
+			nni_qos_suspend(npipe, true);
+		}
+	}
+#endif
 	// Dont need to manage id_map while enable SQLite.
 	if (qos_db != NULL && !s->conf->sqlite.enable) {
 		// check sqlite compatibility
@@ -892,6 +900,18 @@ close_pipe(nano_pipe *p)
 	// only remove matched pipe, could have been overwritten
 	t = nni_id_get(&s->pipes, nni_pipe_id(p->pipe));
 	if (t == p) {
+#ifdef NNG_SUPP_SQLITE
+		// Cached sessions return before close_pipe. Never clear rows
+		// already handed off to a replacement connection.
+		if (s->conf->sqlite.enable && p->conn_param->clean_start &&
+		    (p->conn_param->pro_ver != MQTT_PROTOCOL_VERSION_v5 ||
+		        p->conn_param->session_expiry_interval == 0) &&
+		    (s->conf->ext_qos_db == NULL ||
+		        nng_id_get(s->conf->ext_qos_db, p->id) == NULL)) {
+			nni_qos_db_remove_by_pipe(true, p->nano_qos_db, p->id);
+			nni_qos_db_remove_pipe(true, p->nano_qos_db, p->id);
+		}
+#endif
 		nni_id_remove(&s->pipes, nni_pipe_id(p->pipe));
 		nng_atomic_set(s->conf->lc, nni_id_count(&s->pipes));
 	}
@@ -922,8 +942,10 @@ nano_pipe_close(void *arg)
 	if (!p->admitted) {
 		// A pending connection owns no session to cache or retire.
 		p->event = false;
-	} else if (p->conn_param->clean_start == 0) {
-		// cache this pipe
+	} else if (!p->conn_param->clean_start &&
+	    nni_id_get(&s->pipes, p->id) == p) {
+		// A delayed close must not put a superseded session back in
+		// the cache after a new connection has claimed this client ID.
 		clientid = (char *) conn_param_get_clientid(p->conn_param);
 	}
 	if (clientid) {
@@ -1318,30 +1340,12 @@ nano_pipe_recv_cb(void *arg)
 		// rid marks packet ID of resend QoS msg
 		NNI_GET16(ptr, ackid);
 		p->rid = ackid == UINT16_MAX ? 1 : ackid + 1;
-		// resend QoS cache msg if in batch mode
-		if (s->conf->batch_resend && !p->busy) {
-			nmq_req req;
-			uint16_t       pid = p->rid;
-			req.packet_id  = pid;
-			req.msg = NULL;
-			size_t         sz = sizeof(nmq_req);
-			int rv_opt = nni_pipe_getopt(p->pipe, NMQ_OPT_MQTT_GET_QOS_RESEND,
-				&req, &sz, NNI_TYPE_OPAQUE);
-			if (rv_opt == 0 && req.msg != NULL) {
-				nni_msg *rmsg = req.msg;
-				uint16_t real_pid  = req.packet_id;
-				// Packet ID is lost if put it to lmq
-				// only resend when pipe is free
-				p->busy = true;
-				nano_msg_set_dup(rmsg);
-				p->rid = real_pid == 0xFFFF ? 1 : real_pid + 1;
-				nni_aio_set_prov_data(&p->aio_send,
-					(void *) (uintptr_t) real_pid);
-				nni_aio_set_msg(&p->aio_send, rmsg);
-				log_info("resending qos msg id %u to "
-							"pipe %u", pid, p->id);
-				nni_pipe_send(p->pipe, &p->aio_send);
-			}
+		// A returned slot can release a deferred first transmission even
+		// when periodic retries are not batched.
+		if (s->conf->batch_resend ||
+		    (cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
+		        cparam->rx_max < UINT16_MAX)) {
+			nano_pipe_resend(p, !s->conf->batch_resend);
 		}
 		nni_mtx_unlock(&p->lk);
 		goto drop;
