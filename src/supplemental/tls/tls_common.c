@@ -998,7 +998,9 @@ tls_start(tls_conn *conn, nng_stream *tcp)
 static void
 tls_tcp_error(tls_conn *conn, int rv)
 {
-	// An error here is fatal.  Shut it all down.
+	// An error here is fatal. Reject new writes, including a drain
+	// submitted after a send callback but before the TCP error arrived.
+	conn->closed = true;
 	log_warn("TLS encounter error %d Shut it all down.", rv);
 	nni_aio *aio;
 	nng_stream_close(conn->tcp);
@@ -1102,6 +1104,11 @@ tls_do_send(tls_conn *conn)
 			}
 		}
 		if (len == 0 || buf == NULL) {
+			// An empty vector is a flush request. tls_tcp_send_cb resumes
+			// the head of this queue after advancing the encrypted bytes.
+			if (nio == 0 && conn->tcp_send_len != 0) {
+				return;
+			}
 			nni_aio_list_remove(aio);
 			// Presumably this means we've completed this
 			// one, lets preserve the count, and move to the

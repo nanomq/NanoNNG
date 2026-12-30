@@ -319,11 +319,11 @@ tlstran_pipe_nego_cb(void *arg)
 		size_t sent = nni_aio_count(aio);
 		if (!ep->closed && nni_aio_result(aio) == 0 && sent != 0) {
 			nni_aio_iov_advance(aio, sent);
-			if (nni_aio_iov_count(aio) != 0) {
-				nng_stream_send(p->conn, aio);
-				nni_mtx_unlock(&ep->mtx);
-				return;
-			}
+			// Continue a short write, or flush the final TLS record with
+			// an empty vector. The flush completes with a count of zero.
+			nng_stream_send(p->conn, aio);
+			nni_mtx_unlock(&ep->mtx);
+			return;
 		}
 		nni_list_remove(&ep->negopipes, p);
 		nni_mtx_unlock(&ep->mtx);
@@ -483,7 +483,6 @@ tlstran_pipe_send_cb(void *arg)
 	tlstran_pipe *p = arg;
 	int           rv;
 	nni_aio      *aio;
-	uint8_t      *header;
 	uint8_t       flag = 0, cmd;
 	size_t        n;
 	nni_msg      *msg;
@@ -547,6 +546,18 @@ tlstran_pipe_send_cb(void *arg)
 		return;
 	}
 
+	// The protocol closes a denied connection as soon as this send
+	// completes. Wait for the encrypted CONNACK to reach the TCP stream.
+	// The reason is the second byte of the body, after the session flags.
+	if (msg != NULL && nni_msg_cmd_type(msg) == CMD_CONNACK &&
+	    nni_msg_len(msg) >= 2) {
+		flag = ((uint8_t *) nni_msg_body(msg))[1];
+		if (flag != 0 && n != 0) {
+			nng_stream_send(p->conn, txaio);
+			nni_mtx_unlock(&p->mtx);
+			return;
+		}
+	}
 	nni_aio_list_remove(aio);
 	tlstran_pipe_send_start(p);
 
@@ -560,11 +571,6 @@ tlstran_pipe_send_cb(void *arg)
 
 	n   = nni_msg_len(msg);
 	cmd = nni_msg_cmd_type(msg);
-	if (cmd == CMD_CONNACK) {
-		header = nni_msg_header(msg);
-		// parse result code TODO verify bug
-		flag = header[3];
-	}
 	if (p->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
 		(cmd == CMD_PUBCOMP || cmd == CMD_PUBACK) ? p->qrecv_quota++
 		                                            : p->qrecv_quota;
