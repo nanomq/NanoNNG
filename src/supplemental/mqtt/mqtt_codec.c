@@ -4919,8 +4919,8 @@ fast_read_varint(const uint8_t *ptr, uint32_t max_len, uint32_t *value, uint32_t
 	return -1;
 }
 
-static inline bool
-fast_parse_msg_expiry_val(nng_msg *msg, uint32_t *expiry_val)
+bool
+nni_mqtt_msg_read_expiry(nng_msg *msg, uint32_t *expiry_val)
 {
 	if (msg == NULL) {
 		return false;
@@ -5053,7 +5053,7 @@ void
 decode_pub_msg_expiry_property(nng_msg *msg)
 {
     uint32_t expiry_val = 0;
-    if (!fast_parse_msg_expiry_val(msg, &expiry_val)) {
+    if (!nni_mqtt_msg_read_expiry(msg, &expiry_val)) {
         return;
     }
 

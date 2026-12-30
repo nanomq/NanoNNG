@@ -38,7 +38,6 @@ struct tcptran_pipe {
 	size_t          gotrxhead;
 	size_t          wantrxhead;
 	bool            busy;  // protect the completeness of each msg
-	bool            saved; // Indicator of QoS cached, don't duplicate msg
 	bool            refusing; // negoaio is writing a refusal CONNACK
 	uint8_t         txlen[NANO_MIN_PACKET_LEN];
 	uint8_t         rxlen[NNI_NANO_MAX_HEADER_SIZE];
@@ -60,7 +59,9 @@ struct tcptran_pipe {
 	nni_reap_node   reap;
 	// MQTT V5
 	uint16_t qrecv_quota;
-	uint32_t qsend_quota;
+	uint16_t pending; // first PID deferred by Receive Maximum
+	uint16_t backlog; // waiting for a send slot on this connection
+	uint16_t qsend_quota;
 };
 
 struct tcptran_ep {
@@ -166,7 +167,6 @@ tcptran_pipe_init(void *arg, nni_pipe *npipe)
 	p->npipe    = npipe;
 	p->conn_buf = NULL;
 	p->busy     = false;
-	p->saved    = false;
 
 	p->qos_buf = nng_zalloc(16 + NNI_NANO_MAX_PACKET_SIZE);
 	p->npipe->subinfol = nni_zalloc(sizeof(nni_list));
@@ -772,26 +772,11 @@ tcptran_pipe_recv_cb(void *arg)
 			          "failed!");
 			goto recv_error;
 		}
-		// MQTT V5 flow control
-		if (p->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
-			log_debug("free property & reduce send quota");
-			property_free(prop);
-			p->qsend_quota++;
-		}
-		uint8_t *ptr = nni_msg_body(msg);
-		uint16_t    ackid;
-		NNI_GET16(ptr, ackid);
-		nni_msg *qos_msg;
-		if ((qos_msg = nni_qos_db_get(p->conf->sqlite.enable, p->npipe->nano_qos_db,
-		         p->npipe->p_id, ackid)) != NULL) {
-			nni_qos_db_remove_msg(
-			    p->conf->sqlite.enable, p->npipe->nano_qos_db, qos_msg);
-			nni_qos_db_remove(
-			    p->conf->sqlite.enable, p->npipe->nano_qos_db, p->npipe->p_id, ackid);
-		} else {
-			// false warning if there are multiple topic matches of 1 msg
-			log_info("ACK failed! qos msg %d not found!", ackid);
-			// skip ACK msg to avoid of msg duplicate at batch resend mode
+		property_free(prop);
+		// Only a matching, outstanding delivery can replenish the window
+		// or trigger batch resend. Keep the receive AIO live on duplicates.
+		if (!nni_qos_ack(p->npipe, p->conf->sqlite.enable, packet_id,
+		        type, &p->qsend_quota, &p->backlog)) {
 			nni_msg_free(msg);
 			tcptran_pipe_recv_start(p);
 			nni_mtx_unlock(&p->mtx);
@@ -931,7 +916,6 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 	uint16_t  topic_len = 0;
 	char     *topic       = nni_msg_get_pub_topic(msg, &topic_len);
 	subinfo  *tinfo = NULL, *info = NULL;
-	nni_list *subinfol = p->npipe->subinfol;
 
 	char       *eff_topic = topic;
 	const char *mp        = p->mount_point;
@@ -952,26 +936,25 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 
 	// Recomposing for each msg
 	// never modify the original msg
-	NNI_LIST_FOREACH (subinfol, info) {
-		if (tinfo != NULL && info != tinfo)
+	uint16_t retry_pid = (uint16_t) (uintptr_t) nni_aio_get_prov_data(aio);
+	subinfo  retry = { 0 };
+	bool     dup = false;
+	if (retry_pid != 0) {
+		info = nni_qos_replay(p->npipe, is_sqlite, retry_pid, msg,
+		    eff_topic, eff_tlen, &retry, &dup, NULL, NULL) ? &retry : NULL;
+	} else {
+		info = nni_list_first(p->npipe->subinfol);
+	}
+	for (; info != NULL; info = retry_pid != 0 ? NULL :
+	         nni_list_next(p->npipe->subinfol, info)) {
+		if (tinfo != NULL && info != tinfo) {
 			continue;
-
+		}
 		tinfo = NULL;
-
-		char *sub_topic = info->topic;
-		if (sub_topic[0] == '$') {
-			if (0 == strncmp(sub_topic, "$share/", strlen("$share/"))) {
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-			}
-		}
-
-		if (false == topic_filtern(sub_topic, eff_topic, eff_tlen)) {
+		if (retry_pid == 0 &&
+		    !topic_filtern(shared_filter_skip(info->topic), eff_topic, eff_tlen)) {
 			continue;
 		}
-
 		if (niov > 4) {
 			nni_aio_set_prov_data(txaio, info);
 			break;
@@ -982,10 +965,8 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 		uint8_t   var_extra[2], fixheader, tmp[4] = { 0 }, pos = 1;
 		uint16_t  pid;
 		uint32_t  property_len = 0;
-		nni_pipe *pipe;
 		size_t    tlen, rlen, mlen, plength;
 
-		pipe   = p->npipe;
 		body   = nni_msg_body(msg);
 		header = nni_msg_header(msg);
 
@@ -1040,13 +1021,22 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 		qos = qos_pac > qos ? qos : qos_pac;
 
 		// DUP belongs to this delivery, not the incoming PUBLISH.
-		// A nonzero provider packet ID marks a broker retransmission.
+		// Queued first sends carry a PID but have DUP clear.
 		fixheader &= ~0x08;
-		if (qos > 0 && nni_aio_get_prov_data(aio) != NULL) {
+		if (dup) {
 			fixheader |= 0x08;
 		}
 
 		// alter qos according to sub qos
+		pid = retry_pid;
+		if (qos > 0 && pid == 0) {
+			pid = nni_qos_publish(p->npipe, p->conf, msg, qos, 0,
+			    fixheader & 1, NULL, &p->pending, NULL);
+			if (pid == 0) {
+				continue;
+			}
+		}
+
 		if (qos_pac > qos) {
 			if (qos == 1) {
 				// set qos to 1
@@ -1092,30 +1082,7 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 		len_offset = 0; // now use it to indicates the pid length
 		if (qos > 0) {
 			len_offset = 2;
-			nni_msg *old;
-			pid = (uint16_t) (size_t) nni_aio_get_prov_data(aio);
-			if (pid == 0) {
-				pid = nni_pipe_inc_packetid(pipe);
-				if (!p->saved) {
-					nni_msg_clone(msg);
-					if ((old = nni_qos_db_get(is_sqlite,
-							pipe->nano_qos_db, pipe->p_id, pid)) != NULL) {
-						log_error("packet id duplicates in "
-								"nano_qos_db");
 
-						nni_qos_db_remove_msg(
-							is_sqlite, pipe->nano_qos_db, old);
-					}
-					old = msg;
-					nni_qos_db_set(is_sqlite, pipe->nano_qos_db,
-						pipe->p_id, pid, old);
-					nni_qos_db_remove_oldest(is_sqlite,
-						pipe->nano_qos_db,
-						p->conf->sqlite.disk_cache_size);
-					// only cache QoS msg by once not matched topics
-					p->saved = true;
-				}
-			}
 			NNI_PUT16(var_extra, pid);
 
 			// IOV 2: Packet ID
@@ -1141,7 +1108,6 @@ nmq_pipe_send_start_v4(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 
 send:
 	if (niov == 0) {
-		log_error("niov 0 detected! Report it to NanoMQ official!");
 		nni_aio_set_prov_data(txaio, NULL);
 		nni_aio_begin(txaio);
 		nni_aio_set_iov(txaio, 0, NULL);
@@ -1190,8 +1156,8 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 	uint8_t      *body, *header, qos_pac, prop_bytes = 0;
 	target_prover target_prover = 0;
 	int           len_offset = 0, sub_id = 0, qos = 0;
-	uint16_t      pid;
-	uint32_t      tprop_bytes, id_bytes = 0, property_len = 0;
+	uint16_t      pid = 0;
+	uint32_t      tprop_bytes = 0, id_bytes = 0, property_len = 0;
 	size_t        tlen, rlen, mlen, hlen, qlength, plength;
 
 	bool is_sqlite = p->conf->sqlite.enable;
@@ -1226,13 +1192,16 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 		*header &= ~(1 << 3);
 	}
 
+	uint16_t retry_pid = (uint16_t) (uintptr_t) nni_aio_get_prov_data(aio);
 	uint32_t total_len = mlen + hlen;
 	if (total_len > p->tcp_cparam->max_packet_size) {
+		int rv = nni_qos_drop(pipe, is_sqlite, retry_pid,
+		    &p->qsend_quota, &p->backlog);
 		log_warn("msg dropped due to exceed max packet size %ld %ld!",
 		    total_len, p->tcp_cparam->max_packet_size);
 		nni_aio_begin(txaio);
 		nni_aio_set_iov(txaio, 0, NULL);
-		nni_aio_finish(txaio, 0, 0);
+		nni_aio_finish(txaio, rv, 0);
 		return;
 	}
 
@@ -1252,30 +1221,25 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 	tinfo = nni_aio_get_prov_data(txaio);
 	nni_aio_set_prov_data(txaio, NULL);
 
-	NNI_LIST_FOREACH (p->npipe->subinfol, info) {
+	subinfo  retry = { 0 };
+	bool     dup = false;
+	if (retry_pid != 0) {
+		info = nni_qos_replay(p->npipe, is_sqlite, retry_pid, msg,
+		    eff_topic, eff_tlen, &retry, &dup, &p->qsend_quota,
+		    &p->backlog) ? &retry : NULL;
+	} else {
+		info = nni_list_first(p->npipe->subinfol);
+	}
+	for (; info != NULL; info = retry_pid != 0 ? NULL :
+	         nni_list_next(p->npipe->subinfol, info)) {
 		if (tinfo != NULL && info != tinfo) {
 			continue;
 		}
-		if (info->no_local == 1 &&
-		    p->npipe->p_id == nni_msg_get_pipe(msg)) {
-			continue;
-		}
-		tinfo      = NULL;
+		tinfo = NULL;
 		len_offset = 0;
-
-		char *sub_topic = info->topic;
-		if (sub_topic[0] == '$') {
-			if (0 ==
-			    strncmp(sub_topic, "$share/", strlen("$share/"))) {
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-				sub_topic = strchr(sub_topic, '/');
-				sub_topic != NULL ? sub_topic++ : NULL;
-			}
-		}
-
-		// === 2. compare with valid topic str ===
-		if (topic_filtern(sub_topic, eff_topic, eff_tlen)) {
+		if (retry_pid != 0 || (!(info->no_local &&
+		        p->npipe->p_id == nni_msg_get_pipe(msg)) &&
+		        topic_filtern(shared_filter_skip(info->topic), eff_topic, eff_tlen))) {
 
 			// limit to 4 niov and below, leave the rest for next send aio
 			if (niov > 4) {
@@ -1311,9 +1275,9 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 			qos = qos_pac > qos ? qos : qos_pac;
 
 			// DUP belongs to this delivery, not the incoming PUBLISH.
-			// A nonzero provider packet ID marks a broker retransmission.
+			// Queued first sends carry a PID but have DUP clear.
 			fixheader &= ~0x08;
-			if (qos > 0 && nni_aio_get_prov_data(aio) != NULL) {
+			if (dup) {
 				fixheader |= 0x08;
 			}
 
@@ -1326,12 +1290,14 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 					len_offset = len_offset - 2;
 				}
 			}
-			// Skip this round if exceed the quota
-			if (qos > 0) {
-				if (p->qsend_quota == 0) {
+			pid = retry_pid;
+			if (qos > 0 && pid == 0) {
+				pid = nni_qos_publish(pipe, p->conf, msg, qos, sub_id,
+				    fixheader & 1, &p->qsend_quota, &p->pending,
+				    &p->backlog);
+				if (pid == 0) {
 					continue;
 				}
-				p->qsend_quota--;
 			}
 			// === 3. Remaining Length - strip_len ===
 			pos  = 1;
@@ -1374,27 +1340,7 @@ nmq_pipe_send_start_v5(tcptran_pipe *p, nni_msg *msg, nni_aio *aio)
 			plength    = 0;
 			if (qos > 0) {
 				len_offset = 2;
-				nni_msg *old;
-				pid = (uint16_t) (size_t) nni_aio_get_prov_data(aio);
-				if (pid == 0) {
-					pid = nni_pipe_inc_packetid(pipe);
-					if (!p->saved) {
-						nni_msg_clone(msg);
-						if ((old = nni_qos_db_get(is_sqlite, pipe->nano_qos_db,
-						        pipe->p_id, pid)) != NULL) {
-							log_error("packet id duplicates in nano_qos_db");
-							nni_qos_db_remove_msg(
-							    is_sqlite, pipe->nano_qos_db, old);
-						}
-						old = msg;
-						nni_qos_db_set(is_sqlite,
-						    pipe->nano_qos_db, pipe->p_id, pid, old);
-						nni_qos_db_remove_oldest(is_sqlite,
-						    pipe->nano_qos_db,
-						    p->conf->sqlite.disk_cache_size);
-						p->saved = true;
-					}
-				}
+
 				NNI_PUT16(var_extra, pid);
 				memcpy(p->qos_buf + qlength, var_extra, 2);
 				qlength += 2;
@@ -1492,8 +1438,6 @@ tcptran_pipe_send_start(tcptran_pipe *p)
 		return;
 	}
 
-	// clear cached flag for each new sending action
-	p->saved = false;
 	if (p->pro_ver == MQTT_PROTOCOL_VERSION_v311 ||
 	    p->pro_ver == MQTT_PROTOCOL_VERSION_v31) {
 		nmq_pipe_send_start_v4(p, msg, aio);
@@ -1531,69 +1475,16 @@ tcptran_pipe_send(void *arg, nni_aio *aio)
 		nni_aio_finish(aio, NNG_ECANCELED, 0);
 		return;
 	}
+	if (nni_msg_cmd_type(msg) == CMD_CONNACK &&
+	    nni_qos_resume(p->npipe, p->conf->sqlite.enable, msg,
+	        &p->pending, p->qsend_quota ? &p->backlog : NULL) != 0) {
+		nni_mtx_unlock(&p->mtx);
+		nni_aio_finish_error(aio, NNG_EINTERNAL);
+		return;
+	}
 	if (nni_atomic_get_bool(&p->npipe->cache)) {
-		uint16_t   tlen_pac = 0;
-		uint8_t    qos_pac = 0, qos = 0;
-		uint16_t   packetid;
-		char      *pld_pac  = NULL;
-
-		if (nni_msg_get_type(msg) == CMD_PUBLISH) {
-			qos_pac = nni_msg_get_pub_qos(msg);
-			pld_pac = nni_msg_get_pub_topic(msg, &tlen_pac);
-			// Strip mountpoint
-			size_t mp_len = p->mount_point ? strlen(p->mount_point) : 0;
-			if (mp_len > 0 && pld_pac != NULL &&
-			    (size_t) tlen_pac > mp_len && pld_pac[mp_len] == '/' &&
-			    strncmp(pld_pac, p->mount_point, mp_len) == 0) {
-				pld_pac += mp_len + 1;
-				tlen_pac -= (int) (mp_len + 1);
-			}
-		}
-		subinfo *info = NULL;
-
-		if (p->npipe->subinfol != NULL) {
-			NNI_LIST_FOREACH(p->npipe->subinfol, info) {
-				if (!info)
-					continue;
-				if (topic_filtern(shared_filter_skip(info->topic),
-				        pld_pac, tlen_pac)) {
-					// keep the strongest matching subscription:
-					// an overlapping QoS>0 filter must not be
-					// shadowed by a QoS0 one matching first
-					uint8_t eff =
-					    qos_pac > info->qos ? info->qos : qos_pac;
-					if (eff > qos)
-						qos = eff;
-				}
-			}
-		} else {
-			nni_msg_free(msg);
-			nni_mtx_unlock(&p->mtx);
-			nni_aio_set_msg(aio, NULL);
-			nni_aio_finish(aio, 0, 0);
-			return;
-		}
-
-		if (qos > 0 && p->npipe->nano_qos_db != NULL) {
-			packetid = nni_pipe_inc_packetid(p->npipe);
-			nni_msg *tmsg;
-			if ((tmsg = nni_qos_db_get(p->conf->sqlite.enable, p->npipe->nano_qos_db,
-									   p->npipe->p_id, packetid)) != NULL) {
-					log_error("packet id duplicates while caching msg");
-					nni_qos_db_remove_msg(p->conf->sqlite.enable,
-										  p->npipe->nano_qos_db, tmsg);
-				}
-			nni_qos_db_set(p->conf->sqlite.enable, p->npipe->nano_qos_db,
-			    p->npipe->p_id, packetid, msg);
-			nni_qos_db_remove_oldest(p->conf->sqlite.enable,
-			    p->npipe->nano_qos_db,
-			    p->conf->sqlite.disk_cache_size);
-			log_debug("msg cached for session");
-		} else {
-			// only cache QoS messages
-			log_info("Drop msg due to qos == 0");
-			nni_msg_free(msg);
-		}
+		nni_qos_offline(p->npipe, p->conf, msg, p->mount_point);
+		nni_msg_free(msg);
 		nni_mtx_unlock(&p->mtx);
 		nni_aio_set_msg(aio, NULL);
 		nni_aio_finish(aio, 0, 0);
@@ -1671,70 +1562,11 @@ tcptran_pipe_getopt(
 		if (buf == NULL || szp == NULL || *szp < sizeof(nmq_req)) {
 			return NNG_EINVAL;
 		}
-		nmq_req *req       = (nmq_req *) buf;
-		nni_msg *msg       = NULL;
-		uint16_t pid       = req->packet_id;
-		bool     is_sqlite = false;
-
 		nni_mtx_lock(&p->mtx);
-		is_sqlite             = p->conf->sqlite.enable;
-		uint32_t qos_duration = p->conf->qos_duration;
-		while (1) {
-			msg = nni_qos_db_get_one(is_sqlite,
-			    p->npipe->nano_qos_db, p->npipe->p_id, &pid);
-
-			if (msg == NULL) {
-				break;
-			}
-
-			// sqlite's get_one returns a QoS-tagged pointer; strip the
-			// tag before any nni_msg use (broker rows carry tag 0 today,
-			// but the invariant should not depend on that)
-			msg = MQTT_DB_GET_MSG_POINTER(msg);
-
-			nni_msg       *rmsg = msg;
-			property      *prop = NULL;
-			property_data *data = NULL;
-
-			// p->ws_param->pro_ver
-			if (p->tcp_cparam->pro_ver == MQTT_PROTOCOL_VERSION_v5) {
-				if (nni_msg_get_proto_data(rmsg) != NULL)
-					prop = nni_mqtt_msg_get_publish_property(rmsg);
-			}
-			if (prop) {
-				data = property_get_value(prop, MESSAGE_EXPIRY_INTERVAL);
-			}
-			nni_time ntime = nni_clock();
-			nni_time mtime = nni_msg_get_timestamp(rmsg);
-
-			if (data && ntime > mtime + (nni_time) ((uint64_t) data->p_value.u32 * 1000)) {
-				log_info("QoS msg id %u of pipe %u expired!",
-				    pid, p->npipe->p_id);
-				nni_qos_db_remove_msg(
-				    is_sqlite, p->npipe->nano_qos_db, rmsg);
-				nni_qos_db_remove(is_sqlite,
-				    p->npipe->nano_qos_db, p->npipe->p_id, pid);
-				continue;
-
-			} else if ((ntime - mtime) >= (long unsigned) qos_duration * 1250) {
-				if (!is_sqlite) {
-					nni_msg_clone(msg);
-				}
-				req->msg       = msg;
-				req->packet_id = pid;
-				nni_mtx_unlock(&p->mtx);
-				return 0;
-
-			} else {
-				if (is_sqlite) {
-					nni_msg_free(msg);
-				}
-				break;
-			}
-		}
-
+		int result = nni_qos_next(p->npipe, p->conf, buf,
+		    &p->pending, p->qsend_quota, &p->backlog);
 		nni_mtx_unlock(&p->mtx);
-		return NNG_ENOENT;
+		return result;
 	}
 	return (nni_stream_get(p->conn, name, buf, szp, t));
 }
