@@ -771,10 +771,11 @@ mqtt_send_msg(nni_aio *aio, mqtt_sock_t *s, bool from_queue)
 		mqtt_pipe_send_msg(p, msg);
 		goto out;
 	}
-	if (s->retry_qos_0 || qos > 0) {
-		if (nni_lmq_full(&p->send_messages)) {
+	if (qos > 0 || mqtt_is_subscription(ptype) ||
+	    (s->retry_qos_0 && !nni_lmq_full(&p->send_messages))) {
+		if (nni_lmq_full(&p->send_messages) &&
+		    nni_lmq_get(&p->send_messages, &tmsg) == 0) {
 			log_warn("Cached Message lost! pipe is busy and lmq is full\n");
-			(void) nni_lmq_get(&p->send_messages, &tmsg);
 			nni_msg_free(tmsg);
 #ifdef NNG_ENABLE_STATS
 			nni_stat_inc(&s->msg_send_drop, 1);
@@ -937,18 +938,20 @@ mqtt_timer_cb(void *arg)
 		return;
 	}
 
-	if (p->pingcnt >= s->timeout_backoff) {	// expose it
+	if (s->keepalive != 0 && p->pingcnt >= s->timeout_backoff) {
 		log_warn("MQTT Timeout and disconnect");
-		nni_mtx_unlock(&s->mtx);
 		s->disconnect_code = KEEP_ALIVE_TIMEOUT;
+		nni_mtx_unlock(&s->mtx);
 		nni_pipe_close(p->pipe);
 		return;
 	}
 
 	// Update left time to send pingreq
-	s->timeleft -= s->retry;
+	if (s->keepalive != 0) {
+		s->timeleft -= s->retry;
+	}
 
-	if (s->timeleft <= 0) {
+	if (s->keepalive != 0 && s->timeleft <= 0) {
 		p->pingcnt ++;
 		s->timeleft = s->keepalive;
 
@@ -957,7 +960,7 @@ mqtt_timer_cb(void *arg)
 			// send pingreq
 			nni_msg_clone(p->pingmsg);
 			nni_aio_set_msg(&p->send_aio, p->pingmsg);
-			log_info("PROTOCOL: mqtt_timer_cb", "send PINGREQ");
+			log_debug("PROTOCOL: send PINGREQ");
 			nni_pipe_send(p->pipe, &p->send_aio);
 			nni_mtx_unlock(&s->mtx);
 			log_debug("Send pingreq (sock%p)(%dms)", s, s->keepalive);
@@ -1090,6 +1093,83 @@ mqtt_send_cb(void *arg)
 	return;
 }
 
+// PUBACK and PUBCOMP may omit the reason code. Subscription replies
+// carry one result per topic, except for MQTT 3.1.1 UNSUBACK.
+static int
+mqtt_ack_result(mqtt_sock_t *s, packet_type_t type, nni_msg *msg)
+{
+	const uint8_t *codes;
+	uint32_t       count;
+
+	if (type == NNG_MQTT_SUBACK) {
+		codes = nni_mqtt_msg_get_suback_return_codes(msg, &count);
+	} else if (s->mqtt_ver != MQTT_PROTOCOL_VERSION_v5) {
+		return (0);
+	} else if (type == NNG_MQTT_UNSUBACK) {
+		codes = nni_mqtt_msg_get_unsuback_return_codes(msg, &count);
+	} else {
+		const uint8_t *body = nni_msg_body(msg);
+		return (nni_msg_len(msg) > 2 && body[2] >= UNSPECIFIED_ERROR
+		        ? NNG_EPROTO : 0);
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		if (codes[i] >= UNSPECIFIED_ERROR) {
+			return (NNG_EPROTO);
+		}
+	}
+	return (0);
+}
+
+// The socket lock serializes acknowledgments with send cancellation.
+static void
+mqtt_finish_ack(mqtt_sock_t *s, uint16_t id, nni_aio *aio, nni_msg *reply,
+    int rv)
+{
+	nni_id_remove(&s->sent_unack, id);
+	nni_aio_set_prov_data(aio, NULL);
+	if (nni_aio_is_sendmsg(aio)) {
+		// sendmsg callers retain their request on error and cannot
+		// collect a SUBACK or UNSUBACK from the internal AIO.
+		nni_msg_free(reply);
+		reply = NULL;
+		if (rv != 0) {
+			nni_aio_finish_error(aio, rv);
+			return;
+		}
+	}
+	nni_msg_free(nni_aio_get_msg(aio));
+	nni_aio_set_msg(aio, reply);
+	nni_aio_finish(aio, rv, 0);
+}
+
+// A complete PUBACK can reach us after pipe_close. The transport already
+// validated the body. Resolve only the matching QoS 1 send, without
+// restarting I/O or changing the state of a replacement pipe.
+static bool
+mqtt_finish_closed_puback(mqtt_sock_t *s, nni_msg *msg)
+{
+	uint16_t id;
+	nni_aio *aio;
+	nni_msg *sent;
+
+	if (s->mqtt_pipe != NULL || nni_msg_header_len(msg) < 2 ||
+	    *(uint8_t *) nni_msg_header(msg) != CMD_PUBACK ||
+	    nni_msg_len(msg) < 2 ||
+	    (s->mqtt_ver == MQTT_PROTOCOL_VERSION_v311 && nni_msg_len(msg) != 2)) {
+		return (false);
+	}
+	NNI_GET16((uint8_t *) nni_msg_body(msg), id);
+	if ((aio = nni_id_get(&s->sent_unack, id)) == NULL ||
+	    (sent = nni_aio_get_msg(aio)) == NULL ||
+	    nni_mqtt_msg_get_packet_type(sent) != NNG_MQTT_PUBLISH ||
+	    nni_mqtt_msg_get_publish_qos(sent) != 1) {
+		return (false);
+	}
+	mqtt_finish_ack(s, id, aio, NULL,
+	    mqtt_ack_result(s, NNG_MQTT_PUBACK, msg));
+	return (true);
+}
+
 static void
 mqtt_recv_cb(void *arg)
 {
@@ -1115,9 +1195,14 @@ mqtt_recv_cb(void *arg)
 	nni_aio_set_msg(&p->recv_aio, NULL);
 	nni_aio_set_prov_data(&p->recv_aio, NULL);
 
-	if (nni_atomic_get_bool(&s->closed) ||
-	    nni_atomic_get_bool(&p->closed)) {
-		// free msg and dont return data when pipe is closed.
+	bool sock_closed = nni_atomic_get_bool(&s->closed);
+	if (sock_closed || nni_atomic_get_bool(&p->closed)) {
+		if (!sock_closed && msg != NULL && ack_msg == NULL &&
+		    mqtt_finish_closed_puback(s, msg)) {
+			nni_msg_free(msg);
+			nni_mtx_unlock(&s->mtx);
+			return;
+		}
 		if (msg) {
 			nni_msg_free(msg);
 #ifdef NNG_ENABLE_STATS
@@ -1193,9 +1278,9 @@ mqtt_recv_cb(void *arg)
 				nni_mtx_unlock(&s->mtx);
 				return;
 			}
-			if (nni_lmq_full(&p->send_messages)) {
-				nni_msg *tmsg;
-				(void) nni_lmq_get(&p->send_messages, &tmsg);
+			nni_msg *tmsg;
+			if (nni_lmq_full(&p->send_messages) &&
+			    nni_lmq_get(&p->send_messages, &tmsg) == 0) {
 				nni_msg_free(tmsg);
 			}
 			if (0 != nni_lmq_put(&p->send_messages, msg)) {
@@ -1233,10 +1318,6 @@ mqtt_recv_cb(void *arg)
 	// schedule another receive
 	nni_pipe_recv(p->pipe, &p->recv_aio);
 
-	// reset ping state
-	p->pingcnt = 0;
-	s->timeleft = s->keepalive;
-
 	// state transitions
 	switch (packet_type) {
 	case NNG_MQTT_CONNACK:
@@ -1246,9 +1327,8 @@ mqtt_recv_cb(void *arg)
 		p->cparam = nni_msg_get_conn_param(msg);
 		// add connack msg to app layer only for notify in broker bridge
 		if (p->cparam != NULL) {
-			// Get IPv4 ADDR of client
+			// Report IPC endpoints separately from IPv4 peers.
 			nng_sockaddr addr;
-			uint8_t     *arr;
 			nng_pipe     nng_pipe;
 			nng_pipe.id = nni_pipe_id(p->pipe);
 
@@ -1258,12 +1338,15 @@ mqtt_recv_cb(void *arg)
 
 			rv = nng_pipe_get_addr(
 			    nng_pipe, NNG_OPT_REMADDR, &addr);
-			arr = (uint8_t *) &addr.s_in.sa_addr;
-
-			if (arr == NULL) {
-				log_info("Fail to get IP addr from client pipe!");
-			} else {
-				sprintf(p->cparam->ip_addr_v4,
+			if (rv != 0) {
+				log_warn("Fail to get peer address from client pipe!");
+			} else if (addr.s_family == NNG_AF_IPC) {
+				snprintf(p->cparam->ip_addr_v4,
+				    sizeof(p->cparam->ip_addr_v4), "%s", "uds");
+			} else if (addr.s_family == NNG_AF_INET) {
+				const uint8_t *arr = (const uint8_t *) &addr.s_in.sa_addr;
+				snprintf(p->cparam->ip_addr_v4,
+				    sizeof(p->cparam->ip_addr_v4),
 				    "%d.%d.%d.%d", arr[0], arr[1], arr[2],
 				    arr[3]);
 				log_debug("client connected! addr [%s] port [%d]\n",
@@ -1305,32 +1388,23 @@ mqtt_recv_cb(void *arg)
 		nni_mtx_unlock(&s->mtx);
 		return;
 	case NNG_MQTT_PUBACK:
-		// we have received a PUBACK, successful delivery of a QoS 1
-		// FALLTHROUGH
 	case NNG_MQTT_PUBCOMP:
-		// we have received a PUBCOMP, successful delivery of a QoS 2
-		// FALLTHROUGH
 	case NNG_MQTT_SUBACK:
-		// we have received a SUBACK, successful subscription
-		// FALLTHROUGH
 	case NNG_MQTT_UNSUBACK:
-		// we have received a UNSUBACK, successful unsubscription
+		p->pingcnt = 0;
+		s->timeleft = s->keepalive;
 		packet_id  = nni_mqtt_msg_get_packet_id(msg);
 		p->rid ++;
 		user_aio = nni_id_get(&s->sent_unack, packet_id);
 		if (user_aio != NULL) {
-			nni_id_remove(&s->sent_unack, packet_id);
-			// in case data race in cancel
-			nni_aio_set_prov_data(user_aio, NULL);
-			nni_msg_free(nni_aio_get_msg(user_aio));
-			nni_aio_set_msg(user_aio, NULL);
-			if (!nni_aio_is_sendmsg(user_aio) &&
-			    (packet_type == NNG_MQTT_SUBACK ||
-			        packet_type == NNG_MQTT_UNSUBACK)) {
-				nni_msg_clone(msg);
-				nni_aio_set_msg(user_aio, msg);
+			nni_msg *reply = NULL;
+			rv = mqtt_ack_result(s, packet_type, msg);
+			if (packet_type == NNG_MQTT_SUBACK ||
+			    packet_type == NNG_MQTT_UNSUBACK) {
+				reply = msg;
+				msg   = NULL;
 			}
-			nni_aio_finish(user_aio, 0, 0);
+			mqtt_finish_ack(s, packet_id, user_aio, reply, rv);
 			user_aio = NULL;
 		} else
 			log_warn("QoS msg ack failed %d", packet_id);
@@ -1340,6 +1414,8 @@ mqtt_recv_cb(void *arg)
 	case NNG_MQTT_PINGRESP:
 		// free msg
 		nni_msg_free(msg);
+		p->pingcnt = 0;
+		s->timeleft = s->keepalive;
 		nni_mtx_unlock(&s->mtx);
 		return;
 
@@ -1381,6 +1457,11 @@ mqtt_recv_cb(void *arg)
 	case NNG_MQTT_PUBLISH:
 		// we have received a PUBLISH
 		qos = nni_mqtt_msg_get_publish_qos(msg);
+		if (qos > 0) {
+			// Only QoS 1 and 2 require an outbound acknowledgment.
+			p->pingcnt = 0;
+			s->timeleft = s->keepalive;
+		}
 #ifdef NNG_HAVE_MQTT_BROKER
 		// clone for bridging, bind to lmq.
 		conn_param_clone(p->cparam);
@@ -1644,7 +1725,11 @@ mqtt_ctx_send(void *arg, nni_aio *aio)
 		// fall through
 	case NNG_MQTT_SUBSCRIBE:
 	case NNG_MQTT_UNSUBSCRIBE:
-		packet_id = mqtt_get_next_packet_id(&s->next_packet_id);
+		// Skip in-flight IDs on wrap while a free ID exists.
+		do {
+			packet_id = mqtt_get_next_packet_id(&s->next_packet_id);
+		} while (nni_id_get(&s->sent_unack, packet_id) != NULL &&
+		    nni_id_count(&s->sent_unack) < UINT16_MAX);
 		nni_mqtt_msg_set_packet_id(msg, packet_id);
 		break;
 	default:
