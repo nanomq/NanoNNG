@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "core/nng_impl.h"
+#include "mqtt/transport/mqtt_tcp_stream.h"
 #include "nng/mqtt/mqtt_client.h"
 #include "nng/supplemental/nanolib/log.h"
 #include "nng/supplemental/tls/tls.h"
@@ -301,46 +302,42 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 		rv = SERVER_UNAVAILABLE;
 		goto error;
 	}
-	// We start transmitting before we receive.
+	// CONNECT/AUTH and the response may each span multiple stream
+	// completions. Advance the submitted buffers, including on UDS.
+	size_t n = nni_aio_count(aio);
 	if (p->gottxhead < p->wanttxhead) {
-		size_t n = nni_aio_count(aio);
-
 		p->gottxhead += n;
-		nni_aio_iov_advance(aio, n);
-		if (nni_aio_iov_count(aio) > 0) {
+		if (mqtt_tcp_stream_partial(aio, n)) {
 			nng_stream_send(p->conn, aio);
 			nni_mtx_unlock(&ep->mtx);
 			return;
 		}
-	} else if (p->gotrxhead < p->wantrxhead) {
-		p->gotrxhead += nni_aio_count(aio);
-	}
-
-	if (p->gottxhead < p->wanttxhead) {
-		log_error("MQTT negotiation send completed without consuming all IOVs");
-		rv = NNG_EPROTO;
-		goto error;
-	}
-
-	// receving fixed header
-	if (p->gotrxhead == 0 ||
-	    (p->gotrxhead <= 5 && p->rxlen[p->gotrxhead - 1] > 0x7f &&
-	        p->rxmsg == NULL)) {
-		nni_iov iov;
-		iov.iov_buf = &p->rxlen[p->gotrxhead];
-		if (p->gotrxhead == 0) {
-			iov.iov_len = p->wantrxhead - p->gotrxhead;
-		} else {
-			iov.iov_len = 1;
+	} else {
+		p->gotrxhead += n;
+		if (mqtt_tcp_stream_partial(aio, n)) {
+			nng_stream_recv(p->conn, aio);
+			nni_mtx_unlock(&ep->mtx);
+			return;
 		}
+	}
+
+	if (p->rxmsg == NULL && (p->gotrxhead == 0 ||
+	        (p->rxlen[p->gotrxhead - 1] & MQTT_LENGTH_CONTINUATION_BIT))) {
+		nni_iov iov;
+		if (p->gotrxhead > MQTT_MAX_LENGTH_BYTES) {
+			rv = PROTOCOL_ERROR;
+			goto error;
+		}
+		iov.iov_buf = &p->rxlen[p->gotrxhead];
+		iov.iov_len = p->gotrxhead == 0 ? 2 : 1;
 		nni_aio_set_iov(aio, 1, &iov);
 		nng_stream_recv(p->conn, aio);
 		nni_mtx_unlock(&ep->mtx);
 		return;
 	}
 	// only accept CONNACK/AUTH msg
-	if ((p->rxlen[0] != CMD_CONNACK) &&
-	    (p->rxlen[0] != CMD_AUTH_V5)) {
+	if (p->rxlen[0] != CMD_CONNACK &&
+	    (p->proto != MQTT_PROTOCOL_VERSION_v5 || p->rxlen[0] != CMD_AUTH_V5)) {
 		log_error("Invalid type received %x %x", p->rxlen[0], p->rxlen[1]);
 		rv = PROTOCOL_ERROR;
 		goto error;
@@ -348,7 +345,7 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 	// finish recevied fixed header
 	if (p->rxmsg == NULL) {
 		pos = 0;
-		if ((rv = mqtt_get_remaining_length(p->rxlen, p->gotrxhead,
+		if ((rv = mqtt_get_remaining_length(p->rxlen, p->gotrxhead - 1,
 		         (uint32_t *) &var_int, &pos)) != 0) {
 			rv = PAYLOAD_FORMAT_INVALID;
 			goto error;
@@ -368,8 +365,7 @@ mqtts_tcptran_pipe_nego_cb(void *arg)
 		nni_msg_header_append(p->rxmsg, p->rxlen, pos + 1);
 
 		p->wantrxhead = var_int + 1 + pos;
-		if (p->proto == MQTT_PROTOCOL_VERSION_v311 &&
-		    ((rv = (p->wantrxhead <= 4) ? 0 : NNG_EPROTO) != 0)) {
+		if (p->proto == MQTT_PROTOCOL_VERSION_v311 && p->wantrxhead != 4) {
 			// Broker send a invalid CONNACK!
 			rv = PROTOCOL_ERROR;
 			goto error;

@@ -34,7 +34,9 @@ typedef struct {
 	nng_aio             *accept_aio;
 	nng_aio             *send_aio;
 	nng_stream          *stream;
-	uint8_t              connack[4];
+	uint8_t              connack[8];
+	size_t               connack_len;
+	bool                 fragment;
 	int                  lookup_rv;
 } connack_server;
 
@@ -48,8 +50,22 @@ connack_server_accept_cb(void *arg)
 		return;
 	}
 	server->stream = nng_aio_get_output(server->accept_aio, 0);
+	if (server->fragment) {
+		for (size_t i = 0; i < server->connack_len; i++) {
+			iov.iov_buf = &server->connack[i];
+			iov.iov_len = 1;
+			nng_aio_set_iov(server->send_aio, 1, &iov);
+			nng_stream_send(server->stream, server->send_aio);
+			nng_aio_wait(server->send_aio);
+			if (nng_aio_result(server->send_aio) != 0) {
+				return;
+			}
+			nng_msleep(5);
+		}
+		return;
+	}
 	iov.iov_buf    = server->connack;
-	iov.iov_len    = sizeof(server->connack);
+	iov.iov_len    = server->connack_len ? server->connack_len : 4;
 	if (nng_aio_set_iov(server->send_aio, 1, &iov) != 0) {
 		return;
 	}
@@ -57,7 +73,7 @@ connack_server_accept_cb(void *arg)
 }
 
 static void
-connack_server_open(connack_server *server)
+connack_server_open(connack_server *server, uint8_t version)
 {
 	nng_msg *connmsg;
 	char     url[64];
@@ -73,12 +89,15 @@ connack_server_open(connack_server *server)
 	    server->listener, NNG_OPT_TCP_BOUND_PORT, &port));
 	snprintf(url, sizeof(url), "mqtt-tcp://127.0.0.1:%d", port);
 
-	NUTS_PASS(nng_mqtt_client_open(&server->socket));
+	if (version == MQTT_PROTOCOL_VERSION_v5) {
+		NUTS_PASS(nng_mqttv5_client_open(&server->socket));
+	} else {
+		NUTS_PASS(nng_mqtt_client_open(&server->socket));
+	}
 	NUTS_PASS(nng_dialer_create(&server->dialer, server->socket, url));
 	NUTS_PASS(nng_mqtt_msg_alloc(&connmsg, 0));
 	nng_mqtt_msg_set_packet_type(connmsg, NNG_MQTT_CONNECT);
-	nng_mqtt_msg_set_connect_proto_version(
-	    connmsg, MQTT_PROTOCOL_VERSION_v311);
+	nng_mqtt_msg_set_connect_proto_version(connmsg, version);
 	nng_mqtt_msg_set_connect_clean_session(connmsg, true);
 	NUTS_PASS(nng_dialer_set_ptr(
 	    server->dialer, NNG_OPT_MQTT_CONNMSG, connmsg));
@@ -113,7 +132,7 @@ test_rejected_connack_fails_negotiation(void)
 	};
 	int reason;
 
-	connack_server_open(&server);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
 	NUTS_FAIL(nng_dialer_start(server.dialer, 0), NNG_ECONNREFUSED);
 	NUTS_PASS(nng_dialer_get_int(
 	    server.dialer, NNG_OPT_MQTT_CONNECT_REASON, &reason));
@@ -255,7 +274,7 @@ test_qos0_sends_in_order_after_connect(void)
 		0x30, 11, 0, 8, 'o', 'u', 't', '/', 't', 'e', 's', 't', 0,
 	};
 
-	connack_server_open(&server);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
 	sender.sock = server.socket;
 	sender.msg  = publish_msg(0, 0);
 	NUTS_PASS(nng_atomic_alloc(&sender.state));
@@ -308,7 +327,7 @@ test_offline_subscriptions(void)
 	nng_ctx  ctx;
 	nng_msg *msg;
 
-	connack_server_open(&server);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
 	nng_aio_set_timeout(wire, 3000);
@@ -398,7 +417,7 @@ test_recv_on_disconnect(void)
 	nni_aio         notify;
 	nng_msg        *msg;
 
-	connack_server_open(&server);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
 	NUTS_PASS(nng_ctx_open(&receiver.ctx, server.socket));
 	NUTS_ASSERT(nng_dialer_start(server.dialer, 0) == 0);
 	nng_aio_wait(server.accept_aio);
@@ -449,7 +468,7 @@ test_qos1_timeout_preserves_queued_send(void)
 	uint8_t ack[] = { 0x40, 2, 0, 0 };
 	int rv;
 
-	connack_server_open(&server);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
 	NUTS_PASS(nng_aio_alloc(&unacked, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&queued, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
@@ -590,7 +609,7 @@ test_sendmsg_errors(void)
 	nng_msg *msg;
 	nni_aio  pending, async_send;
 
-	connack_server_open(&server);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
 	NUTS_PASS(nng_socket_set_ms(
 	    server.socket, NNG_OPT_MQTT_RETRY_INTERVAL, 60000));
 
@@ -689,7 +708,7 @@ test_cancel_and_reuse_send(void)
 		.topic = { .buf = (uint8_t *) "out/test", .length = 8 }, .qos = 1
 	};
 
-	connack_server_open(&server);
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v311);
 	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
 	NUTS_PASS(nng_aio_alloc(&wire, NULL, NULL));
 	nng_aio_set_timeout(wire, 3000);
@@ -791,7 +810,25 @@ test_cancel_and_reuse_send(void)
 #endif
 }
 
+static void
+test_fragmented_connack(void)
+{
+	connack_server server = {
+		.connack = { 0x20, 6, 0, 0, 3, 0x21, 0xff, 0xfe },
+		.connack_len = 8,
+		.fragment = true,
+	};
+	int reason;
+	connack_server_open(&server, MQTT_PROTOCOL_VERSION_v5);
+	NUTS_PASS(nng_dialer_start(server.dialer, 0));
+	NUTS_PASS(nng_dialer_get_int(
+	    server.dialer, NNG_OPT_MQTT_CONNECT_REASON, &reason));
+	NUTS_TRUE(reason == 0);
+	connack_server_close(&server);
+}
+
 NUTS_TESTS = {
+	{ "fragmented CONNACK", test_fragmented_connack },
 	{ "rejected CONNACK fails negotiation",
 	    test_rejected_connack_fails_negotiation },
 	{ "QoS 0 send rejects invalid arguments",
