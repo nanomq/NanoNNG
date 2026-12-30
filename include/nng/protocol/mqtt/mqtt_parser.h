@@ -104,6 +104,7 @@ NNG_DECL void nano_msg_set_dup(nng_msg *msg);
 NNG_DECL nng_msg *nano_dismsg_composer(
     reason_code code, char *rstr, uint8_t *ref, property *prop);
 NNG_DECL nng_msg *nano_msg_notify(conn_param *cparam, uint8_t code, uint8_t retain, bool online);
+NNG_DECL uint8_t  nano_msg_notify_code(nng_msg *);
 NNG_DECL nano_pipe_db *nano_msg_get_subtopic(
     nng_msg *msg, nano_pipe_db *root, conn_param *cparam);
 NNG_DECL void nano_msg_free_pipedb(nano_pipe_db *db);

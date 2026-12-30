@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include "core/nng_impl.h"
+#include "core/sockimpl.h"
 #include "nng/supplemental/nanolib/binary_search.h"
 #include "nng/supplemental/nanolib/cvector.h"
 #include "nng/supplemental/nanolib/hash_table.h"
@@ -808,6 +809,18 @@ collect_matches(dbtree_node **vec, dbtree_node **nodes, dbtree_node ***nodes_t,
 	return vec;
 }
 
+static bool
+shared_member_online(uint32_t id)
+{
+	nni_pipe *pipe;
+	if (nni_pipe_find(&pipe, id) != 0) {
+		return false;
+	}
+	bool online = !nni_pipe_is_closed(pipe) && !nni_pipe_get_status(pipe);
+	nni_pipe_rele(pipe);
+	return online;
+}
+
 // Members remain subscribed across a persistent disconnect. Skip them
 // while anyone is online, but keep a cache target if all are offline.
 static size_t
@@ -827,7 +840,7 @@ shared_index(dbtree_node *node)
 	size_t start = node->shared_next % n;
 #endif
 	size_t i = start;
-	while (!nni_pipe_is_online(node->clients[i])) {
+	while (!shared_member_online(node->clients[i])) {
 		if (++i == n) {
 			i = 0;
 		}

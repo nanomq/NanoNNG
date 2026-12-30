@@ -481,8 +481,8 @@ conn_param_set_will_property(conn_param *cparam, property *prop)
 	property_data *prop_data;
 	prop_data = property_get_value(prop, WILL_DELAY_INTERVAL);
 	if (prop_data) {
-		// The delay starts when the network connection ends.
-		cparam->will_delay_seconds = prop_data->p_value.u32;
+		// Convert this duration to a deadline only when the wire closes.
+		cparam->will_delay_interval = (nng_time) prop_data->p_value.u32 * 1000;
 	}
 	prop_data = property_get_value(prop, PAYLOAD_FORMAT_INDICATOR);
 	if (prop_data) {
@@ -781,9 +781,10 @@ nmq_connack_encode(nng_msg *msg, conf *conf, conn_param *cparam, uint8_t reason)
 			property_remove(
 			    cparam->properties, MAXIMUM_PACKET_SIZE);
 		} else {
-			uint32_t max_size = conf->max_packet_size > UINT32_MAX
-			    ? UINT32_MAX
-			    : (uint32_t) conf->max_packet_size;
+			// 256 MiB is one byte above the limit accepted by Paho.
+			uint32_t max_size =
+			    conf->max_packet_size > NANO_MAX_PACKET_SIZE
+			    ? NANO_MAX_PACKET_SIZE : (uint32_t) conf->max_packet_size;
 			prop = mqtt_property_get(
 			    cparam->properties, MAXIMUM_PACKET_SIZE);
 			if (prop != NULL) {
@@ -864,7 +865,6 @@ conn_param_init(conn_param *cparam)
 
 	// MQTT_v5 Will property ralation
 	cparam->will_delay_interval      = 0;
-	cparam->will_delay_seconds       = 0;
 	cparam->payload_format_indicator = 0;
 	cparam->msg_expiry_interval      = 0;
 	cparam->content_type             = NULL;
@@ -1391,8 +1391,18 @@ nano_msg_notify(conn_param *cparam, uint8_t code, uint8_t retain, bool online)
 	msg = nano_encode_publish_msg(cparam->pro_ver, 0, retain, false,
 	    (uint8_t *) string.body, string.len, NULL, topic.body,
 	    clientid);
-
+	if (msg != NULL) {
+		nni_mqtt_proto_data *mqtt = nni_msg_get_proto_data(msg);
+		mqtt->var_header.publish.notify_code = code;
+	}
 	return msg;
+}
+
+uint8_t
+nano_msg_notify_code(nng_msg *msg)
+{
+	nni_mqtt_proto_data *mqtt = nni_msg_get_proto_data(msg);
+	return mqtt != NULL ? mqtt->var_header.publish.notify_code : 0;
 }
 
 /**

@@ -137,6 +137,7 @@ nni_mqtt_connack_refusal(uint8_t buf[5], uint8_t ver, int reason)
 typedef struct mqtt_publish_vhdr_t {
 	mqtt_buf  topic_name;
 	uint8_t   proto_ver;
+	uint8_t   notify_code; // Local metadata on broker status notifications.
 	uint16_t  packet_id;
 	property *properties;
 } mqtt_publish_vhdr;
