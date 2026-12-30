@@ -1099,8 +1099,33 @@ open_config_own_cert(nng_tls_engine_config *cfg, const char *cert,
 */
 
 #else
+	// Present intermediates from certfile with this leaf. They are
+	// independent of the CA store used to verify the peer.
+	if (SSL_CTX_clear_chain_certs(cfg->ctx) != 1) {
+		rv = NNG_ECRYPTO;
+		goto error;
+	}
+	for (;;) {
+		ERR_clear_error();
+		X509 *extra = PEM_read_bio_X509(biocert, NULL, NULL, NULL);
+		if (extra == NULL) {
+			unsigned long err = ERR_peek_last_error();
+			if (ERR_GET_LIB(err) != ERR_LIB_PEM ||
+			    ERR_GET_REASON(err) != PEM_R_NO_START_LINE) {
+				rv = NNG_ECRYPTO;
+				goto error;
+			}
+			ERR_clear_error();
+			break;
+		}
+		int added = SSL_CTX_add1_chain_cert(cfg->ctx, extra);
+		X509_free(extra);
+		if (added != 1) {
+			rv = NNG_ECRYPTO;
+			goto error;
+		}
+	}
 	len = strlen(key);
-	log_warn("keylen:%d", len);
 	biokey = BIO_new_mem_buf(key, len);
 	if (!biokey) {
 		log_error("NNG-TLS-CFG-OWNCHAIN" "Failed to create key BIO");
