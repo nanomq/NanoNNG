@@ -2508,8 +2508,17 @@ conf_exchange_parse_ver2(conf *config, cJSON *jso)
 		node->encryption.enable  = false;
 		node->encryption.key     = NULL;
 
-		// An explicit uds_url selects a filesystem-backed NNG pair endpoint.
 		cJSON *uds = cJSON_GetObjectItem(node_item, "uds_url");
+		// Legacy IPC URLs keep the platform mode unless explicitly set.
+		// With a mode, normalize both aliases for the same UDS listener.
+		if (uds == NULL && cJSON_GetObjectItem(node_item, "permissions")) {
+			cJSON *legacy = cJSON_GetObjectItem(node_item, "exchange_url");
+			const char *url = cJSON_GetStringValue(legacy);
+			if (url != NULL && (strncmp(url, "ipc://", 6) == 0 ||
+			    strncmp(url, "unix://", 7) == 0)) {
+				uds = legacy;
+			}
+		}
 		node->uds_permissions = -1;
 		if (uds != NULL) {
 			node->exchange_url = nni_conf_uds_url(
@@ -2521,14 +2530,6 @@ conf_exchange_parse_ver2(conf *config, cJSON *jso)
 			}
 		} else {
 			hocon_read_str(node, exchange_url, node_item);
-			// Legacy IPC endpoints use the platform default unless a
-			// mode is explicitly requested.
-			if (node->exchange_url != NULL &&
-			    strncmp(node->exchange_url, "ipc://", 6) == 0 &&
-			    cJSON_GetObjectItem(node_item, "permissions") != NULL &&
-			    !uds_permissions(node_item, &node->uds_permissions)) {
-				config->uds_invalid = true;
-			}
 		}
 		hocon_read_num(node, limit_frequency, node_item);
 

@@ -542,6 +542,14 @@ test_conf_exchange_uds(void)
 		  "exchange_client.raw.permissions = \"0660\"", 0660, false },
 		{ "exchange_url = \"ipc:///tmp/query.sock\"\n"
 		  "exchange_client.raw.permissions = \"0688\"", -1, true },
+		{ "exchange_url = \"unix:///tmp/query.sock\"\n"
+		  "exchange_client.raw.permissions = \"0660\"", 0660, false },
+		{ "exchange_url = \"unix:///tmp/query.sock\"\n"
+		  "exchange_client.raw.permissions = \"0000\"", 0, false },
+		{ "exchange_url = \"unix:///tmp/query.sock\"\n"
+		  "exchange_client.raw.permissions = \"0688\"", -1, true },
+		{ "exchange_url = \"unix:///tmp/ignored.sock\"\n"
+		  "exchange_client.raw.uds_url = \"/tmp/query.sock\"", 0600, false },
 	};
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
 		char text[512];

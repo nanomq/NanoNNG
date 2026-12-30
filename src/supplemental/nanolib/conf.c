@@ -3717,6 +3717,7 @@ conf_bridge_node_init(conf_bridge_node *node)
 
 	node->bridge_aio   = NULL;
 	node->bridge_aio_count = 0;
+	node->resend_aio   = NULL;
 	node->bridge_arg   = NULL;
 
 	node->sqlite       = NULL;
