@@ -1676,125 +1676,80 @@ mqtts_tcptran_ep_cancel(nni_aio *aio, void *arg, int rv)
 	nni_mtx_unlock(&ep->mtx);
 }
 
-static void
-nng_dialer_reload_tls(conf_bridge_node *node, nni_dialer *ndialer)
+#ifdef NNG_HAVE_MQTT_BROKER
+// A TLS reconnect may race an HTTP read of the live bridge configuration.
+// Never free or modify its credential buffers while refreshing files.
+static int
+mqtts_load_tls_file(const conf_tls *tls, const char *path, char **buf)
 {
-	int             rv;
-	int             len;
-	nng_tls_config *cfg = NULL;
-	conf_tls       *tls = &node->tls;
-
-	if (node == NULL)
-		return;
-	nng_free(tls->key, sizeof(tls->key));
-	if (tls->keyfile) {
-		if (tls->cert_encrypted == false) {
-			len = file_load_data(tls->keyfile, (void **) &tls->key);
-			if (len == 0)
-				log_error("Read keyfile %s failed!", tls->keyfile);
-		} else {
+	if (path == NULL || path[0] == '\0') {
+		return (0);
+	}
+	if (!tls->cert_encrypted) {
+		return (file_load_data(path, (void **) buf) ? 0 : NNG_ECRYPTO);
+	}
 #ifdef SUPP_PARQUET
-			len = file_load_aes_decrypt(tls->keyfile,
-			    (void **) &tls->key, tls->encrypted_key.buf,
-			    tls->encrypted_key.length, tls->encrypt_method);
-			if (len == 0)
-				log_error("Read encrypted keyfile %s failed!", tls->keyfile);
+	return (file_load_aes_decrypt(path, (void **) buf, tls->encrypted_key.buf,
+	            tls->encrypted_key.length, tls->encrypt_method)
+	        ? 0 : NNG_ECRYPTO);
 #else
-			log_error("Recompile with Parquet enabled!");
+	return (NNG_ENOTSUP);
 #endif
-		}
-	} else {
-		log_warn("keyfile %s is null!", tls->keyfile);
-	}
-
-	nng_free(tls->cert, sizeof(tls->cert));
-	if (tls->certfile) {
-		if (tls->cert_encrypted == false) {
-			len = file_load_data(tls->certfile, (void **) &tls->cert);
-			if (len == 0)
-				log_error("Read certfile %s failed!", tls->certfile);
-		} else {
-#ifdef SUPP_PARQUET
-			len = file_load_aes_decrypt(tls->certfile,
-			    (void **) &tls->cert, tls->encrypted_key.buf,
-			    tls->encrypted_key.length, tls->encrypt_method);
-			if (len == 0)
-				log_error("Read encrypted certfile %s failed!", tls->certfile);
-#else
-			log_error("Recompile with Parquet enabled!");
-#endif
-		}
-	} else {
-		log_warn("certfile %s is null!", tls->certfile);
-	}
-
-	nng_free(tls->ca, sizeof(tls->ca));
-	if (tls->cafile) {
-		if (tls->cert_encrypted == false) {
-			len = file_load_data(tls->cafile, (void **) &tls->ca);
-			if (len == 0)
-				log_error("Read cafile %s failed!", tls->cafile);
-		} else {
-#ifdef SUPP_PARQUET
-			len = file_load_aes_decrypt(tls->cafile,
-			    (void **) &tls->ca, tls->encrypted_key.buf,
-			    tls->encrypted_key.length, tls->encrypt_method);
-			if (len == 0)
-				log_error("Read encrypted cafile %s failed!", tls->cafile);
-#else
-			log_error("Recompile with Parquet enabled!");
-#endif
-		}
-	} else {
-		log_error("cafile %s is null!", tls->cafile);
-	}
-
-	if (ndialer != NULL) {
-		nni_dialer_hold(ndialer);
-		rv = nni_dialer_getopt(
-		    ndialer, NNG_OPT_TLS_CONFIG, &cfg, NULL, NNI_TYPE_POINTER);
-		nni_dialer_rele(ndialer);
-	}
-	if (cfg != NULL)
-		nng_tls_config_free(cfg);
-	if ((rv = nng_tls_config_alloc(&cfg, NNG_TLS_MODE_CLIENT)) != 0) {
-		log_error("alloc tls config failed!");
-		return;
-	}
-
-	nng_tls_auth_mode auth_mode = tls->verify_peer
-	    ? NNG_TLS_AUTH_MODE_REQUIRED
-	    : NNG_TLS_AUTH_MODE_NONE;
-
-	if ((rv = nng_tls_config_auth_mode(cfg, auth_mode)) != 0) {
-		log_error("failed to set auth mode");
-		nng_tls_config_free(cfg);
-		return;
-	}
-
-	if (node->tls.cert != NULL && node->tls.key != NULL) {
-		if ((rv = nng_tls_config_own_cert(cfg, node->tls.cert,
-		         node->tls.key, node->tls.key_password)) != 0) {
-			log_error("restart tls config failed!");
-		}
-	}
-	if (node->tls.ca != NULL) {
-		if ((rv = nng_tls_config_ca_chain(cfg, node->tls.ca, NULL)) != 0) {
-			log_error("restart tls config failed!");
-		}
-	}
-	if (node->tls.sni != NULL) {
-		nng_tls_config_server_name(cfg, node->tls.sni);
-	}
-
-	if (ndialer != NULL) {
-		nni_dialer_hold(ndialer);
-		rv = nni_dialer_setopt(
-		    ndialer, NNG_OPT_TLS_CONFIG, &cfg, sizeof(cfg), NNI_TYPE_POINTER);
-		nni_dialer_rele(ndialer);
-	}
-	nng_tls_config_free(cfg);
 }
+
+// Called under ep->mtx. Install only a complete, validated configuration.
+static int
+mqtts_dialer_reload_tls(mqtts_tcptran_ep *ep)
+{
+	const conf_tls *tls;
+	nng_tls_config *cfg = NULL;
+	char *key = NULL, *cert = NULL, *ca = NULL;
+	const char *sni;
+	int rv;
+
+	if (ep->bridge_conf == NULL) {
+		return (0);
+	}
+	tls = &ep->bridge_conf->tls;
+	if ((rv = mqtts_load_tls_file(tls, tls->keyfile, &key)) != 0 ||
+	    (rv = mqtts_load_tls_file(tls, tls->certfile, &cert)) != 0) {
+		goto done;
+	}
+	if ((rv = mqtts_load_tls_file(tls, tls->cafile, &ca)) != 0 ||
+	    (rv = nng_tls_config_alloc(&cfg, NNG_TLS_MODE_CLIENT)) != 0 ||
+	    (rv = nng_tls_config_auth_mode(cfg, tls->verify_peer
+	            ? NNG_TLS_AUTH_MODE_REQUIRED : NNG_TLS_AUTH_MODE_NONE)) != 0) {
+		goto done;
+	}
+
+	const char *certificate = cert != NULL ? cert : tls->cert;
+	const char *private_key = key != NULL ? key : tls->key;
+	if (certificate != NULL && private_key != NULL &&
+	    (rv = nng_tls_config_own_cert(cfg, certificate, private_key,
+	         tls->key_password)) != 0) {
+		goto done;
+	}
+	const char *anchors = ca != NULL ? ca : tls->ca;
+	if (anchors != NULL &&
+	    (rv = nng_tls_config_ca_chain(cfg, anchors, NULL)) != 0) {
+		goto done;
+	}
+	sni = tls->sni != NULL && tls->sni[0] != '\0'
+	    ? tls->sni : ep->url->u_hostname;
+	if ((rv = nng_tls_config_server_name(cfg, sni)) == 0) {
+		rv = nng_stream_dialer_set_ptr(ep->dialer, NNG_OPT_TLS_CONFIG, cfg);
+	}
+
+done:
+	if (cfg != NULL) {
+		nng_tls_config_free(cfg);
+	}
+	nng_free(key, 0);
+	nng_free(cert, 0);
+	nng_free(ca, 0);
+	return (rv);
+}
+#endif
 
 static void
 mqtts_tcptran_ep_connect(void *arg, nni_aio *aio)
@@ -1802,15 +1757,7 @@ mqtts_tcptran_ep_connect(void *arg, nni_aio *aio)
 	mqtts_tcptran_ep *ep = arg;
 	int               rv;
 
-	if (ep->useraio != NULL) {
-		log_error("ep->useraio is not NULL 111");
-		// log_info("--------- useraio finished %p", aio);
-		// nni_aio_finish_error(aio, NNG_EBUSY);
-		return;
-	}
-
 	if (nni_aio_begin(aio) != 0) {
-		log_error("ep connect aio begin error");
 		return;
 	}
 	if (ep->closed) {
@@ -1830,26 +1777,28 @@ mqtts_tcptran_ep_connect(void *arg, nni_aio *aio)
 	nni_mtx_lock(&ep->mtx);
 	if (ep->closed) {
 		nni_mtx_unlock(&ep->mtx);
-		log_error("ep clsoed");
 		nni_aio_finish_error(aio, NNG_ECLOSED);
 		return;
 	}
 	if (ep->useraio != NULL) {
 		nni_mtx_unlock(&ep->mtx);
-		log_error("ep->useraio is not NULL");
-		// log_info("--------- useraio finished %p", aio);
-		// nni_aio_finish_error(aio, NNG_EBUSY);
+		nni_aio_finish_error(aio, NNG_EBUSY);
 		return;
 	}
 	if ((rv = nni_aio_schedule(aio, mqtts_tcptran_ep_cancel, ep)) != 0) {
 		nni_mtx_unlock(&ep->mtx);
-		log_error("aio schedule failed");
 		nni_aio_finish_error(aio, rv);
 		return;
 	}
 	ep->useraio = aio;
 #ifdef NNG_HAVE_MQTT_BROKER
-	nng_dialer_reload_tls(ep->bridge_conf, ep->ndialer);
+	if ((rv = mqtts_dialer_reload_tls(ep)) != 0) {
+		ep->useraio = NULL;
+		nni_mtx_unlock(&ep->mtx);
+		log_error("Bridge TLS reload failed (%d)", rv);
+		nni_aio_finish_error(aio, rv);
+		return;
+	}
 #endif
 	nng_stream_dialer_dial(ep->dialer, ep->connaio);
 	nni_mtx_unlock(&ep->mtx);

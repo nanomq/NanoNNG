@@ -14,3 +14,7 @@ nng_directory(mqtts)
 nng_sources_if(NNG_TRANSPORT_MQTT_TLS mqtt_tls.c)
 nng_headers_if(NNG_TRANSPORT_MQTT_TLS nng/mqtt/transport/tls/mqtt_tls.h)
 nng_defines_if(NNG_TRANSPORT_MQTT_TLS NNG_TRANSPORT_MQTT_TLS)
+if (NNG_ENABLE_TLS AND NOT NNG_TLS_ENGINE STREQUAL "none"
+    AND NNG_PROTO_MQTT_BROKER AND NNG_PROTO_MQTT_CLIENT)
+    nng_test_if(NNG_TRANSPORT_MQTT_TLS mqtt_tls_test)
+endif ()
