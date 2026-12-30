@@ -1,21 +1,12 @@
 #include "nng/supplemental/nanolib/conf.h"
 #include "nng/supplemental/nanolib/nanolib.h"
 
+#include "nng/supplemental/nanolib/cJSON.h"
+#include "nng/supplemental/nanolib/log.h"
 #include "nuts.h"
 
-#if defined(ENABLE_NANOMQ_TESTS)
-#define OLD_CONF_PATH                                            \
-	"../../../../../nng/src/supplemental/nanolib/test_conf/" \
-	"nmq_old_test.conf"
-#define CONF_PATH \
-	"../../../../../nng/src/supplemental/nanolib/test_conf/nmq_test.conf"
-#else
-#define OLD_CONF_PATH \
-	"../../../../src/supplemental/nanolib/test_conf/nmq_old_test.conf"
-#define CONF_PATH \
-	"../../../../src/supplemental/nanolib/test_conf/nmq_test.conf"
-#endif
-
+#define OLD_CONF_PATH NANOMQ_TEST_CONF_DIR "/nmq_old_test.conf"
+#define CONF_PATH NANOMQ_TEST_CONF_DIR "/nmq_test.conf"
 
 conf *
 get_test_conf(const char *conf_path)
@@ -81,6 +72,7 @@ test_conf_parse(void)
 	conf *conf = get_test_conf(OLD_CONF_PATH);
 	NUTS_TRUE(conf != NULL);
 	conf_parse(conf);
+	NUTS_ASSERT(conf->url != NULL);
 	NUTS_TRUE(strncmp(conf->url, "nmq-tcp://0.0.0.0:1883", 22) == 0);
 
 	print_conf(conf);
@@ -95,6 +87,7 @@ test_conf_parse_ver2(void)
 	conf *conf = get_test_conf(CONF_PATH);
 	NUTS_TRUE(conf != NULL);
 	conf_parse_ver2(conf, false);
+	NUTS_ASSERT(conf->url != NULL);
 	NUTS_TRUE(strncmp(conf->url, "nmq-tcp://0.0.0.0:1883", 22) == 0);
 
 	print_conf(conf);
@@ -296,6 +289,123 @@ test_get_time_days(void)
 	// If not supported, should fail gracefully
 }
 
+/** Verifies bridge TLS policy, defaults, and ownership of the SNI string. */
+void
+test_bridge_tls_verification_config(void)
+{
+	const char *cases[] = {
+	    "{\"verify_peer\":true,\"sni\":\"server.test\","
+	    "\"fail_if_no_peer_cert\":true}",
+	    "{\"verify_peer\":false,\"fail_if_no_peer_cert\":false}",
+	    "{}"
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		conf_bridge_node node = { 0 };
+		conf_sqlite      sqlite = { 0 };
+		cJSON           *obj = cJSON_Parse(
+		    "{\"test\":{\"server\":\"tls+nmq-tcp://server.test:8883\"}}");
+		cJSON           *tls = cJSON_Parse(cases[i]);
+
+		NUTS_ASSERT(obj != NULL && tls != NULL);
+		cJSON_AddItemToObject(cJSON_GetObjectItem(obj, "test"), "ssl", tls);
+		conf_bridge_node_init(&node);
+		// Explicit false must overwrite a previously enabled policy.
+		if (i == 1) {
+			node.tls.verify_peer = true;
+			node.tls.set_fail = true;
+		}
+		conf_bridge_node_parse(&node, &sqlite,
+		    cJSON_GetObjectItem(obj, "test"));
+		cJSON_Delete(obj);
+		NUTS_TRUE(node.tls.enable);
+		NUTS_TRUE(node.tls.verify_peer == (i == 0));
+		NUTS_TRUE(node.tls.set_fail == (i == 0));
+		if (i == 0) {
+			NUTS_TRUE(node.tls.sni != NULL);
+			if (node.tls.sni != NULL) {
+				NUTS_TRUE(strcmp(node.tls.sni, "server.test") == 0);
+			}
+		} else {
+			NUTS_TRUE(node.tls.sni == NULL);
+		}
+		conf_bridge_node_destroy(&node);
+		NUTS_TRUE(node.tls.sni == NULL);
+	}
+}
+
+static void
+test_bridge_parallel_config(void)
+{
+	const struct {
+		const char *value;
+		uint64_t expected;
+	} cases[] = {
+		{ "0", 2 }, { "3", 3 }, { "-1", UINT64_MAX },
+		{ "1.5", UINT64_MAX }, { "2147483648", UINT64_MAX },
+		{ "\"3\"", UINT64_MAX },
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		conf_bridge_node node = { 0 };
+		conf_sqlite defaults = { 0 };
+		cJSON *obj = cJSON_Parse(
+		    "{\"test\":{\"server\":\"mqtt-tcp://localhost:1883\"}}");
+		NUTS_ASSERT(obj != NULL);
+		cJSON *bridge = cJSON_GetObjectItem(obj, "test");
+		NUTS_ASSERT(cJSON_AddItemToObject(bridge, "max_parallel_processes",
+		    cJSON_Parse(cases[i].value)));
+		if (i < 2) {
+			NUTS_ASSERT(cJSON_AddNumberToObject(bridge,
+			    "max_send_queue_len", i == 0 ? 0 : 32) != NULL);
+		}
+		conf_bridge_node_init(&node);
+		conf_bridge_node_parse(&node, &defaults, bridge);
+		NUTS_ASSERT(node.ctx_msgs != NULL);
+		NUTS_TRUE(nng_lmq_cap(node.ctx_msgs) == (i == 0 ? 0 : i == 1 ? 32 : 24));
+		NUTS_TRUE(node.parallel == cases[i].expected);
+		NUTS_TRUE(node.bridge_aio_count == 0);
+		conf_bridge_node_destroy(&node);
+		cJSON_Delete(obj);
+	}
+}
+
+static void
+count_reload_log(log_event *ev)
+{
+	if (strcmp(ev->fmt, "reload marker") == 0) {
+		(*(int *) ev->udata)++;
+	}
+}
+
+static void
+test_conf_accounts_reload(void)
+{
+	conf *cfg = get_test_conf(NANOMQ_TEST_CONF_DIR "/nmq_http_accounts_test.conf");
+	NUTS_ASSERT(cfg != NULL);
+	conf_http_server *http = &cfg->http_server;
+	int logged = 0;
+	NUTS_PASS(log_add_callback(count_reload_log, &logged, NNG_LOG_WARN, NULL, NULL));
+	NUTS_PASS(conf_parse_reload(cfg, true));
+	NUTS_TRUE(conf_http_server_cred_check(http, "first:one", 9));
+	NUTS_TRUE(conf_http_server_cred_check(http, "paired:two", 10));
+	NUTS_TRUE(cfg->websocket.tls_enable && cfg->websocket.tls_url != NULL);
+	log_log(NNG_LOG_INFO, __FILE__, __LINE__, __func__, "reload marker");
+	NUTS_TRUE(logged == 0);
+
+	nng_strfree(cfg->conf_file);
+	cfg->conf_file = nng_strdup(NANOMQ_TEST_CONF_DIR "/nmq_http_replace_test.conf");
+	NUTS_PASS(conf_parse_reload(cfg, true));
+	NUTS_TRUE(conf_http_server_cred_check(http, "next:three", 10));
+	NUTS_TRUE(!conf_http_server_cred_check(http, "first:one", 9));
+	NUTS_TRUE(!conf_http_server_cred_check(http, "paired:two", 10));
+	NUTS_TRUE(!cfg->websocket.tls_enable && cfg->websocket.tls_url == NULL);
+	log_update_level(NNG_LOG_INFO);
+	log_log(NNG_LOG_INFO, __FILE__, __LINE__, __func__, "reload marker");
+	NUTS_TRUE(logged == 1);
+	log_clear_callback();
+	conf_fini(cfg);
+}
+
 static void
 test_bridge_send_queue(void)
 {
@@ -343,14 +453,6 @@ temp_config(const char *text)
 	conf *cfg = get_test_conf(path);
 	NUTS_ASSERT(cfg != NULL);
 	return cfg;
-}
-
-static void
-count_reload_log(log_event *ev)
-{
-	if (strcmp(ev->fmt, "reload marker") == 0) {
-		(*(int *) ev->udata)++;
-	}
 }
 
 static void
@@ -471,6 +573,8 @@ test_conf_uds_disabled(void)
 {
 	conf *cfg = parse_uds_config(
 	    "listeners.uds.enable = false\n"
+	    "listeners.wss.bind = \"127.0.0.1:8884/mqtt\"\n"
+	    "listeners.wss.enable = false\n"
 	    "listeners.tcp.primary.bind = \"127.0.0.1:1883\"\n"
 	    "listeners.tcp.other.bind = \"127.0.0.1:1884\"\n"
 	    "listeners.tcp.other.enable = false\n"
@@ -478,6 +582,7 @@ test_conf_uds_disabled(void)
 	    "http_server.uds_url = \"/tmp/rest.sock\"\n"
 	    "http_server.permissions = \"0000\"\n");
 	NUTS_TRUE(!cfg->uds_invalid && !cfg->uds_enable);
+	NUTS_TRUE(!cfg->websocket.tls_enable);
 	NUTS_TRUE(cfg->enable);
 	NUTS_ASSERT(cfg->tcp_list.count == 2);
 	NUTS_ASSERT(cfg->tcp_list.nodes[0]->enable !=
@@ -522,6 +627,10 @@ test_conf_uds_invalid(void)
 #endif
 
 NUTS_TESTS = {
+   {"reload accounts, WSS and logging", test_conf_accounts_reload},
+   {"bridge parallel config", test_bridge_parallel_config},
+   {"bridge TLS verification config", test_bridge_tls_verification_config},
+
    {"get size", test_get_size},
    {"get time", test_get_time},
    {"conf parse v2", test_conf_parse_ver2},

@@ -64,7 +64,7 @@ nni_strndup(const char *src, size_t n)
 {
 	size_t len = strnlen(src, n);
 	char *dst = NULL;
-	dst = malloc(len + 1);
+	dst = nni_alloc(len + 1);
 
 	if (!dst)
 		return NULL;

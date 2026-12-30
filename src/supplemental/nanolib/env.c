@@ -105,9 +105,9 @@ set_log_uds_addr(conf_log *log)
 	char *uds_addr = NULL;
 	set_string_var(&uds_addr, NANOMQ_LOG_UDS_ADDR);
 	if (uds_addr != NULL) {
-		log->uds_addr = nng_strdup(uds_addr);
+		nng_strfree(log->uds_addr);
+		log->uds_addr = uds_addr;
 	}
-	nng_strfree(uds_addr);
 }
 
 static void
@@ -176,6 +176,14 @@ read_env_pid_file()
 }
 
 void
+read_env_threads(conf *config)
+{
+	set_int_var(&config->num_taskq_thread, NANOMQ_NUM_TASKQ_THREAD);
+	set_int_var(&config->max_taskq_thread, NANOMQ_MAX_TASKQ_THREAD);
+}
+
+/** Applies supported environment variables to the NanoMQ configuration. */
+void
 read_env_conf(conf *config)
 {
 	set_string_var(&config->url, NANOMQ_BROKER_URL);
@@ -191,8 +199,7 @@ read_env_conf(conf *config)
 	}
 	set_bool_var(&config->uds_enable, NANOMQ_UDS_ENABLE);
 	set_bool_var(&config->daemon, NANOMQ_DAEMON);
-	set_int_var(&config->num_taskq_thread, NANOMQ_NUM_TASKQ_THREAD);
-	set_int_var(&config->max_taskq_thread, NANOMQ_MAX_TASKQ_THREAD);
+	read_env_threads(config);
 	set_long_var((long *) &config->parallel, NANOMQ_PARALLEL);
 	set_size_t_var(&config->property_size, NANOMQ_PROPERTY_SIZE);
 	set_long_var(

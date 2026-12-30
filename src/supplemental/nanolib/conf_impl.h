@@ -4,6 +4,7 @@
 
 #include "nng/supplemental/nanolib/conf.h"
 
-int nni_conf_parse_legacy(conf *);
+int  nni_conf_parse_legacy(conf *);
+void nni_conf_http_credentials_free(conf_http_server *);
 
 #endif
