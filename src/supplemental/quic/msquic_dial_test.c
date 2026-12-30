@@ -11,7 +11,9 @@
 #include "nng/mqtt/mqtt_client.h"
 #include "nng/mqtt/mqtt_quic_client.h"
 #include "nng/protocol/mqtt/mqtt_parser.h"
+#ifdef NNG_HAVE_MQTT_BROKER
 #include "nng/supplemental/nanolib/conf.h"
+#endif
 
 //static const char *quic_test_url  = "mqtt-quic://us.432121.xyz:14567";
 static const char *quic_test_url  = "mqtt-quic://13.49.223.253:14567";
@@ -321,6 +323,7 @@ test_msquic_app_sub(void)
 	*/
 }
 
+#ifdef NNG_HAVE_MQTT_BROKER
 // Match the REST bridge's temporary context without opening a connection.
 static void
 test_msquic_offline_bridge_subscription(void)
@@ -374,9 +377,12 @@ test_msquic_offline_bridge_subscription(void)
 	}
 	nng_aio_free(aio);
 }
+#endif
 
 TEST_LIST = {
+#ifdef NNG_HAVE_MQTT_BROKER
 	{ "offline QUIC bridge SUB and UNSUB", test_msquic_offline_bridge_subscription },
+#endif
 	{ "msquic stream layer connect refused", test_msquic_stream_conn_refused },
 	{ "msquic stream layer connection", test_msquic_stream_connect},
 	{ "msquic stream layer multi-stream", test_msquic_stream_multi_stream },

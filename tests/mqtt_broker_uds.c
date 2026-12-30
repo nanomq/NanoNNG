@@ -12,6 +12,9 @@
 #include <nng/protocol/mqtt/mqtt.h>
 #include <nng/protocol/mqtt/mqtt_parser.h>
 #include <nng/protocol/mqtt/nmq_mqtt.h>
+#ifdef NNG_HAVE_PAIR0
+#include <nng/protocol/pair0/pair.h>
+#endif
 #include <nng/supplemental/nanolib/conf.h>
 #include <nng/supplemental/nanolib/hash_table.h>
 #include <nng/supplemental/nanolib/mqtt_db.h>
@@ -48,7 +51,8 @@ uds_test_roundtrip(const char *path, int perms, mode_t expected_mode, uint8_t ve
 	const char  *payload = "hello-uds";
 
 	So(cfg != NULL);
-	conf_init(cfg);
+	conf_init_default(cfg);
+	So(conf_init_late(cfg) == 0);
 	dbtree_create(&db);
 	dbhash_init_cached_table();
 	dbhash_init_pipe_table();
@@ -107,7 +111,15 @@ uds_test_roundtrip(const char *path, int perms, mode_t expected_mode, uint8_t ve
 	So(conn_param_get_protover(cp) == ver);
 	So(strcmp((const char *) conn_param_get_ip_addr_v4(cp), "uds") == 0);
 
+	// REST enumerates the same UDS session through the broker snapshot.
 	pipe = nng_msg_get_pipe(rcvmsg);
+	nng_mqtt_pipe_snapshot snapshot = { 0 };
+	size_t                 size     = sizeof(snapshot);
+	So(nng_socket_get(bsock, NMQ_OPT_MQTT_PIPE_SNAPSHOT, &snapshot,
+	       &size) == 0);
+	So(snapshot.count == 1 && snapshot.ids[0] == pipe.id);
+	nng_mqtt_pipe_snapshot_free(&snapshot);
+
 	// The broker send hands the message to the transport synchronously.
 	nng_aio_set_msg(aio, rcvmsg);
 	nng_aio_set_prov_data(aio, &pipe.id);
@@ -156,6 +168,40 @@ uds_test_roundtrip(const char *path, int perms, mode_t expected_mode, uint8_t ve
 	dbtree_destory(db);
 }
 
+#ifdef NNG_HAVE_PAIR0
+static void
+uds_test_pair0_exchange(const char *path)
+{
+	char         url[256];
+	nng_socket   srv, cli;
+	nng_listener listener;
+	struct stat  st;
+	char         payload[] = "exchange-uds-ping";
+	char         received[sizeof(payload)];
+	size_t       size = sizeof(received);
+
+	snprintf(url, sizeof(url), "ipc://%s", path);
+	So(nng_pair0_open(&srv) == 0);
+	So(nng_listener_create(&listener, srv, url) == 0);
+	So(nng_listener_set_size(listener, NNG_OPT_RECVMAXSZ, UINT32_MAX) == 0);
+	So(nng_listener_set_int(listener, NNG_OPT_IPC_PERMISSIONS, 0666) == 0);
+	So(nng_listener_start(listener, 0) == 0);
+	So(stat(path, &st) == 0);
+	So((st.st_mode & 0777) == 0666);
+
+	So(nng_pair0_open(&cli) == 0);
+	So(nng_socket_set_ms(cli, NNG_OPT_SENDTIMEO, 2000) == 0);
+	So(nng_socket_set_ms(srv, NNG_OPT_RECVTIMEO, 2000) == 0);
+	So(nng_dial(cli, url, NULL, 0) == 0);
+	So(nng_send(cli, payload, sizeof(payload), 0) == 0);
+	So(nng_recv(srv, received, &size, 0) == 0);
+	So(size == sizeof(payload));
+	So(memcmp(received, payload, sizeof(payload)) == 0);
+	So(nng_close(cli) == 0);
+	So(nng_close(srv) == 0);
+}
+#endif
+
 TestMain("Broker-MQTT-UDS Transport", {
 	Convey("Round trip with MQTT 3.1.1 and MQTT 5", {
 		char dir[] = "/tmp/nng-uds-XXXXXX";
@@ -163,7 +209,19 @@ TestMain("Broker-MQTT-UDS Transport", {
 		So(mkdtemp(dir) != NULL);
 		snprintf(path, sizeof(path), "%s/mqtt.sock", dir);
 		uds_test_roundtrip(path, 0600, 0600, MQTT_PROTOCOL_VERSION_v311);
+		uds_test_roundtrip(path, 0660, 0660, MQTT_PROTOCOL_VERSION_v311);
+		uds_test_roundtrip(path, 0666, 0666, MQTT_PROTOCOL_VERSION_v311);
 		uds_test_roundtrip(path, 0660, 0660, MQTT_PROTOCOL_VERSION_v5);
 		So(rmdir(dir) == 0);
 	});
+#ifdef NNG_HAVE_PAIR0
+	Convey("Exchange pair0 permissions and receive limit over IPC", {
+		char dir[] = "/tmp/nng-exchange-XXXXXX";
+		char path[128];
+		So(mkdtemp(dir) != NULL);
+		snprintf(path, sizeof(path), "%s/exchange.sock", dir);
+		uds_test_pair0_exchange(path);
+		So(rmdir(dir) == 0);
+	});
+#endif
 })
