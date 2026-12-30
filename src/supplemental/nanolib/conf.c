@@ -1451,9 +1451,11 @@ print_parquet_conf(conf_parquet *parquet)
 	log_info("parquet encryption:       %s",
 	    encryption->enable ? "enable" : "disable");
 	if (encryption->enable) {
-		log_info("parquet encryption key:   %s",
+		log_info("parquet encryption key:   ***");
+		log_debug("parquet encryption key:   %s",
 		    conf_safe_str(encryption->key_cipher));
-		log_info("parquet encryption key_id:%s",
+		log_info("parquet encryption key_id:***");
+		log_debug("parquet encryption key_id:%s",
 		    conf_safe_str(encryption->key_id));
 		log_info("parquet encryption type:  %s",
 		    encryption->type == 0 ? "AES_GCM_V1" : "AES_GCM_CTR_V1");
