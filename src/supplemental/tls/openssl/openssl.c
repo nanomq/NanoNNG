@@ -469,14 +469,6 @@ open_conn_init(nng_tls_engine_conn *ec, void *tls, nng_tls_engine_config *cfg)
 	return (0);
 }
 
-static void
-open_conn_close(nng_tls_engine_conn *ec)
-{
-	trace("start");
-	SSL_shutdown(ec->ssl);
-	trace("end");
-}
-
 // Leave unaccepted ciphertext in the BIO. The transport may accept a
 // partial record, or no bytes at all, when its send buffer is full.
 static int
@@ -503,6 +495,21 @@ open_flush_wbio(nng_tls_engine_conn *ec)
 		}
 	}
 	return (available < 0 ? NNG_ECRYPTO : 0);
+}
+
+static void
+open_conn_close(nng_tls_engine_conn *ec)
+{
+	// Never append an alert behind a partially flushed TLS record.
+	if (!ec->ok || (SSL_get_shutdown(ec->ssl) & SSL_SENT_SHUTDOWN) ||
+	    open_flush_wbio(ec) != 0) {
+		return;
+	}
+	// SSL_shutdown writes close_notify to the memory BIO. Forward it
+	// before TCP closes, without waiting for the peer's reply.
+	ERR_clear_error();
+	(void) SSL_shutdown(ec->ssl);
+	(void) open_flush_wbio(ec);
 }
 
 static int

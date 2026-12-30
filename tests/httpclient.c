@@ -370,6 +370,7 @@ TestMain("HTTP Client", {
                     nng_http_conn_read_all(http, aio);
                     nng_aio_wait(aio);
                     So(nng_aio_result(aio) == 0);
+                    So(nng_aio_count(aio) == sz);
 
                     So(memcmp(data, "hello", 5) == 0); 
                 });
@@ -493,6 +494,7 @@ TestMain("HTTP Client", {
 	// Keep the peer and its I/O separate from the client's transaction.
 	nng_stream_listener *listener = NULL;
 	nng_stream          *peer = NULL;
+	nng_stream          *once = NULL;
 	nng_aio             *io = NULL;
 
 	Convey("Raw HTTP responses on a persistent connection", {
@@ -534,6 +536,29 @@ TestMain("HTTP Client", {
 			nng_http_req_free(req);
 			nng_http_res_free(res);
 			nng_url_free(url);
+		});
+
+		Convey("One-off client transaction reads a chunked body", {
+			// The client API opens its own connection.
+			nng_stream_listener_accept(listener, io);
+			nng_http_client_transact(cli, req, res, aio);
+			nng_aio_wait(io);
+			So(nng_aio_result(io) == 0);
+			once = nng_aio_get_output(io, 0);
+			Reset({ nng_stream_free(once); });
+			So(raw_read_req(once, io, host) == 0);
+			for (int i = 0; chunked_reply[i] != NULL; i++) {
+				const char *part = chunked_reply[i];
+				So(raw_write_all(once, io, part, strlen(part)) == 0);
+			}
+			nng_aio_wait(aio);
+			So(nng_aio_result(aio) == 0);
+			So(nng_http_res_get_status(res) == 200);
+			const char *type = nng_http_res_get_header(res, "Content-Type");
+			So(type != NULL && strcmp(type, "text/plain") == 0);
+			nng_http_res_get_data(res, &data, &sz);
+			So(sz == strlen(chunked_body));
+			So(memcmp(data, chunked_body, sz) == 0);
 		});
 
 		Convey("Interim responses, chunked body and redirect", {

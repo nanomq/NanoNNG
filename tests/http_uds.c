@@ -249,6 +249,7 @@ TestMain("HTTP over UDS", {
 		snprintf(path, sizeof(path), "%s/rest.sock", dir);
 		run_http_uds_test(path, 0600);
 		run_http_uds_test(path, 0660);
+		run_http_uds_test(path, 0666);
 		So(rmdir(dir) == 0);
 	});
 	Convey("Distinct paths and TCP use separate servers", {
