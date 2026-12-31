@@ -67,6 +67,10 @@ NNG_DECL void    conn_param_clone(conn_param *cparam);
 NNG_DECL void    conn_param_apply_mount_point(
     conn_param *cparam, const char *mount_point);
 NNG_DECL int     conn_param_ref(conn_param *cparam);
+// For a connection's ordered inbound PUBLISH stream. Free a returned
+// topic with nng_strfree. An unmapped alias returns NULL.
+NNG_DECL int conn_param_set_topic_alias(conn_param *, uint16_t, const char *);
+NNG_DECL char *conn_param_get_topic_alias(conn_param *, uint16_t);
 NNG_DECL int     ws_msg_adaptor(uint8_t *packet, nng_msg *dst);
 
 // parser

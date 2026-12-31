@@ -93,18 +93,27 @@ nni_pipe_find(nni_pipe **pp, uint32_t id)
 	return (p == NULL ? NNG_ENOENT : 0);
 }
 
-// Snapshot the wire state without retaining a pipe for a later send.
-bool
-nni_pipe_is_online(uint32_t id)
+// The caller pins the nonempty list. Use one pipe table lookup pass for
+// both selection and cursor advancement. A later send can still race close.
+size_t
+nni_pipe_select_online(const uint32_t *ids, size_t n, size_t *cursor)
 {
-	nni_pipe *p;
-	bool      online;
-
 	nni_mtx_lock(&pipes_lk);
-	p = nni_id_get(&pipes, id);
-	online = p != NULL && !nni_pipe_is_closed(p) && !nni_pipe_get_status(p);
+	size_t start = *cursor % n;
+	size_t i     = start;
+	do {
+		nni_pipe *p = nni_id_get(&pipes, ids[i]);
+		if (p != NULL && !nni_pipe_is_closed(p) && !nni_pipe_get_status(p)) {
+			break;
+		}
+		if (++i == n) {
+			i = 0;
+		}
+	} while (i != start);
+	// All offline: rotate through the cached sessions as well.
+	*cursor = i + 1;
 	nni_mtx_unlock(&pipes_lk);
-	return online;
+	return i;
 }
 
 void

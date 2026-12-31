@@ -19,9 +19,6 @@
 #include "nng/protocol/mqtt/mqtt_parser.h"
 
 
-#define ROUND_ROBIN
-// #define RANDOM
-
 typedef struct dbtree_node dbtree_node;
 
 struct dbtree_node {
@@ -29,12 +26,12 @@ struct dbtree_node {
 	int      plus;
 	int      well;
 	nng_msg *retain;
-	size_t   shared_next; // protected by node rwlock
+	size_t   shared_next; // Accessed only by nni_pipe_select_online.
 	cvector(uint32_t) clients;
 	cvector(dbtree_node *) child;
-	nni_rwlock rwlock;
 };
 
+// Writers hold the tree lock for all node and client-list changes.
 struct dbtree {
 	dbtree_node *root;
 	nni_rwlock   rwlock;
@@ -384,8 +381,6 @@ dbtree_node_new(char *topic)
 	node->clients = NULL;
 	node->well    = -1;
 	node->plus    = -1;
-
-	nni_rwlock_init(&node->rwlock);
 	return node;
 }
 
@@ -403,7 +398,6 @@ dbtree_node_free(dbtree_node *node)
 			nni_strfree(node->topic);
 			node->topic = NULL;
 		}
-		nni_rwlock_fini(&node->rwlock);
 		nni_free(node, sizeof(dbtree_node));
 		node = NULL;
 	}
@@ -497,7 +491,6 @@ dbtree_destory(dbtree *db)
 static void *
 insert_client_cb(dbtree_node *node, void *pipe_id)
 {
-	nni_rwlock_wrlock(&(node->rwlock));
 	size_t index = 0;
 	if (false ==
 	    binary_search_uint32(
@@ -510,7 +503,6 @@ insert_client_cb(dbtree_node *node, void *pipe_id)
 			    node->clients, index, *(uint32_t *) pipe_id);
 		}
 	}
-	nni_rwlock_unlock(&(node->rwlock));
 	return NULL;
 }
 
@@ -818,26 +810,12 @@ shared_index(dbtree_node *node)
 		return 0;
 	}
 
-	// The tree read lock pins the client list. Serialize only the cursor
-	// for this filter so offline gaps do not skew round robin.
-	nni_rwlock_wrlock(&node->rwlock);
 #ifdef RANDOM
-	size_t start = (size_t) rand() % n;
-#elif defined(ROUND_ROBIN)
-	size_t start = node->shared_next % n;
+	size_t start = (size_t) rand();
+	return nni_pipe_select_online(node->clients, n, &start);
+#else
+	return nni_pipe_select_online(node->clients, n, &node->shared_next);
 #endif
-	size_t i = start;
-	while (!nni_pipe_is_online(node->clients[i])) {
-		if (++i == n) {
-			i = 0;
-		}
-		if (i == start) {
-			break;
-		}
-	}
-	node->shared_next = i + 1;
-	nni_rwlock_unlock(&node->rwlock);
-	return i;
 }
 
 // Deduplicate across matching filters, selecting one member per shared filter.
@@ -934,7 +912,6 @@ delete_dbtree_client(dbtree_node *node, uint32_t pipe_id)
 	size_t index = 0;
 	void * ctxt  = NULL;
 
-	nni_rwlock_wrlock(&(node->rwlock));
 	if (true ==
 	    binary_search_uint32(node->clients, 0, &index, pipe_id, ids_cmp)) {
 		cvector_erase(node->clients, (size_t) index);
@@ -955,7 +932,6 @@ delete_dbtree_client(dbtree_node *node, uint32_t pipe_id)
 		}
 	}
 
-	nni_rwlock_unlock(&(node->rwlock));
 	return ctxt;
 }
 
@@ -968,7 +944,6 @@ delete_dbtree_client(dbtree_node *node, uint32_t pipe_id)
 static int
 delete_dbtree_node(dbtree_node *node, size_t index)
 {
-	nni_rwlock_wrlock(&(node->rwlock));
 	dbtree_node *node_t = node->child[index];
 	// TODO plus && well
 
@@ -1006,7 +981,6 @@ delete_dbtree_node(dbtree_node *node, size_t index)
 		node->child = NULL;
 	}
 
-	nni_rwlock_unlock(&(node->rwlock));
 	return 0;
 }
 
@@ -1102,14 +1076,11 @@ insert_dbtree_retain(dbtree_node *node, void *args)
 {
 	nng_msg *retain = (nng_msg *) args;
 	void *             ret    = NULL;
-	nni_rwlock_wrlock(&(node->rwlock));
 	if (node->retain != NULL) {
 		ret = node->retain;
 	}
 
 	node->retain = retain;
-
-	nni_rwlock_unlock(&(node->rwlock));
 
 	return ret;
 }

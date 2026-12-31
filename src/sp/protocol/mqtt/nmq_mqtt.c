@@ -54,10 +54,10 @@ struct nano_ctx {
 // nano_sock is our per-socket protocol private structure.
 struct nano_sock {
 	nni_mtx        lk;
+	nni_cv         session_cv;
 	nni_msg       *pingmsg;
 	nni_atomic_int ttl;
-	nni_id_map     pipes;
-	nni_id_map     cached_sessions;
+	nni_id_map     pipes; // Both live and cached sessions, keyed by client ID.
 	nni_lmq        waitlmq;   // Broker events waiting for a receiver
 	nni_list       recvpipes; // list of pipes with data to receive
 	nni_list       recvq;
@@ -101,20 +101,6 @@ struct nano_pipe {
 	nni_list_node rnode;
 	nni_atomic_bool closed; // wire closed, even if the session survives
 };
-
-// Flush lmq and conn_param
-void
-nano_nni_lmq_flush(nni_lmq *lmq, bool cp)
-{
-	while (lmq->lmq_len > 0) {
-		nng_msg *msg = lmq->lmq_msgs[lmq->lmq_get++];
-		lmq->lmq_get &= lmq->lmq_mask;
-		lmq->lmq_len--;
-		if (cp)
-			conn_param_free(nni_msg_get_conn_param(msg));
-		nni_msg_free(msg);
-	}
-}
 
 // A queued event owns one connection reference. A terminal disconnect
 // transfers the session itself as well as the application's receive reference.
@@ -189,18 +175,30 @@ nano_will_due(nano_pipe *p, nni_time now)
 	}
 }
 
-// Caller holds broker->lk. Serialize the last cache write with retirement.
+// Caller holds broker->lk and has checked that p still owns this ID.
+static void
+nano_session_remove(nano_pipe *p, bool discard_qos)
+{
+	nano_sock *s = p->broker;
+	nni_id_remove(&s->pipes, p->id);
+	nng_atomic_set(s->conf->lc, nni_id_count(&s->pipes));
+	if (s->conf->db_root != NULL) {
+		dbhash_retire_subscriptions(s->conf->db_root, p->id, p->conn_param);
+	}
+	if (discard_qos && s->conf->sqlite.enable) {
+		nni_qos_db_remove_pipe(true, p->nano_qos_db, p->id);
+	}
+}
+
 static void
 nano_session_retire(nano_pipe *p)
 {
-	nano_sock *s = p->broker;
-
+	// Serialize the last cache write with retirement.
 	nni_mtx_lock(&p->lk);
 	p->event = true;
 	nni_atomic_set_bool(&p->pipe->cache, false);
 	nni_mtx_unlock(&p->lk);
-	nni_id_remove(&s->cached_sessions, p->id);
-	nni_qos_db_remove_pipe(s->conf->sqlite.enable, p->nano_qos_db, p->id);
+	nano_session_remove(p, true);
 }
 
 static void
@@ -225,7 +223,7 @@ nano_pipe_timer_cb(void *arg)
 		nni_mtx_lock(&sock->lk);
 		// A completed tick can race handoff. Shutdown can also start
 		// while the first close is still installing the cached pipe.
-		if (nni_id_get(&sock->cached_sessions, p->id) != p ||
+		if (nni_id_get(&sock->pipes, p->id) != p || !nni_pipe_get_status(npipe) ||
 		    nni_sock_is_closing(npipe->p_sock)) {
 			nni_mtx_unlock(&sock->lk);
 			nni_pipe_close(npipe);
@@ -434,6 +432,13 @@ nano_ctx_send(void *arg, nni_aio *aio)
 	// 2 locks here cause performance degradation
 	nni_mtx_lock(&p->lk);
 	nni_mtx_unlock(&s->lk);
+	// Replies belong to the requesting connection. Fanout PUBLISHes
+	// carry the publisher's connection instead.
+	if (nni_msg_get_type(msg) != CMD_PUBLISH &&
+	    nni_msg_get_conn_param(msg) != NULL &&
+	    nni_msg_get_conn_param(msg) != p->conn_param) {
+		goto drop;
+	}
 	if (p->disconnect_pending &&
 	    (!nano_is_qos_publish(msg) || !nano_session_persistent(p->conn_param))) {
 		goto drop;
@@ -503,13 +508,17 @@ nano_sock_fini(void *arg)
 	}
 #endif
 	nni_id_map_fini(&s->pipes);
-	nni_id_map_fini(&s->cached_sessions);
 	// flush msg and conn params in waitlmq
-	nano_nni_lmq_flush(&s->waitlmq, true);
+	nni_msg *msg;
+	while (nni_lmq_get(&s->waitlmq, &msg) == 0) {
+		conn_param_free(nni_msg_get_conn_param(msg));
+		nni_msg_free(msg);
+	}
 	nni_lmq_fini(&s->waitlmq);
 	nano_ctx_fini(&s->ctx);
 	nni_pollable_fini(&s->writable);
 	nni_pollable_fini(&s->readable);
+	nni_cv_fini(&s->session_cv);
 	nni_mtx_fini(&s->lk);
 
 	conf_fini(s->conf);
@@ -524,9 +533,9 @@ nano_sock_init(void *arg, nni_sock *sock)
 	NNI_ARG_UNUSED(sock);
 
 	nni_mtx_init(&s->lk);
+	nni_cv_init(&s->session_cv, &s->lk);
 
 	nni_id_map_init(&s->pipes, 0, 0, false);
-	nni_id_map_init(&s->cached_sessions, 0, 0, false);
 	nni_lmq_init(&s->waitlmq, 256);
 	NNI_LIST_INIT(&s->recvq, nano_ctx, rqnode);
 	NNI_LIST_INIT(&s->recvpipes, nano_pipe, rnode);
@@ -829,7 +838,14 @@ retry:
 	}
 
 	log_debug("change p_id by hashing %d rv %d", clientid_key, rv);
-	old = nni_id_get(&s->cached_sessions, p->id);
+	old = nni_id_get(&s->pipes, p->id);
+	if (old != NULL && !nni_pipe_get_status(old->pipe)) {
+		// set_pid requested close, but a concurrent close may already
+		// own the wire and still be waiting to cache or remove this ID.
+		nni_cv_wait(&s->session_cv);
+		nni_mtx_unlock(&s->lk);
+		goto retry;
+	}
 	if (old != NULL && !p->conn_param->clean_start &&
 	    old->expires_at > nni_clock() &&
 	    nmq_session_compare(old->conn_param, p->conn_param)) {
@@ -865,10 +881,12 @@ retry:
 		// Only the retired connection should suppress its disconnect event.
 		nmq_connack_session(msg, true);
 		old->event = false;
+		if (s->conf->db_root != NULL) {
+			dbhash_retire_subscriptions(NULL, p->id, old->conn_param);
+		}
 		// A Will already due belongs to the old connection. A future
 		// one is cancelled by resumption when we retire its timer.
 		nano_will_due(old, nni_clock());
-		nni_id_remove(&s->cached_sessions, p->id);
 	} else if (old != NULL) {
 		nano_session_retire(old);
 		log_info("cleaning session %u from cache", p->pipe->p_id);
@@ -924,7 +942,6 @@ end:
 static inline void
 close_pipe(nano_pipe *p)
 {
-	nano_pipe *t = NULL;
 	nano_sock *s = p->broker;
 
 	nni_atomic_set_bool(&p->closed, true);
@@ -947,18 +964,11 @@ close_pipe(nano_pipe *p)
 		// The sender or a reconnect will cache the queued QoS deliveries.
 		return;
 	}
-	// only remove matched pipe, could have been overwritten
-	t = nni_id_get(&s->pipes, nni_pipe_id(p->pipe));
-	if (t == p) {
-		// Nonpersistent sessions have no timer to retire their SQLite
-		// records. Check identity before deleting, including on shutdown.
-		if (s->conf->sqlite.enable && !nano_session_persistent(p->conn_param)) {
-			nni_qos_db_remove_pipe(true, p->nano_qos_db, p->id);
-		}
-		nni_id_remove(&s->pipes, nni_pipe_id(p->pipe));
-		nng_atomic_set(s->conf->lc, nni_id_count(&s->pipes));
+	// A handoff or expiry may already have replaced or removed this pipe.
+	if (nni_id_get(&s->pipes, p->id) == p) {
+		nano_session_remove(p, !nano_session_persistent(p->conn_param));
 	}
-	nano_nni_lmq_flush(&p->rlmq, false);
+	nni_lmq_flush(&p->rlmq);
 }
 
 static bool
@@ -980,15 +990,11 @@ nano_pipe_close(void *arg)
 	nni_mtx_lock(&s->lk);
 	nni_mtx_lock(&p->lk);
 	if (!p->admitted || nni_sock_is_closing(npipe->p_sock)) {
-		if (nni_atomic_get_bool(&npipe->cache)) {
-			nni_id_remove(&s->cached_sessions, p->id);
-			nni_atomic_set_bool(&npipe->cache, false);
-		}
+		nni_atomic_set_bool(&npipe->cache, false);
 		p->event = false;
 	} else if (!nni_atomic_get_bool(&p->closed) &&
 	    nano_session_persistent(p->conn_param) &&
-	    nni_id_get(&s->pipes, p->id) == p &&
-	    nni_id_set(&s->cached_sessions, p->id, p) == 0) {
+	    nni_id_get(&s->pipes, p->id) == p) {
 		nni_time now = nni_clock();
 		uint32_t expiry = cp->session_expiry_interval;
 		p->event = false;
@@ -1007,6 +1013,7 @@ nano_pipe_close(void *arg)
 		nni_aio_abort(&p->aio_timer, 0);
 	}
 	close_pipe(p);
+	nni_cv_wake(&s->session_cv);
 	if (nni_atomic_get_bool(&npipe->cache)) {
 		nni_atomic_set_bool(&npipe->p_closed, false);
 		nni_mtx_unlock(&p->lk);
@@ -1107,15 +1114,9 @@ nano_pipe_send_cb(void *arg)
 		}
 		// Cached sessions still need this sender for offline QoS.
 	}
-	// Only synchronous disk writes can monopolize the pipe for a long
-	// time. In-memory deliveries on independent sessions stay parallel.
-	if (p->broker->conf->sqlite.enable && nni_atomic_get_bool(&p->pipe->cache)) {
-		nni_mtx_lock(&p->broker->lk);
-		nni_mtx_lock(&p->lk);
-		nni_mtx_unlock(&p->broker->lk);
-	} else {
-		nni_mtx_lock(&p->lk);
-	}
+	// The active callback pins p. Handoff and retirement both take
+	// p->lk before moving its queue or disabling cache writes.
+	nni_mtx_lock(&p->lk);
 
 	nni_aio_set_prov_data(&p->aio_send, 0);
 	while (p->connacked && nni_lmq_get(&p->rlmq, &msg) == 0) {
@@ -1364,9 +1365,12 @@ nano_pipe_recv_cb(void *arg)
 						cparam->session_expiry_interval = expiry;
 					}
 				}
-				if (rv == 0 &&
-				    mqtt->var_header.disconnect.reason_code == 0) {
-					cparam->will_flag = 0;
+				if (rv == 0) {
+					uint8_t reason = mqtt->var_header.disconnect.reason_code;
+					nni_atomic_set(&p->reason_code, reason);
+					if (reason == 0) {
+						cparam->will_flag = 0;
+					}
 				}
 			} else {
 				nni_atomic_set(

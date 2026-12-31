@@ -128,6 +128,8 @@ struct conn_param {
 	uint8_t            req_problem_info;
 	uint8_t            payload_format_indicator;
 	void              *nano_qos_db; // 'sqlite' or 'nni_id_hash_map'
+	struct nni_id_map *topic_aliases; // Inbound PUBLISH stream only.
+	bool               subscriptions_closed; // Under the subscription table lock.
 	bool               assignedid;
 	uint32_t           will_delay_seconds; // Duration from CONNECT
 	struct mqtt_string pro_name;

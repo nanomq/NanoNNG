@@ -326,6 +326,57 @@ test_session_expiry_shared_payload(void)
 	nni_mqtt_qos_db_close(db);
 }
 
+typedef struct {
+	sqlite3 *db;
+	uint32_t pipe;
+} qos_writer;
+
+static void
+write_deliveries(void *arg)
+{
+	qos_writer *w = arg;
+	for (uint16_t i = 1; i <= 32; i++) {
+		nni_msg *msg;
+		if (nni_msg_alloc(&msg, 0) != 0) {
+			return;
+		}
+		nni_msg_header_append(msg, "header", 6);
+		nni_msg_append(msg, &w->pipe, sizeof(w->pipe));
+		nni_msg_set_timestamp(msg, i);
+		nni_mqtt_qos_db_set(w->db, w->pipe, i, msg);
+		nni_msg_free(msg);
+	}
+}
+
+static void
+test_parallel_deliveries(void)
+{
+	sqlite3 *db = NULL;
+	nni_mqtt_qos_db_init(&db, NULL, test_db, true);
+	qos_writer writers[] = { { db, 101 }, { db, 102 } };
+	nng_thread *threads[2];
+	nni_mqtt_qos_db_set_pipe(db, 101, "writer-a");
+	nni_mqtt_qos_db_set_pipe(db, 102, "writer-b");
+	for (unsigned j = 0; j < 2; j++) {
+		NUTS_PASS(nng_thread_create(&threads[j], write_deliveries, &writers[j]));
+	}
+	for (unsigned j = 0; j < 2; j++) {
+		nng_thread_destroy(threads[j]);
+	}
+	for (unsigned j = 0; j < 2; j++) {
+		uint32_t pipe = writers[j].pipe;
+		for (uint16_t i = 1; i <= 32; i++) {
+			nni_msg *msg = nni_mqtt_qos_db_get(db, pipe, i);
+			NUTS_ASSERT(msg != NULL && nni_msg_len(msg) == sizeof(pipe));
+			NUTS_TRUE(memcmp(nni_msg_body(msg), &pipe, sizeof(pipe)) == 0);
+			NUTS_TRUE(nni_msg_get_timestamp(msg) == i);
+			nni_msg_free(msg);
+		}
+		nni_mqtt_qos_db_remove_pipe(db, pipe);
+	}
+	nni_mqtt_qos_db_close(db);
+}
+
 void
 test_pipe_update_all(void)
 {
@@ -999,6 +1050,7 @@ TEST_LIST = {
 	{ "db_get_one_pipe_rebind", test_qos_db_get_one_pipe_rebind },
 	{ "db_remove_by_pipe", test_qos_db_remove_by_pipe },
 	{ "session expiry preserves shared payload", test_session_expiry_shared_payload },
+	{ "concurrent writes keep their own payload", test_parallel_deliveries },
 	{ "db_set_retain", test_set_retain_msg },
 	{ "db_get_retain", test_get_retain_msg },
 	{ "db_find_retain", test_find_retain_msg },

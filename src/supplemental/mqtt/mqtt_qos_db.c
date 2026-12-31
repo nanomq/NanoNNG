@@ -587,7 +587,13 @@ nni_mqtt_qos_db_set(
 {
 	uint8_t  qos = MQTT_DB_GET_QOS_BITS(msg);
 	nni_msg *m   = MQTT_DB_GET_MSG_POINTER(msg);
+	// A shared connection serializes individual SQLite calls. Keep the
+	// payload lookup/insert and its delivery reference together as well:
+	// another pipe can insert a row or expire the last reference in between.
+	sqlite3_mutex *mutex = sqlite3_db_mutex(db);
+	sqlite3_mutex_enter(mutex);
 	set_main(db, pipe_id, packet_id, qos, m);
+	sqlite3_mutex_leave(mutex);
 }
 
 static void

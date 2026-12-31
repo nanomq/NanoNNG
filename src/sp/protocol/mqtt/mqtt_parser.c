@@ -824,74 +824,44 @@ nmq_connack_session(nng_msg *msg, bool session)
 	}
 }
 
-static void
-conn_param_init(conn_param *cparam)
-{
-	cparam->pro_ver         = 0;
-	cparam->con_flag        = 0;
-	cparam->pro_name.len    = 0;
-	cparam->pro_name.body   = NULL;
-	cparam->clientid.len    = 0;
-	cparam->clientid.body   = NULL;
-	cparam->will_flag       = 0;
-	cparam->will_qos        = 0;
-	cparam->will_retain     = 0;
-	cparam->will_topic.body = NULL;
-	cparam->will_topic.len  = 0;
-	cparam->will_msg.body   = NULL;
-	cparam->will_msg.len    = 0;
-	cparam->username.body   = NULL;
-	cparam->username.len    = 0;
-	cparam->password.body   = NULL;
-	cparam->password.len    = 0;
-	cparam->assignedid      = false;
-
-	memset(cparam->ip_addr_v4, '\0', 16);
-	memset(cparam->server_port, '\0', 8);
-	cparam->tls_peer_cn = NULL;
-	cparam->tls_subject = NULL;
-	cparam->mount_point = NULL;
-
-	// MQTT_v5 Variable header
-	cparam->session_expiry_interval = 0;
-	cparam->rx_max                  = 65535;
-	cparam->max_packet_size         = 0;
-	cparam->topic_alias_max         = 0;
-	cparam->req_resp_info           = 0;
-	cparam->req_problem_info        = 1;
-	cparam->auth_method             = NULL;
-	cparam->auth_data               = NULL;
-	cparam->user_property           = NULL;
-
-	// MQTT_v5 Will property ralation
-	cparam->will_delay_interval      = 0;
-	cparam->will_delay_seconds       = 0;
-	cparam->payload_format_indicator = 0;
-	cparam->msg_expiry_interval      = 0;
-	cparam->content_type             = NULL;
-	cparam->resp_topic               = NULL;
-	cparam->corr_data                = NULL;
-	cparam->payload_user_property    = NULL;
-
-	cparam->prop_len        = 0;
-	cparam->properties      = NULL;
-	cparam->will_prop_len   = 0;
-	cparam->will_properties = NULL;
-	cparam->nano_qos_db     = NULL;
-}
-
 int
 conn_param_alloc(conn_param **cparamp)
 {
-	conn_param *new_cp;
-	if ((new_cp = nng_alloc(sizeof(conn_param))) == NULL) {
-		return (NNG_ENOMEM);
+	return nni_mqtt_conn_param_alloc(cparamp);
+}
+
+// Only the ordered PUBLISH receive path uses this map. A resumed session
+// gets a new conn_param, so it never observes the previous wire's aliases.
+int
+conn_param_set_topic_alias(conn_param *cp, uint16_t alias, const char *topic)
+{
+	if (cp == NULL || alias == 0 || topic == NULL || topic[0] == 0) {
+		return NNG_EINVAL;
 	}
-	nni_atomic_init(&new_cp->refcnt);
-	nni_atomic_set(&new_cp->refcnt, 1);
-	conn_param_init(new_cp);
-	*cparamp = new_cp;
+	if (cp->topic_aliases == NULL) {
+		if ((cp->topic_aliases = NNI_ALLOC_STRUCT(cp->topic_aliases)) == NULL) {
+			return NNG_ENOMEM;
+		}
+		nni_id_map_init(cp->topic_aliases, 1, UINT16_MAX, false);
+	}
+	char *old = nni_id_get(cp->topic_aliases, alias);
+	char *copy = nni_strdup(topic);
+	if (copy == NULL || nni_id_set(cp->topic_aliases, alias, copy) != 0) {
+		nni_strfree(copy);
+		return NNG_ENOMEM;
+	}
+	nni_strfree(old);
 	return 0;
+}
+
+char *
+conn_param_get_topic_alias(conn_param *cp, uint16_t alias)
+{
+	if (cp == NULL || cp->topic_aliases == NULL) {
+		return NULL;
+	}
+	const char *topic = nni_id_get(cp->topic_aliases, alias);
+	return topic == NULL ? NULL : nni_strdup(topic);
 }
 
 void
@@ -904,6 +874,15 @@ conn_param_free(conn_param *cparam)
 		return;
 	}
 	log_trace("destroy conn param %p", cparam);
+	if (cparam->topic_aliases != NULL) {
+		uint32_t cursor = 0;
+		void    *topic;
+		while (nni_id_visit(cparam->topic_aliases, NULL, &topic, &cursor)) {
+			nni_strfree(topic);
+		}
+		nni_id_map_fini(cparam->topic_aliases);
+		NNI_FREE_STRUCT(cparam->topic_aliases);
+	}
 	nng_free(cparam->pro_name.body, cparam->pro_name.len);
 	nng_free(cparam->clientid.body, cparam->clientid.len);
 	nng_free(cparam->will_topic.body, cparam->will_topic.len);

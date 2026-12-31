@@ -1105,6 +1105,22 @@ mqtt_dup_connect_field(const mqtt_buf *field)
 	return copy;
 }
 
+// Broker and bridge connections share the same lifetime and MQTT defaults.
+int
+nni_mqtt_conn_param_alloc(conn_param **out)
+{
+	conn_param *cp = NNI_ALLOC_STRUCT(cp);
+	if (cp == NULL) {
+		return NNG_ENOMEM;
+	}
+	nni_atomic_init(&cp->refcnt);
+	nni_atomic_set(&cp->refcnt, 1);
+	cp->rx_max = UINT16_MAX;
+	cp->req_problem_info = 1;
+	*out = cp;
+	return 0;
+}
+
 /**
  * @brief alloc and set a new connection parameters from CONNECT msg
  * 	  be aware of the life & memory cycle of this conn_param!
@@ -1117,14 +1133,9 @@ nni_get_conn_param_from_msg(nni_msg *msg)
 	conn_param *conn_ctx;
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
 
-	// alloc a new conn_param
-	if ((conn_ctx = nng_alloc(sizeof(conn_param))) == NULL) {
+	if (nni_mqtt_conn_param_alloc(&conn_ctx) != 0) {
 		return NULL;
 	}
-	conn_ctx->tls_peer_cn = NULL;
-	conn_ctx->tls_subject = NULL;
-	nni_atomic_init(&conn_ctx->refcnt);
-	nni_atomic_set(&conn_ctx->refcnt, 1);
 
 	conn_ctx->pro_ver    = nni_mqtt_msg_get_connect_proto_version(msg);
 	memcpy(&conn_ctx->con_flag, &proto_data->var_header.connect.conn_flags,
@@ -1159,24 +1170,7 @@ nni_get_conn_param_from_msg(nni_msg *msg)
 	conn_ctx->password.body = (uint8_t *)
 	    mqtt_dup_connect_field(&proto_data->payload.connect.password);
 
-	// property is not concerned in bridging
-	conn_ctx->assignedid      = false;
-	conn_ctx->properties	  = NULL;
-	conn_ctx->will_properties = NULL;
-
-	// MQTT_v5 Variable header
-	conn_ctx->session_expiry_interval = 0;
-	conn_ctx->rx_max                  = 65535;
-	conn_ctx->max_packet_size         = 0;
-	conn_ctx->topic_alias_max         = 0;
-	conn_ctx->req_resp_info           = 0;
-	conn_ctx->req_problem_info        = 1;
-	conn_ctx->auth_method             = NULL;
-	conn_ctx->auth_data               = NULL;
-	conn_ctx->user_property           = NULL;
-	conn_ctx->mount_point			  = NULL;
 	return conn_ctx;
-	// TODO  utlize MQTT V5 feature in bridging
 }
 
 void

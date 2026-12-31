@@ -66,6 +66,14 @@ NNG_DECL void dbhash_del_atpair_queue(uint32_t pipe_id);
 
 NNG_DECL void dbhash_init_pipe_table(void);
 
+// Update both subscription indexes together. A retired connection cannot
+// change the subscriptions of another connection using the same pipe ID.
+struct dbtree;
+NNG_DECL int dbhash_subscribe(struct dbtree *, uint32_t, conn_param *,
+    char *, uint8_t, bool *existed);
+NNG_DECL int dbhash_unsubscribe(struct dbtree *, uint32_t, conn_param *, char *);
+NNG_DECL void dbhash_retire_subscriptions(struct dbtree *, uint32_t, conn_param *);
+
 NNG_DECL void dbhash_destroy_pipe_table(void);
 
 NNG_DECL void dbhash_insert_topic(uint32_t id, char *val, uint8_t qos);

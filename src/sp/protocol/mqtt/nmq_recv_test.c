@@ -31,6 +31,7 @@ static __thread struct {
 	void    (*action)(nni_pipe *);
 } hook;
 static __thread nni_aio **capture_timer;
+static __thread nni_thr *pending_close;
 
 extern void __real_nni_mtx_lock(nni_mtx *);
 extern void __real_nni_sleep_aio(nng_duration, nni_aio *);
@@ -40,6 +41,12 @@ __wrap_nni_mtx_lock(nni_mtx *lock)
 {
 	if (lock == hook.lock) {
 		hook.lock = NULL;
+		if (pending_close != NULL) {
+			__real_nni_mtx_lock(lock);
+			nni_thr_run(pending_close);
+			pending_close = NULL;
+			return;
+		}
 		hook.action(hook.pipe);
 	}
 	__real_nni_mtx_lock(lock);
@@ -264,6 +271,55 @@ static void test_close(void) { check_receive(false, false); }
 static void test_cache(void) { check_receive(true, false); }
 static void test_fanout(void) { check_receive(true, true); }
 
+// Resume nni_pipe_close just after its successful p_closed exchange.
+static void
+finish_close(void *arg)
+{
+	nni_pipe *p = arg;
+	p->p_proto_ops.pipe_close(p->p_proto_data);
+	p->p_tran_ops.p_close(p->p_tran_data);
+}
+
+static void
+test_close_handoff(void)
+{
+	nni_listener listener = { 0 };
+	source       old = { 0 }, next = { 0 };
+	nng_socket   sock = open_broker(&listener);
+	nni_thr      closer;
+	nng_msg     *msg;
+
+	source_create(&old, &listener, "closing", false);
+	source_start(old.pipe);
+	check_connack(sock, &old);
+	source_create(&next, &listener, "closing", false);
+	// The first close owns the wire, but CONNECT wins the broker lock.
+	// Its duplicate close is a no-op and cannot install the session.
+	nni_atomic_set_bool(&old.pipe->p_closed, true);
+	NUTS_PASS(nni_thr_init(&closer, finish_close, old.pipe));
+	hook.lock = nni_sock_proto_data(listener.l_sock);
+	pending_close = &closer;
+	source_start(next.pipe);
+	NUTS_ASSERT(pending_close == NULL);
+	nni_thr_fini(&closer);
+	NUTS_PASS(nng_recvmsg(sock, &msg, 0));
+	NUTS_ASSERT(nng_msg_cmd_type(msg) == CMD_CONNACK);
+	NUTS_TRUE(*(uint8_t *) nng_msg_body(msg) == 1);
+	conn_param_free(nng_msg_get_conn_param(msg));
+	nng_msg_free(msg);
+
+	nni_pipe_close(next.pipe);
+	nni_atomic_set_bool(&next.pipe->cache, false);
+	nni_pipe_close(next.pipe);
+	nni_pipe_rele(old.pipe);
+	nni_pipe_rele(next.pipe);
+	nni_reap_drain();
+	conn_param_free(old.cp);
+	conn_param_free(next.cp);
+	nni_sock_rele(listener.l_sock);
+	NUTS_CLOSE(sock);
+}
+
 static void
 test_timer_handoff(void)
 {
@@ -272,12 +328,20 @@ test_timer_handoff(void)
 	nng_socket   sock  = open_broker(&listener);
 	nni_aio     *timer = NULL;
 	nni_aio     *recv;
+	dbtree      *tree;
+	bool         existed;
 
+	dbhash_init_pipe_table();
+	dbtree_create(&tree);
+	((conf *) sock.data)->db_root = tree;
 	source_create(&old, &listener, "receive-close", false);
 	capture_timer = &timer;
 	source_start(old.pipe);
 	NUTS_ASSERT(timer != NULL);
 	check_connack(sock, &old);
+	uint32_t id = nni_pipe_id(old.pipe);
+	NUTS_PASS(dbhash_subscribe(tree, id, old.cp, "keep", 1, &existed));
+	NUTS_TRUE(!existed);
 	recv     = old.recv;
 	old.recv = NULL;
 	nni_aio_finish_sync(recv, NNG_ECLOSED, 0);
@@ -299,8 +363,20 @@ test_timer_handoff(void)
 	NUTS_TRUE(!nni_aio_busy(timer));
 	check_connack(sock, &next);
 
+	// An old worker can finish after resumption. It may neither install a
+	// late filter nor remove the subscription inherited by this session.
+	NUTS_TRUE(dbhash_subscribe(tree, id, old.cp, "late", 1, &existed) ==
+	    NNG_ECLOSED);
+	NUTS_TRUE(dbhash_unsubscribe(tree, id, old.cp, "keep") == NNG_ECLOSED);
+	NUTS_TRUE(dbhash_check_topic(id, "keep"));
+	NUTS_TRUE(!dbhash_check_topic(id, "late"));
+	NUTS_PASS(dbhash_subscribe(tree, id, next.cp, "keep", 1, &existed));
+	NUTS_TRUE(existed);
+
 	nni_pipe_close(old.pipe);
 	nni_pipe_close(next.pipe);
+	NUTS_TRUE(!dbhash_check_id(id));
+	NUTS_NULL(dbtree_find_clients(tree, "keep"));
 	// The resumed connection owns its own terminal disconnect event.
 	nng_msg *event;
 	NUTS_PASS(nng_recvmsg(sock, &event, 0));
@@ -316,6 +392,31 @@ test_timer_handoff(void)
 	conn_param_free(next.cp);
 	nni_sock_rele(listener.l_sock);
 	NUTS_CLOSE(sock);
+	dbtree_destory(tree);
+	dbhash_destroy_pipe_table();
+}
+
+typedef struct {
+	dbtree   *tree;
+	source   *subs;
+	unsigned  hits[3];
+} shared_reader;
+
+static void
+dispatch_shared(void *arg)
+{
+	shared_reader *r = arg;
+	for (unsigned j = 0; j < 600; j++) {
+		uint32_t *ids = dbtree_find_shared_clients(r->tree, "work");
+		if (cvector_size(ids) == 1) {
+			for (unsigned k = 0; k < 3; k++) {
+				if (ids[0] == nni_pipe_id(r->subs[k].pipe)) {
+					r->hits[k]++;
+				}
+			}
+		}
+		cvector_free(ids);
+	}
 }
 
 static void
@@ -334,7 +435,7 @@ test_shared_session(void)
 		subs[i].cp->session_expiry_interval = 60;
 		source_start(subs[i].pipe);
 		check_connack(sock, &subs[i]);
-		NUTS_TRUE(nni_pipe_is_online(nni_pipe_id(subs[i].pipe)));
+		NUTS_TRUE(!nni_pipe_get_status(subs[i].pipe));
 		dbtree_insert_client(
 		    tree, "$share/g/work", nni_pipe_id(subs[i].pipe));
 	}
@@ -342,7 +443,7 @@ test_shared_session(void)
 	// Prefer live members, preserving round robin across any offline gaps.
 	// When the entire group is offline, retain one target for QoS storage.
 	const unsigned expected[3][3] = {
-		{ 0, 3, 3 }, { 0, 0, 6 }, { 2, 2, 2 }
+		{ 0, 1200, 1200 }, { 0, 0, 2400 }, { 800, 800, 800 }
 	};
 	for (unsigned i = 0; i < 3; i++) {
 		source  *src  = &subs[i];
@@ -350,7 +451,6 @@ test_shared_session(void)
 		src->recv     = NULL;
 		nni_aio_finish_sync(recv, NNG_ECLOSED, 0);
 		NUTS_ASSERT(nni_pipe_get_status(src->pipe));
-		NUTS_TRUE(!nni_pipe_is_online(nni_pipe_id(src->pipe)));
 		// The offline notification owns one reference. The cached
 		// session remains available for shared dispatch and resumption.
 		nng_msg *event;
@@ -360,17 +460,22 @@ test_shared_session(void)
 		conn_param_free(nng_msg_get_conn_param(event));
 		nng_msg_free(event);
 		NUTS_TRUE(conn_param_ref(src->cp) == 2);
+		// Independent publishers can finish in any order. Each lookup
+		// still consumes exactly one turn of this filter's cursor.
+		shared_reader readers[4] = { 0 };
+		nng_thread *threads[4];
 		unsigned hits[3] = { 0 };
-		for (unsigned j = 0; j < 6; j++) {
-			uint32_t *ids =
-			    dbtree_find_shared_clients(tree, "work");
-			NUTS_ASSERT(cvector_size(ids) == 1);
+		for (unsigned j = 0; j < 4; j++) {
+			readers[j].tree = tree;
+			readers[j].subs = subs;
+			NUTS_PASS(nng_thread_create(
+			    &threads[j], dispatch_shared, &readers[j]));
+		}
+		for (unsigned j = 0; j < 4; j++) {
+			nng_thread_destroy(threads[j]);
 			for (unsigned k = 0; k < 3; k++) {
-				if (ids[0] == nni_pipe_id(subs[k].pipe)) {
-					hits[k]++;
-				}
+				hits[k] += readers[j].hits[k];
 			}
-			cvector_free(ids);
 		}
 		for (unsigned k = 0; k < 3; k++) {
 			NUTS_TRUE(hits[k] == expected[i][k]);
@@ -395,6 +500,7 @@ NUTS_TESTS = {
 	{ "close before SUBSCRIBE delivery", test_close },
 	{ "cache before queuing SUBSCRIBE", test_cache },
 	{ "cache during direct PUBLISH fanout", test_fanout },
+	{ "CONNECT overtakes a close in progress", test_close_handoff },
 	{ "old timer completes during session handoff", test_timer_handoff },
 	{ "shared dispatch prefers online sessions", test_shared_session },
 	{ NULL, NULL },
