@@ -86,6 +86,9 @@ test_url_user_info(void)
 	NUTS_NULL(url->u_query);
 	NUTS_NULL(url->u_fragment);
 	nng_url_free(url);
+	NUTS_FAIL(nng_url_parse(&url, "tcp://user@@host"), NNG_EINVAL);
+	NUTS_PASS(nng_url_parse(&url, "tcp://user@"));
+	nng_url_free(url);
 }
 
 void

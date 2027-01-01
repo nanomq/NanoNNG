@@ -356,7 +356,7 @@ nni_url_parse(nni_url **urlp, const char *raw)
 	// Look for host part (including colon).  Will be terminated by
 	// a path, or NUL.  May also include an "@", separating a user
 	// field.
-	for (len = 0; (c = s[len]) != '/'; len++) {
+	for (len = 0; (c = s[len]) != '/';) {
 		if ((c == '\0') || (c == '#') || (c == '?')) {
 			break;
 		}
@@ -374,7 +374,9 @@ nni_url_parse(nni_url **urlp, const char *raw)
 			url->u_userinfo[len] = '\0';
 			s += len + 1; // skip past user@ ...
 			len = 0;
+			continue;
 		}
+		len++;
 	}
 
 	// If the hostname part is just '*', skip over it.  (We treat it
