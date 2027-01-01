@@ -231,6 +231,16 @@ void test_rule_sql_parse(void)
 	NUTS_PASS(strcmp("#", cr.rules[0].topic));
 	nng_free(cr.rules[0].topic, strlen(cr.rules[0].topic));
 	cvector_free(cr.rules);
+
+	memset(&cr, 0, sizeof(conf_rule));
+	char sql8[128] = "SELECT";
+	NUTS_TRUE(!rule_sql_parse(&cr, sql8));
+
+	memset(&cr, 0, sizeof(conf_rule));
+	char sql9[128] = "SELECT * FROM \"#\" WHERE";
+	NUTS_TRUE(rule_sql_parse(&cr, sql9));
+	rule_free(&cr.rules[0]);
+	cvector_free(cr.rules);
 	NUTS_PASS(0);
 }
 

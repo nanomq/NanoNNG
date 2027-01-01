@@ -481,6 +481,10 @@ rule_sql_parse(conf_rule *cr, char *sql)
 
 		// function select parser.
 		len_srt = (mid == NULL) ? strlen(srt) + 1 : (size_t)(mid - srt);
+		if (len_srt <= (int) strlen("SELECT ")) {
+			log_warn("Missing SELECT fields");
+			return false;
+		}
 		srt += strlen("SELECT ");
 		len_srt -= strlen("SELECT ");
 		char *select = (char *) nni_alloc(sizeof(char) * len_srt);
@@ -519,6 +523,8 @@ rule_sql_parse(conf_rule *cr, char *sql)
 			while (*p != '\n' && *p != '\0')
 				p++;
 			len_end = p - end + 1;
+		}
+		if (end != NULL && len_end > (int) strlen("WHERE ")) {
 			end += strlen("WHERE ");
 			len_end -= strlen("WHERE ");
 
