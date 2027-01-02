@@ -671,6 +671,8 @@ dbhash_check_topic(uint32_t id, char *val)
 	return found;
 }
 
+static void delete_topic(uint32_t, const char *);
+
 int
 dbhash_subscribe(dbtree *db, uint32_t id, conn_param *cp, char *topic,
     uint8_t qos, bool *existed)
@@ -686,7 +688,11 @@ dbhash_subscribe(dbtree *db, uint32_t id, conn_param *cp, char *topic,
 	if (current != NULL) {
 		current->qos = qos;
 	} else if ((rv = insert_topic(id, new_topic_queue(topic, qos))) == 0) {
-		dbtree_insert_client(db, topic, id);
+		if ((rv = dbtree_insert_client_checked(db, topic, id)) != 0) {
+			// Undo only this new entry before releasing the table lock.
+			// Otherwise a retry would take the existing-filter shortcut.
+			delete_topic(id, topic);
+		}
 	}
 	nni_rwlock_unlock(&pipe_lock);
 	return rv;

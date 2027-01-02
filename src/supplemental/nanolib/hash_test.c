@@ -344,6 +344,105 @@ hash_test(void)
 	return;
 }
 
+#ifdef TEST_SUBSCRIPTION_ALLOC
+// Limit failure injection to the test thread, during the subscription call.
+static __thread unsigned fail_at;
+static __thread size_t   fail_size;
+extern void *__real_nni_alloc(size_t);
+extern void *__real_nni_zalloc(size_t);
+extern char *__real_nni_strdup(const char *);
+extern void *__real_realloc(void *, size_t);
+
+static bool
+fail_allocation(void)
+{
+	return fail_at != 0 && --fail_at == 0;
+}
+
+void *
+__wrap_nni_alloc(size_t size)
+{
+	if (fail_size != 0 && size == fail_size) {
+		fail_size = 0;
+		return NULL;
+	}
+	return fail_allocation() ? NULL : __real_nni_alloc(size);
+}
+
+void *
+__wrap_nni_zalloc(size_t size)
+{
+	return fail_allocation() ? NULL : __real_nni_zalloc(size);
+}
+
+char *
+__wrap_nni_strdup(const char *s)
+{
+	return fail_allocation() ? NULL : __real_nni_strdup(s);
+}
+
+void *
+__wrap_realloc(void *ptr, size_t size)
+{
+	return fail_allocation() ? NULL : __real_realloc(ptr, size);
+}
+
+static void
+test_subscription_rollback(void)
+{
+	char    topic[] = "a/b/c/d/e/f/g/h/i";
+	bool    existed;
+	dbtree *db;
+	dbhash_init_pipe_table();
+	dbtree_create(&db);
+
+	// Nine levels force the path allocation after the first queue entry.
+	fail_size = 10 * sizeof(char *) + sizeof(topic);
+	int rv = dbhash_subscribe(db, 42, NULL, topic, 1, &existed);
+	NUTS_ASSERT(fail_size == 0);
+	NUTS_TRUE(rv == NNG_ENOMEM && !dbhash_check_id(42));
+	NUTS_NULL(dbtree_find_clients(db, topic));
+
+	// Keep a sibling and force failures at successive allocations, including
+	// the final link into the existing parent. A retry must install the route.
+	NUTS_PASS(dbhash_subscribe(db, 42, NULL, "a/keep", 0, &existed));
+	// An existing leaf can also fail while growing its client list.
+	fail_at = 1;
+	rv = dbtree_insert_client_checked(db, "a/keep", 43);
+	fail_at = 0;
+	NUTS_TRUE(rv == NNG_ENOMEM);
+	uint32_t *original = dbtree_find_clients(db, "a/keep");
+	NUTS_TRUE(cvector_size(original) == 1 && original[0] == 42);
+	cvector_free(original);
+
+	for (unsigned i = 1; i <= 100; i++) {
+		fail_at = i;
+		rv = dbhash_subscribe(db, 42, NULL, topic, 1, &existed);
+		fail_at = 0;
+		NUTS_TRUE(!existed);
+		if (rv == 0) {
+			break;
+		}
+		NUTS_TRUE(rv == NNG_ENOMEM);
+		NUTS_TRUE(!dbhash_check_topic(42, topic));
+		NUTS_NULL(dbtree_find_clients(db, topic));
+		uint32_t *keep = dbtree_find_clients(db, "a/keep");
+		NUTS_TRUE(cvector_size(keep) == 1 && keep[0] == 42);
+		cvector_free(keep);
+	}
+	NUTS_PASS(rv);
+	NUTS_TRUE(dbhash_check_topic(42, topic));
+	NUTS_PASS(dbhash_subscribe(db, 42, NULL, topic, 2, &existed));
+	NUTS_TRUE(existed);
+	uint32_t *ids = dbtree_find_clients(db, topic);
+	NUTS_TRUE(cvector_size(ids) == 1 && ids[0] == 42);
+	cvector_free(ids);
+	dbhash_retire_subscriptions(db, 42, NULL);
+	dbtree_destory(db);
+	dbhash_destroy_pipe_table();
+}
+#endif
+
 static bool
 revoke_filter(uint32_t id, char *topic, void *arg)
 {
@@ -381,6 +480,24 @@ test_subscription_refresh(void)
 	NUTS_TRUE(count == 64);
 	topic_queue_release(copy);
 
+#ifdef TEST_SUBSCRIPTION_ALLOC
+	// A failed insertion must also remove borrowed keys from a warm index.
+	char deep[] = "a/b/c/d/e/f/g/h/i";
+	fail_size = 10 * sizeof(char *) + sizeof(deep);
+	int rv = dbhash_subscribe(db, 42, NULL, deep, 1, &existed);
+	NUTS_ASSERT(fail_size == 0);
+	NUTS_TRUE(rv == NNG_ENOMEM && !dbhash_check_topic(42, deep));
+	NUTS_NULL(dbtree_find_clients(db, deep));
+	NUTS_PASS(dbhash_subscribe(db, 42, NULL, deep, 1, &existed));
+	NUTS_TRUE(!existed);
+	uint32_t *ids = dbtree_find_clients(db, deep);
+	NUTS_TRUE(cvector_size(ids) == 1 && ids[0] == 42);
+	cvector_free(ids);
+	// Rebuild the index before revocation.
+	NUTS_PASS(dbhash_subscribe(db, 42, NULL, "sensor/1", 1, &existed));
+	NUTS_TRUE(existed);
+#endif
+
 	// ACL revocation and explicit removal both invalidate borrowed keys.
 	dbhash_del_topic_if(revoke_filter, db);
 	NUTS_TRUE(!dbhash_check_topic(42, "sensor/1"));
@@ -409,6 +526,9 @@ test_subscription_refresh(void)
 
 NUTS_TESTS = {
 	{ "dbhash_test", hash_test },
+#ifdef TEST_SUBSCRIPTION_ALLOC
+	{ "subscription rollback", test_subscription_rollback },
+#endif
 	{ "subscription refresh", test_subscription_refresh },
 	{ NULL, NULL },
 };

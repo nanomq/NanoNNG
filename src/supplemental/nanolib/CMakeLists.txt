@@ -30,6 +30,12 @@ nng_sources(
 
 
 nng_test(hash_test)
+if (TARGET hash_test AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+    AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_definitions(hash_test PRIVATE TEST_SUBSCRIPTION_ALLOC)
+  target_link_options(hash_test PRIVATE "LINKER:--wrap=nni_alloc"
+    "LINKER:--wrap=nni_zalloc" "LINKER:--wrap=nni_strdup" "LINKER:--wrap=realloc")
+endif ()
 nng_test(dbtree_test)
 nng_test(cmd_test)
 nng_test(conf_test)
