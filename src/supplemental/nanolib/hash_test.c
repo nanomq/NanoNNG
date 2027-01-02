@@ -1,6 +1,8 @@
 #include "nng/supplemental/nanolib/hash_table.h"
+#include "nng/supplemental/nanolib/mqtt_db.h"
 #include "test.h"
 #include <nuts.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
@@ -342,7 +344,71 @@ hash_test(void)
 	return;
 }
 
+static bool
+revoke_filter(uint32_t id, char *topic, void *arg)
+{
+	if (strcmp(topic, "sensor/1") != 0) {
+		return false;
+	}
+	dbtree_delete_client(arg, topic, id);
+	return true;
+}
+
+static void
+test_subscription_refresh(void)
+{
+	dbtree *db;
+	bool    existed;
+	char    topic[32];
+
+	dbhash_init_pipe_table();
+	dbhash_init_cached_table();
+	dbtree_create(&db);
+	for (int pass = 0; pass < 3; pass++) {
+		for (int i = 0; i < 64; i++) {
+			snprintf(topic, sizeof(topic), "sensor/%d", i);
+			NUTS_PASS(dbhash_subscribe(db, 42, NULL, topic,
+			    (uint8_t) pass, &existed));
+			NUTS_TRUE(existed == (pass != 0));
+		}
+	}
+	topic_queue *copy = dbhash_copy_topic_queue(42);
+	int count = 0;
+	for (topic_queue *q = copy; q != NULL; q = q->next) {
+		NUTS_TRUE(q->qos == 2);
+		count++;
+	}
+	NUTS_TRUE(count == 64);
+	topic_queue_release(copy);
+
+	// ACL revocation and explicit removal both invalidate borrowed keys.
+	dbhash_del_topic_if(revoke_filter, db);
+	NUTS_TRUE(!dbhash_check_topic(42, "sensor/1"));
+	NUTS_NULL(dbtree_find_clients(db, "sensor/1"));
+	NUTS_PASS(dbhash_subscribe(db, 42, NULL, "sensor/2", 1, &existed));
+	NUTS_TRUE(existed);
+	NUTS_PASS(dbhash_unsubscribe(db, 42, NULL, "sensor/2"));
+	NUTS_PASS(dbhash_subscribe(db, 42, NULL, "sensor/2", 0, &existed));
+	NUTS_TRUE(!existed);
+	NUTS_PASS(dbhash_subscribe(db, 42, NULL, "sensor/3", 1, &existed));
+	NUTS_TRUE(existed);
+	dbhash_cache_topic_all(42, 7);
+	NUTS_TRUE(!dbhash_check_id(42));
+	dbhash_restore_topic_all(7, 42);
+	NUTS_PASS(dbhash_subscribe(db, 42, NULL, "sensor/3", 0, &existed));
+	NUTS_TRUE(existed);
+	NUTS_PASS(dbhash_subscribe(db, 42, NULL, "sensor/1", 1, &existed));
+	NUTS_TRUE(!existed && dbhash_check_topic(42, "sensor/1"));
+	dbhash_retire_subscriptions(db, 42, NULL);
+	NUTS_TRUE(!dbhash_check_id(42));
+	NUTS_NULL(dbtree_find_clients(db, "sensor/2"));
+	dbtree_destory(db);
+	dbhash_destroy_cached_table();
+	dbhash_destroy_pipe_table();
+}
+
 NUTS_TESTS = {
 	{ "dbhash_test", hash_test },
+	{ "subscription refresh", test_subscription_refresh },
 	{ NULL, NULL },
 };
