@@ -67,6 +67,10 @@ NNG_DECL void    conn_param_clone(conn_param *cparam);
 NNG_DECL void    conn_param_apply_mount_point(
     conn_param *cparam, const char *mount_point);
 NNG_DECL int     conn_param_ref(conn_param *cparam);
+// For a connection's ordered inbound PUBLISH stream. Free a returned
+// topic with nng_strfree. An unmapped alias returns NULL.
+NNG_DECL int conn_param_set_topic_alias(conn_param *, uint16_t, const char *);
+NNG_DECL char *conn_param_get_topic_alias(conn_param *, uint16_t);
 NNG_DECL int     ws_msg_adaptor(uint8_t *packet, nng_msg *dst);
 
 // parser
@@ -155,6 +159,33 @@ NNG_DECL void      property_append(property *prop_list, property *last);
 NNG_DECL int  nmq_subtopic_decode(nng_msg *msg, uint8_t ver, topic_queue **ptq);
 NNG_DECL int  nmq_subinfo_decode(nng_msg *msg, void *l, uint8_t ver);
 NNG_DECL int  nmq_unsubinfo_decode(nng_msg *msg, void *l, uint8_t ver);
+
+// By default the transport updates its delivery options when it receives
+// a subscription packet. Setting conf.db_root alone preserves this behavior.
+// With NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS enabled, TCP, TLS and WebSocket
+// only validate the filters. After authorization, call nmq_subscription_apply
+// or nmq_apply_subscription in wire order for every accepted SUBSCRIBE and
+// UNSUBSCRIBE filter before acknowledging success. Pass the original filter
+// and its mounted routing key. Updating the hash and tree alone leaves the
+// transport without the corresponding delivery options.
+//
+// Use one batch per packet. Initialize db, id and cp, zero the rest and
+// call nmq_subscription_finish on every exit. No lock spans calls.
+typedef struct {
+	struct dbtree *db;
+	uint32_t       id;
+	conn_param    *cp;
+	struct nni_pipe *pipe; // Private, acquired on the first accepted filter.
+} nmq_subscription_batch;
+
+NNG_DECL int nmq_subscription_apply(nmq_subscription_batch *, char *key,
+    const topic_node *filter, uint8_t cmd, uint32_t subid, bool *existed);
+NNG_DECL void nmq_subscription_finish(nmq_subscription_batch *);
+
+// Single-filter convenience wrapper. For UNSUBSCRIBE, existed may be NULL.
+NNG_DECL int nmq_apply_subscription(struct dbtree *db, uint32_t id,
+    conn_param *cp, char *key, const topic_node *filter, uint8_t cmd,
+    uint32_t subid, bool *existed);
 NNG_DECL bool topic_filter(const char *origin, const char *input);
 NNG_DECL bool topic_filtern(const char *origin, const char *input, size_t n);
 NNG_DECL const char *shared_filter_skip(const char *filter);

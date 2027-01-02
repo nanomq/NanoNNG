@@ -1356,6 +1356,7 @@ conf_http_server_cred_check(
 void
 conf_init_default(conf *nanomq_conf)
 {
+	nanomq_conf->db_root      = NULL;
 	nanomq_conf->vin          = NULL;
 	nanomq_conf->hook_ipc_url = NULL;
 	nanomq_conf->cmd_ipc_url  = NULL;

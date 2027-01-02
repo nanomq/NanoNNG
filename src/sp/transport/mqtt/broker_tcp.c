@@ -121,13 +121,16 @@ tcptran_fini(void)
 }
 
 static void
+tcptran_pipe_close_cached(void *arg)
+{
+	tcptran_pipe *p = arg;
+	nng_stream_close(p->conn);
+}
+
+static void
 tcptran_pipe_close(void *arg)
 {
 	tcptran_pipe *p = arg;
-	if (nni_atomic_get_bool(&p->npipe->cache)) {
-		nng_stream_close(p->conn);
-		return;
-	}
 	nni_atomic_set_bool(&p->closed, true);
 	nni_mtx_lock(&p->mtx);
 	if (p->npipe->subinfol != NULL) {
@@ -162,6 +165,7 @@ tcptran_pipe_init(void *arg, nni_pipe *npipe)
 	tcptran_pipe *p            = arg;
 
 	nni_pipe_set_conn_param(npipe, p->tcp_cparam);
+	npipe->sub_lock = &p->mtx;
 
 	p->npipe    = npipe;
 	p->conn_buf = NULL;
@@ -798,21 +802,9 @@ tcptran_pipe_recv_cb(void *arg)
 			return;
 		}
 
-	} else if (type == CMD_UNSUBSCRIBE) {
-		// extract sub id
-		// Remove Subid RAP Topic stored
-		if (nmq_unsubinfo_decode(msg, p->npipe->subinfol,
-								  p->tcp_cparam->pro_ver) < 0) {
-			log_error("Invalid unsubscribe packet!");
-			rv = PROTOCOL_ERROR;
-			goto recv_error;
-		}
-	} else if (type == CMD_SUBSCRIBE) {
-		// extract sub id
-		// Store Subid RAP Topic for sub
-		if (nmq_subinfo_decode(msg, p->npipe->subinfol,
-								  p->tcp_cparam->pro_ver) < 0) {
-			log_error("Invalid subscribe packet!");
+	} else if (type == CMD_SUBSCRIBE || type == CMD_UNSUBSCRIBE) {
+		if (nni_mqtt_receive_filters(p->npipe, msg, type == CMD_SUBSCRIBE) < 0) {
+			log_error("Invalid subscription packet!");
 			rv = PROTOCOL_ERROR;
 			goto recv_error;
 		}
@@ -2226,6 +2218,7 @@ static nni_sp_pipe_ops tcptran_pipe_ops = {
 	.p_send  = tcptran_pipe_send,
 	.p_recv  = tcptran_pipe_recv,
 	.p_close = tcptran_pipe_close,
+	.p_close_cached = tcptran_pipe_close_cached,
 	.p_peer  = tcptran_pipe_peer,
 	.p_getopt = tcptran_pipe_getopt,
 };

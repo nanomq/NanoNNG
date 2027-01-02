@@ -26,6 +26,11 @@ extern void nni_pipe_send(nni_pipe *, nni_aio *);
 // Pipe operations that protocols use.
 extern uint32_t nni_pipe_id(nni_pipe *);
 
+// Protocol close results. A cached session can later request a final close.
+// A deferred close leaves teardown to the protocol (e.g. QUIC data pipes).
+#define NNI_PIPE_CLOSE_DEFERRED (-1)
+#define NNI_PIPE_CLOSE_CACHED   (-2)
+
 // nni_pipe_close closes the underlying transport for the pipe.  Further
 // operations against will return NNG_ECLOSED.  This is idempotent.  The
 // actual pipe will be reaped asynchronously.
@@ -65,7 +70,7 @@ extern void nni_pipe_bump_error(nni_pipe *, int);
 extern void     nni_pipe_set_conn_param(nni_pipe *p, void *c);
 extern void *   nni_pipe_get_conn_param(nni_pipe *p);
 extern bool     nni_pipe_get_status(nni_pipe *p);
-extern bool     nni_pipe_is_online(uint32_t);
+extern size_t   nni_pipe_select_online(const uint32_t *, size_t, size_t *);
 extern uint16_t nni_pipe_inc_packetid(nni_pipe *p);
 extern void     nni_pipe_id_swap(uint32_t old_id, uint32_t new_id);
 extern int      nni_pipe_set_pid(nni_pipe *new_pipe, uint32_t id);

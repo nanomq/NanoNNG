@@ -112,8 +112,9 @@ nni_qos_db_remove_msg(bool is_sqlite, void *db, nng_msg *msg)
 {
 	if (is_sqlite) {
 #ifdef NNG_SUPP_SQLITE
-		nni_mqtt_qos_db_remove_msg((sqlite3 *) (db), msg);
-		nni_msg_free(msg);
+		// Only release the lookup result. Removing or replacing the
+		// delivery releases its SQLite payload on the last reference.
+		nni_msg_free(MQTT_DB_GET_MSG_POINTER(msg));
 #endif
 	} else if (db != NULL) {
 		NNI_ARG_UNUSED(db);

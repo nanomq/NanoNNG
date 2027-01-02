@@ -101,6 +101,7 @@ typedef struct mqtt_connack_vhdr_t {
 
 // Internal subscription lists are protected by the transport pipe lock.
 extern void nni_mqtt_subinfo_clear(nni_list *);
+extern int  nni_mqtt_receive_filters(nni_pipe *, nni_msg *, bool);
 
 // The new pipe has an empty list. Transfer the list together with its
 // sentinel so that resuming a session never allocates or copies topics.
@@ -534,6 +535,8 @@ NNG_DECL nni_mqtt_topic_qos *nni_mqtt_topic_qos_array_create(size_t);
 NNG_DECL void nni_mqtt_topic_qos_array_set(nni_mqtt_topic_qos *, size_t,
     const char *, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t);
 NNG_DECL void nni_mqtt_topic_qos_array_free(nni_mqtt_topic_qos *, size_t);
+
+extern int nni_mqtt_conn_param_alloc(conn_param **);
 
 // for bridging msg from nanosdk to nanomq usage
 NNG_DECL conn_param *nni_get_conn_param_from_msg(nni_msg *msg);

@@ -36,17 +36,12 @@ NNG_DECL void dbtree_destory(dbtree *db);
  */
 NNG_DECL void dbtree_print(dbtree *db);
 
-/**
- * @brief dbtree_insert_client - check if this
- * topic and pipe id is exist on the tree, if
- * there is not exist, this func will insert node
- * recursively until find all topic then insert
- * client on the node.
- * @param dbtree - dbtree_node
- * @param topic - topic
- * @param pipe_id - pipe id
- * @return
- */
+// Returns 0 if the route exists or was inserted. On error the tree is
+// unchanged. Use dbhash_subscribe when maintaining both subscription indexes.
+NNG_DECL int dbtree_insert_client_checked(
+    dbtree *db, char *topic, uint32_t pipe_id);
+
+// Compatibility wrapper. Its NULL return does not indicate success or failure.
 NNG_DECL void *dbtree_insert_client(
     dbtree *db, char *topic, uint32_t pipe_id);
 

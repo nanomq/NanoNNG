@@ -292,6 +292,9 @@ test_connect_fields(void)
 	conn_param *cp = nng_get_conn_param_from_msg(msg);
 	nng_msg_free(msg);
 	NUTS_ASSERT(cp != NULL);
+	NUTS_NULL(cp->topic_aliases);
+	NUTS_TRUE(!cp->subscriptions_closed);
+	NUTS_TRUE(cp->rx_max == UINT16_MAX && cp->req_problem_info == 1);
 	NUTS_TRUE(cp->username.len == 0 && cp->username.body != NULL &&
 	    cp->username.body[0] == '\0');
 	NUTS_TRUE(cp->will_msg.len == sizeof(will) &&

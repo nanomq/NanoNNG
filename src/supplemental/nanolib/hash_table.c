@@ -307,7 +307,15 @@ dbhash_destroy_alias_table(void)
 	ah = NULL;
 }
 
-KHASH_MAP_INIT_INT(pipe_table, topic_queue *)
+// The queue owns the strings and defines enumeration order. Cache lookups
+// only for sessions that actually repeat long searches. All access, including
+// invalidation before unlinking a node, is covered by pipe_lock.
+KHASH_MAP_INIT_STR(topic_index, topic_queue *)
+typedef struct {
+	topic_queue           *head;
+	khash_t(topic_index) *index;
+} pipe_topics;
+KHASH_MAP_INIT_INT(pipe_table, pipe_topics)
 static nni_rwlock pipe_lock;
 static khash_t(pipe_table) *ph = NULL;
 
@@ -317,9 +325,24 @@ dbhash_init_pipe_table(void)
 	dbhash_check_init(pipe_table, ph, pipe_lock);
 }
 
+static void
+drop_index(pipe_topics *topics)
+{
+	kh_destroy(topic_index, topics->index);
+	topics->index = NULL;
+}
+
 void
 dbhash_destroy_pipe_table(void)
 {
+	if (ph == NULL) {
+		return;
+	}
+	for (khint_t k = kh_begin(ph); k != kh_end(ph); ++k) {
+		if (kh_exist(ph, k)) {
+			drop_index(&kh_val(ph, k));
+		}
+	}
 	kh_destroy(pipe_table, ph);
 	ph = NULL;
 	return;
@@ -374,7 +397,7 @@ dbhash_get_ptpair_all(void)
 	for (khint_t k = kh_begin(ph); k != kh_end(ph); ++k) {
 		if (!kh_exist(ph, k))
 			continue;
-		topic_queue *    tq = kh_val(ph, k);
+		topic_queue *    tq = kh_val(ph, k).head;
 		dbhash_ptpair_t *pt =
 		    dbhash_ptpair_alloc(kh_key(ph, k), tq->topic);
 		cvector_push_back(res, pt);
@@ -491,7 +514,7 @@ dbhash_get_topic_queue_all(size_t *sz)
 	}
 	for (khint_t k = kh_begin(ph); k != kh_end(ph); ++k) {
 		if (kh_exist(ph, k)) {
-			*out++ = kh_value(ph, k);
+			*out++ = kh_value(ph, k).head;
 		}
 	}
 	nni_rwlock_unlock(&pipe_lock);
@@ -500,29 +523,17 @@ dbhash_get_topic_queue_all(size_t *sz)
 	return res;
 }
 
-static struct topic_queue *
-new_topic_queue(char *val, uint8_t qos)
+static topic_queue *
+new_topic_queue(const char *val, uint8_t qos)
 {
-	struct topic_queue *tq  = NULL;
-	int                 len = strlen(val);
-
-	tq = nni_zalloc(sizeof(*tq));
-	if (!tq) {
-		fprintf(stderr, "nni_zalloc: Out of memory\n");
-		fflush(stderr);
-		abort();
+	topic_queue *tq = nni_zalloc(sizeof(*tq));
+	if (tq != NULL) {
+		if ((tq->topic = nni_strdup(val)) == NULL) {
+			nni_free(tq, sizeof(*tq));
+			return NULL;
+		}
+		tq->qos = qos;
 	}
-	tq->topic = (char *) nni_alloc(sizeof(char) * (len + 1));
-	if (!tq->topic) {
-		fprintf(stderr, "nni_alloc: Out of memory\n");
-		fflush(stderr);
-		abort();
-	}
-	memcpy(tq->topic, val, len);
-	tq->topic[len] = '\0';
-	tq->qos = qos;
-	tq->next       = NULL;
-
 	return tq;
 }
 
@@ -551,89 +562,140 @@ dbhash_del_topic_if(bool (*predicate)(uint32_t, char *, void *), void *arg)
 		if (!kh_exist(ph, k)) {
 			continue;
 		}
-		topic_queue **link = &kh_val(ph, k);
+		topic_queue **link = &kh_val(ph, k).head;
 		while (*link != NULL) {
 			topic_queue *topic = *link;
 			if (predicate(kh_key(ph, k), topic->topic, arg)) {
+				drop_index(&kh_val(ph, k));
 				*link = topic->next;
 				delete_topic_queue(topic);
 			} else {
 				link = &topic->next;
 			}
 		}
-		if (kh_val(ph, k) == NULL) {
+		if (kh_val(ph, k).head == NULL) {
 			kh_del(pipe_table, ph, k);
 		}
 	}
 	nni_rwlock_unlock(&pipe_lock);
 }
 
-/*
- * @obj. _topic_hash.
- * @key. pipe_id.
- * @val. topic_queue.
- */
+static void
+index_topic(pipe_topics *topics, topic_queue *t)
+{
+	int     absent;
+	khint_t k = kh_put(topic_index, topics->index, t->topic, &absent);
+	if (absent <= 0) {
+		// Allocation failure or duplicate from dbhash_insert_topic:
+		// the queue remains authoritative, including first-match order.
+		drop_index(topics);
+		return;
+	}
+	kh_val(topics->index, k) = t;
+}
 
-// TODO If we have same topic to same id,
-// how to deal with ?
+// The pipe table lock precedes the tree lock, as in ACL revocation.
+static int
+insert_topic(uint32_t id, topic_queue *topic)
+{
+	if (topic == NULL) {
+		return NNG_ENOMEM;
+	}
+	int absent;
+	khint_t k = kh_put(pipe_table, ph, id, &absent);
+	if (absent < 0) {
+		delete_topic_queue(topic);
+		return NNG_ENOMEM;
+	}
+	if (absent) {
+		kh_val(ph, k) = (pipe_topics){ .head = topic };
+	} else {
+		topic_queue *head = kh_val(ph, k).head;
+		topic->next = head->next;
+		head->next = topic;
+		if (kh_val(ph, k).index != NULL) {
+			index_topic(&kh_val(ph, k), topic);
+		}
+	}
+	return 0;
+}
+
 void
 dbhash_insert_topic(uint32_t id, char *val, uint8_t qos)
 {
-	struct topic_queue *ntq = new_topic_queue(val, qos);
-	struct topic_queue *tq  = NULL;
-
+	topic_queue *topic = new_topic_queue(val, qos);
 	nni_rwlock_wrlock(&pipe_lock);
-	khint_t k = kh_get(pipe_table, ph, id);
-	// Pipe id is find in hash table.
-	if (k != kh_end(ph)) {
-		tq                      = kh_val(ph, k);
-		struct topic_queue *tmp = tq->next;
-		tq->next                = ntq;
-		ntq->next               = tmp;
-	} else {
-		// If not find pipe id in this hash table, we add a new one.
-		int     absent;
-		khint_t l = kh_put(pipe_table, ph, id, &absent);
-		if (absent) {
-			kh_val(ph, l) = ntq;
-		}
-	}
+	(void) insert_topic(id, topic);
 	nni_rwlock_unlock(&pipe_lock);
 }
 
-/*
- * @obj. _topic_hash.
- * @key. pipe_id.
- * @val. topic.
- */
+static topic_queue *
+find_topic(uint32_t id, const char *val, bool build_index)
+{
+	khint_t k = kh_get(pipe_table, ph, id);
+	if (k == kh_end(ph)) {
+		return NULL;
+	}
+	pipe_topics *topics = &kh_val(ph, k);
+	if (topics->index != NULL) {
+		k = kh_get(topic_index, topics->index, val);
+		return k == kh_end(topics->index) ? NULL : kh_val(topics->index, k);
+	}
+
+	unsigned scanned = 0;
+	for (topic_queue *t = topics->head; t != NULL; t = t->next) {
+		if (strcmp(t->topic, val) != 0) {
+			scanned++;
+			continue;
+		}
+		// Only a writer may populate the cache. One-shot subscriptions
+		// and short queues never pay for an additional hash table.
+		if (build_index && scanned >= 16 &&
+		    (topics->index = kh_init(topic_index)) != NULL) {
+			for (topic_queue *q = topics->head;
+			    q != NULL && topics->index != NULL; q = q->next) {
+				index_topic(topics, q);
+			}
+		}
+		return t;
+	}
+	return NULL;
+}
 
 bool
 dbhash_check_topic(uint32_t id, char *val)
 {
-
-	// dbhash_check_init(pipe_table, ph, pipe_lock);
-	if (!dbhash_check_id(id)) {
-		return false;
-	}
-
-	bool ret = false;
 	nni_rwlock_rdlock(&pipe_lock);
-	struct topic_queue *tq = NULL;
-	khint_t             k  = kh_get(pipe_table, ph, id);
-	if (k != kh_end(ph)) {
-		tq = kh_val(ph, k);
-	}
+	bool found = find_topic(id, val, false) != NULL;
+	nni_rwlock_unlock(&pipe_lock);
+	return found;
+}
 
-	while (tq != NULL) {
-		if (!strcmp(tq->topic, val)) {
-			ret = true;
-			break;
+static void delete_topic(uint32_t, const char *);
+
+int
+dbhash_subscribe(dbtree *db, uint32_t id, conn_param *cp, char *topic,
+    uint8_t qos, bool *existed)
+{
+	nni_rwlock_wrlock(&pipe_lock);
+	if (cp != NULL && cp->subscriptions_closed) {
+		nni_rwlock_unlock(&pipe_lock);
+		return NNG_ECLOSED;
+	}
+	int rv = 0;
+	topic_queue *current = find_topic(id, topic, true);
+	*existed = current != NULL;
+	if (current != NULL) {
+		current->qos = qos;
+	} else if ((rv = insert_topic(id, new_topic_queue(topic, qos))) == 0) {
+		if ((rv = dbtree_insert_client_checked(db, topic, id)) != 0) {
+			// Undo only this new entry before releasing the table lock.
+			// Otherwise a retry would take the existing-filter shortcut.
+			delete_topic(id, topic);
 		}
-		tq = tq->next;
 	}
 	nni_rwlock_unlock(&pipe_lock);
-
-	return ret;
+	return rv;
 }
 
 char *
@@ -643,7 +705,7 @@ dbhash_get_first_topic(uint32_t id)
 	nni_rwlock_wrlock(&pipe_lock);
 	khint_t k = kh_get(pipe_table, ph, id);
 	if (k != kh_end(ph)) {
-		struct topic_queue *ret = kh_val(ph, k);
+		struct topic_queue *ret = kh_val(ph, k).head;
 		if (ret && ret->topic) {
 			// Detached copy for the caller; nni_strdup so its nng_strfree() matches.
 			topic = nni_strdup(ret->topic);
@@ -669,7 +731,7 @@ dbhash_get_topic_queue(uint32_t id)
 	nni_rwlock_wrlock(&pipe_lock);
 	khint_t k = kh_get(pipe_table, ph, id);
 	if (k != kh_end(ph)) {
-		ret = kh_val(ph, k);
+		ret = kh_val(ph, k).head;
 	}
 	nni_rwlock_unlock(&pipe_lock);
 
@@ -686,7 +748,7 @@ dbhash_copy_topic_queue(uint32_t id)
 	khint_t k = kh_get(pipe_table, ph, id);
 
 	if (k != kh_end(ph)) {
-		struct topic_queue *tq = kh_val(ph, k);
+		struct topic_queue *tq = kh_val(ph, k).head;
 		while (tq) {
 
 			if (tq->topic == NULL) {
@@ -718,67 +780,72 @@ dbhash_copy_topic_queue(uint32_t id)
 }
 
 
-/*
- * @obj. _topic_hash.
- * @key. pipe_id.
- */
-
-// TODO
-void
-dbhash_del_topic(uint32_t id, char *topic)
+static void
+delete_topic(uint32_t id, const char *topic)
 {
-	// dbhash_check_init(pipe_table, ph, pipe_lock);
-	struct topic_queue *tt = NULL;
-	struct topic_queue *tb = NULL;
-
-	nni_rwlock_wrlock(&pipe_lock);
 	khint_t k = kh_get(pipe_table, ph, id);
-	if (k != kh_end(ph)) {
-		tt = kh_val(ph, k);
-	}
-
-	if (tt == NULL) {
-		nni_rwlock_unlock(&pipe_lock);
+	if (k == kh_end(ph)) {
 		return;
 	}
-	// If topic is the first one and no other topic follow,
-	// we should delete the topic and delete pipe id from
-	// this hash table.
-	if (!strcmp(tt->topic, topic) && tt->next == NULL) {
-		kh_del(pipe_table, ph, k);
-		delete_topic_queue(tt);
-		nni_rwlock_unlock(&pipe_lock);
-		return;
-	}
-
-	// If topic is the first one with other topic follow,
-	// we should delete it and assign the next pointer
-	// to this key.
-	if (!strcmp(tt->topic, topic)) {
-		kh_val(ph, k) = tt->next;
-		delete_topic_queue(tt);
-
-		nni_rwlock_unlock(&pipe_lock);
-		return;
-	}
-
-	while (tt) {
-		if (!strcmp(tt->topic, topic)) {
-			if (tt->next == NULL) {
-				tb->next = NULL;
-			} else {
-				tb->next = tt->next;
+	for (topic_queue **link = &kh_val(ph, k).head; *link; link = &(*link)->next) {
+		topic_queue *t = *link;
+		if (strcmp(t->topic, topic) == 0) {
+			drop_index(&kh_val(ph, k));
+			*link = t->next;
+			delete_topic_queue(t);
+			if (kh_val(ph, k).head == NULL) {
+				kh_del(pipe_table, ph, k);
 			}
 			break;
 		}
-		tb = tt;
-		tt = tt->next;
 	}
+}
 
-	delete_topic_queue(tt);
-
+void
+dbhash_del_topic(uint32_t id, char *topic)
+{
+	nni_rwlock_wrlock(&pipe_lock);
+	delete_topic(id, topic);
 	nni_rwlock_unlock(&pipe_lock);
-	return;
+}
+
+int
+dbhash_unsubscribe(dbtree *db, uint32_t id, conn_param *cp, char *topic)
+{
+	nni_rwlock_wrlock(&pipe_lock);
+	if (cp != NULL && cp->subscriptions_closed) {
+		nni_rwlock_unlock(&pipe_lock);
+		return NNG_ECLOSED;
+	}
+	dbtree_delete_client(db, topic, id);
+	delete_topic(id, topic);
+	nni_rwlock_unlock(&pipe_lock);
+	return 0;
+}
+
+// A handoff invalidates the old worker but keeps the subscription indexes.
+// At session end remove both indexes before the client ID can be reused.
+void
+dbhash_retire_subscriptions(dbtree *db, uint32_t id, conn_param *cp)
+{
+	if (ph == NULL) {
+		return;
+	}
+	nni_rwlock_wrlock(&pipe_lock);
+	if (cp != NULL) {
+		cp->subscriptions_closed = true;
+	}
+	khint_t k = db == NULL ? kh_end(ph) : kh_get(pipe_table, ph, id);
+	if (k != kh_end(ph)) {
+		drop_index(&kh_val(ph, k));
+		topic_queue *head = kh_val(ph, k).head;
+		kh_del(pipe_table, ph, k);
+		for (topic_queue *t = head; t != NULL; t = t->next) {
+			dbtree_delete_client(db, t->topic, id);
+		}
+		topic_queue_release(head);
+	}
+	nni_rwlock_unlock(&pipe_lock);
 }
 
 /*
@@ -796,7 +863,8 @@ del_topic_queue(uint32_t id, void *(*cb)(void *, char *), void *args)
 		return NULL;
 	}
 
-	tq = kh_val(ph, k);
+	drop_index(&kh_val(ph, k));
+	tq = kh_val(ph, k).head;
 
 	while (tq) {
 		struct topic_queue *tt = tq;
@@ -882,7 +950,7 @@ dbhash_print_topic_queue(uint32_t id)
 	nni_rwlock_wrlock(&pipe_lock);
 	khint_t k = kh_get(pipe_table, ph, id);
 	if (k != kh_end(ph)) {
-		tq = kh_val(ph, k);
+		tq = kh_val(ph, k).head;
 	}
 
 	int t_num = 0;
@@ -981,7 +1049,8 @@ dbhash_cache_topic_all(uint32_t pid, uint32_t cid)
 	nni_rwlock_wrlock(&pipe_lock);
 	khint_t k = kh_get(pipe_table, ph, pid);
 	if (k != kh_end(ph)) {
-		tq_in_topic_hash = kh_val(ph, k);
+		drop_index(&kh_val(ph, k));
+		tq_in_topic_hash = kh_val(ph, k).head;
 		kh_del(pipe_table, ph, k);
 	}
 	nni_rwlock_unlock(&pipe_lock);
@@ -1031,7 +1100,11 @@ dbhash_restore_topic_all(uint32_t cid, uint32_t pid)
 	}
 	int     absent;
 	khint_t l     = kh_put(pipe_table, ph, pid, &absent);
-	kh_val(ph, l) = tq_in_cached;
+	if (absent < 0) {
+		topic_queue_release(tq_in_cached);
+	} else {
+		kh_val(ph, l) = (pipe_topics){ .head = tq_in_cached };
+	}
 	nni_rwlock_unlock(&pipe_lock);
 }
 

@@ -42,9 +42,8 @@ pipe_destroy(void *arg)
 	// Make sure any unlocked holders are done with this.
 	// This happens during initialization for example.
 	nni_mtx_lock(&pipes_lk);
-	// This is a change for NanoMQ only
-	// NNG always remove the pipe with a matching p_id
-	if (p->p_id != 0 && nni_id_get(&pipes, p->p_id) == p) {
+	// A broker ID can be zero or already belong to a replacement pipe.
+	if (nni_id_get(&pipes, p->p_id) == p) {
 		nni_id_remove(&pipes, p->p_id);
 	}
 	// This wait guarantees that all callers are done with us.
@@ -93,18 +92,27 @@ nni_pipe_find(nni_pipe **pp, uint32_t id)
 	return (p == NULL ? NNG_ENOENT : 0);
 }
 
-// Snapshot the wire state without retaining a pipe for a later send.
-bool
-nni_pipe_is_online(uint32_t id)
+// The caller pins the nonempty list. Use one pipe table lookup pass for
+// both selection and cursor advancement. A later send can still race close.
+size_t
+nni_pipe_select_online(const uint32_t *ids, size_t n, size_t *cursor)
 {
-	nni_pipe *p;
-	bool      online;
-
 	nni_mtx_lock(&pipes_lk);
-	p = nni_id_get(&pipes, id);
-	online = p != NULL && !nni_pipe_is_closed(p) && !nni_pipe_get_status(p);
+	size_t start = *cursor % n;
+	size_t i     = start;
+	do {
+		nni_pipe *p = nni_id_get(&pipes, ids[i]);
+		if (p != NULL && !nni_pipe_is_closed(p) && !nni_pipe_get_status(p)) {
+			break;
+		}
+		if (++i == n) {
+			i = 0;
+		}
+	} while (i != start);
+	// All offline: rotate through the cached sessions as well.
+	*cursor = i + 1;
 	nni_mtx_unlock(&pipes_lk);
-	return online;
+	return i;
 }
 
 void
@@ -149,20 +157,42 @@ nni_pipe_close(nni_pipe *p)
 		return; // We already did a close.
 	}
 
+	bool cached = nni_pipe_get_status(p);
 	if (p->p_proto_data != NULL) {
 		rv = p->p_proto_ops.pipe_close(p->p_proto_data);
+	}
+
+	if (rv == NNI_PIPE_CLOSE_CACHED) {
+		// Use the protocol's decision for this close. A handoff can
+		// already have cleared cache by the time we reach the transport.
+		if (!cached && p->p_tran_data != NULL) {
+			if (p->p_tran_ops.p_close_cached != NULL) {
+				p->p_tran_ops.p_close_cached(p->p_tran_data);
+			} else {
+				p->p_tran_ops.p_close(p->p_tran_data);
+			}
+		}
+
+		// Pin before reopening the close gate. A retirement or socket
+		// shutdown that lost the exchange above still needs a final close.
+		nni_mtx_lock(&pipes_lk);
+		p->p_ref++;
+		nni_mtx_unlock(&pipes_lk);
+		nni_atomic_swap_bool(&p->p_closed, false);
+		if (!nni_pipe_get_status(p) || nni_sock_is_closing(p->p_sock)) {
+			nni_pipe_close(p);
+		}
+		nni_pipe_rele(p);
+		return;
 	}
 
 	// Close the underlying transport.
 	if (p->p_tran_data != NULL) {
 		p->p_tran_ops.p_close(p->p_tran_data);
 	}
-	if (rv == -1) {
-		//-1 : Pipe cached, MQTT Session reserved
-		//0 : Normal disclose
-		return;
+	if (rv != NNI_PIPE_CLOSE_DEFERRED) {
+		nni_reap(&pipe_reap_list, p);
 	}
-	nni_reap(&pipe_reap_list, p);
 }
 
 bool
@@ -479,40 +509,44 @@ nni_pipe_inc_packetid(nni_pipe *p)
 int
 nni_pipe_set_pid(nni_pipe *new_pipe, uint32_t id)
 {
-	int rv;
 	nni_pipe *p;
-	// remove the id set by NNG
+	int       rv;
+
 	nni_mtx_lock(&pipes_lk);
-	// Authentication may have outlived the incoming connection.
-	if (nni_pipe_is_closed(new_pipe)) {
+	// A competing CONNECT can replace even the temporary ID while this
+	// connection is authenticating. Never remove the replacement's entry.
+	if (nni_pipe_is_closed(new_pipe) ||
+	    nni_id_get(&pipes, new_pipe->p_id) != new_pipe) {
 		nni_mtx_unlock(&pipes_lk);
 		return NNG_ECLOSED;
 	}
+	if (new_pipe->p_id == id) {
+		nni_mtx_unlock(&pipes_lk);
+		return 0;
+	}
+	// Preserve the current mapping until the new entry is guaranteed.
+	p = nni_id_get(&pipes, id);
+	if ((rv = nni_id_set(&pipes, id, new_pipe)) != 0) {
+		nni_mtx_unlock(&pipes_lk);
+		return rv;
+	}
 	nni_id_remove(&pipes, new_pipe->p_id);
 	new_pipe->p_id = id;
-	#ifdef NNG_ENABLE_STATS
+#ifdef NNG_ENABLE_STATS
 	nni_stat_set_id(&new_pipe->st_root, (int) new_pipe->p_id);
 	nni_stat_set_id(&new_pipe->st_id, (int) new_pipe->p_id);
-	#endif
-	// we leave session restore job to protocol layer.
-	if ((p = nni_id_get(&pipes, id)) != NULL) {
-		rv = nni_id_set(&pipes, id, new_pipe);
-		// Hold the old pipe across the unlock: pipe_destroy drains
-		// p_ref under pipes_lk before it frees the pipe.
+#endif
+	if (p != NULL) {
 		p->p_ref++;
-		// Kick out duplicated Client ID
-		nni_mtx_unlock(&pipes_lk);
-		if (!nni_atomic_get_bool(&p->cache) || rv != 0) {
-			log_error("Client ID collision or set ID failed!");
-			// Must close old pipe first to make it like a normal disconnect
-			// so that new pipe can inherit.
+	}
+	nni_mtx_unlock(&pipes_lk);
+	if (p != NULL) {
+		// Hold the old pipe across close so the protocol can inherit it.
+		if (!nni_pipe_get_status(p)) {
+			log_error("Client ID collision!");
 			nni_pipe_close(p);
 		}
 		nni_pipe_rele(p);
-		return rv;
 	}
-
-	rv = nni_id_set(&pipes, id, new_pipe);
-	nni_mtx_unlock(&pipes_lk);
-	return rv;
+	return 0;
 }

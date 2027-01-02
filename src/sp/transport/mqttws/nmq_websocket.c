@@ -714,11 +714,8 @@ done:
 			}
 			ack_cmd = CMD_PUBCOMP;
 		} else if (cmd == CMD_SUBSCRIBE || cmd == CMD_UNSUBSCRIBE) {
-			nni_list *list = p->npipe->subinfol;
-			uint8_t   ver  = p->ws_param->pro_ver;
-			int count = cmd == CMD_SUBSCRIBE
-			    ? nmq_subinfo_decode(vmsg, list, ver)
-			    : nmq_unsubinfo_decode(vmsg, list, ver);
+			int count = nni_mqtt_receive_filters(
+			    p->npipe, vmsg, cmd == CMD_SUBSCRIBE);
 			if (count < 0) {
 				p->err_code = PROTOCOL_ERROR;
 				if (smsg == NULL) {
@@ -1575,6 +1572,7 @@ wstran_pipe_init(void *arg, nni_pipe *pipe)
 	// sth wrong with negotiation, close it
 	log_trace(" ************ wstran_pipe_init [%p] ************ ", arg);
 	nni_pipe_set_conn_param(pipe, p->ws_param);
+	pipe->sub_lock = &p->mtx;
 	p->npipe      = pipe;
 
 	p->gotrxhead  = 0;
@@ -1640,13 +1638,16 @@ wstran_pipe_fini(void *arg)
 }
 
 static void
+wstran_pipe_close_cached(void *arg)
+{
+	ws_pipe *p = arg;
+	nng_stream_close(p->ws);
+}
+
+static void
 wstran_pipe_close(void *arg)
 {
 	ws_pipe *p = arg;
-	if (nni_atomic_get_bool(&p->npipe->cache)) {
-		nng_stream_close(p->ws);
-		return;
-	}
 	nni_atomic_set_bool(&p->closed, true);
 	nni_mtx_lock(&p->mtx);
 	if (p->npipe->subinfol != NULL) {
@@ -1865,6 +1866,7 @@ static nni_sp_pipe_ops ws_pipe_ops = {
 	.p_send   = wstran_pipe_send,
 	.p_recv   = wstran_pipe_recv,
 	.p_close  = wstran_pipe_close,
+	.p_close_cached = wstran_pipe_close_cached,
 	.p_peer   = wstran_pipe_peer,
 	.p_getopt = wstran_pipe_getopt,
 };

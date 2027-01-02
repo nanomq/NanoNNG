@@ -3,7 +3,9 @@
 #define CVECTOR_H_
 
 #include <assert.h> /* for assert */
+#include <stdint.h>
 #include <stdlib.h> /* for malloc/realloc/free */
+#include <string.h>
 
 /**
  * @brief cvector_vector_type - The vector type used in this library
@@ -57,6 +59,38 @@
  * @return non-zero if empty, zero if non-empty
  */
 #define cvector_empty(vec) (cvector_size(vec) == 0)
+
+// Fallible insertion for callers that must be able to roll back. The value
+// must be outside the vector. On failure the original vector is unchanged.
+static inline void *
+cvector_try_insert(void *vec, size_t pos, const void *value, size_t width)
+{
+	size_t len = cvector_size(vec);
+	size_t cap = cvector_capacity(vec);
+	if (pos > len || width == 0) {
+		return NULL;
+	}
+	if (len == cap) {
+		size_t next = cap == 0 ? 1 : cap * 2;
+		if (next < cap || next > (SIZE_MAX - 2 * sizeof(size_t)) / width) {
+			return NULL;
+		}
+		size_t *base = vec ? (size_t *) vec - 2 : NULL;
+		base = (size_t *) realloc(base, 2 * sizeof(size_t) + next * width);
+		if (base == NULL) {
+			return NULL;
+		}
+		vec = base + 2;
+		cvector_set_capacity(vec, next);
+	}
+	char *slot = (char *) vec + pos * width;
+	if (pos != len) {
+		memmove(slot + width, slot, (len - pos) * width);
+	}
+	memcpy(slot, value, width);
+	cvector_set_size(vec, len + 1);
+	return vec;
+}
 
 /**
  * @brief cvector_grow - For internal use, ensures that the vector is at least

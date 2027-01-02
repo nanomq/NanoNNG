@@ -443,8 +443,36 @@ test_shared_pipe_removal(void)
 	dbtree_destory(tree);
 }
 
+static void
+test_topic_paths(void)
+{
+	dbtree *tree;
+	char    long_topic[160];
+	memset(long_topic, 'x', sizeof(long_topic) - 1);
+	long_topic[sizeof(long_topic) - 1] = '\0';
+	char *topics[] = { "/a//b/", "a/b/c/d/e/f/g/h", "a/b/c/d/e/f/g/h/i",
+		"a//b///c//d/", long_topic };
+
+	dbtree_create(&tree);
+	for (size_t i = 0; i < sizeof(topics) / sizeof(topics[0]); i++) {
+		char key[sizeof(long_topic)];
+		strcpy(key, topics[i]);
+		dbtree_insert_client(tree, key, 42);
+		NUTS_TRUE(strcmp(key, topics[i]) == 0);
+		NUTS_TRUE(count_clients(tree, topics[i]) == 1);
+		NUTS_TRUE(count_clients(tree, "a/b") == 0);
+		dbtree_delete_client(tree, key, 42);
+		NUTS_TRUE(count_clients(tree, topics[i]) == 0);
+	}
+	nng_msg **matches = NULL;
+	NUTS_TRUE(dbtree_find_retain(tree, "a/#", &matches) == &matches);
+	NUTS_NULL(matches);
+	dbtree_destory(tree);
+}
+
 TEST_LIST = {
    {"dbtree_test", dbtree_test},
+   {"topic path storage", test_topic_paths},
    {"dbtree +/# matches parent", dbtree_plus_hash_test},
    {"shared pipe removal", test_shared_pipe_removal},
 

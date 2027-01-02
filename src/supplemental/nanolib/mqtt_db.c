@@ -19,9 +19,6 @@
 #include "nng/protocol/mqtt/mqtt_parser.h"
 
 
-#define ROUND_ROBIN
-// #define RANDOM
-
 typedef struct dbtree_node dbtree_node;
 
 struct dbtree_node {
@@ -29,12 +26,12 @@ struct dbtree_node {
 	int      plus;
 	int      well;
 	nng_msg *retain;
-	size_t   shared_next; // protected by node rwlock
+	size_t   shared_next; // Accessed only by nni_pipe_select_online.
 	cvector(uint32_t) clients;
 	cvector(dbtree_node *) child;
-	nni_rwlock rwlock;
 };
 
+// Writers hold the tree lock for all node and client-list changes.
 struct dbtree {
 	dbtree_node *root;
 	nni_rwlock   rwlock;
@@ -84,94 +81,59 @@ print_client(uint32_t *v)
 #endif
 }
 
-/**
- * @brief topic_count - Count how many levels.
- * @param topic - original topic
- * @return topic level
- */
-static int
-topic_count(char *topic)
-{
-	int   cnt = 0;
-	char *t   = topic;
+// A path lives only for one tree operation. Nodes copy their own labels.
+// Keep short paths on the stack and store larger ones in one allocation.
+typedef struct {
+	char  *levels[9]; // Eight levels and a NULL terminator.
+	char   text[128];
+	void  *storage;
+	size_t size;
+} topic_path;
 
-	while (t) {
-		// log_debug("%s", t);
-		t = strchr(t, '/');
-		cnt++;
-		if (t == NULL) {
-			break;
-		}
-		t++;
-	}
-
-	return cnt;
-}
-
-/**
- * @brief topic_parse - Parsing topic to topic queue.
- * @param topic - original topic
- * @return topic queue
- */
 static char **
-topic_parse(char *topic)
+topic_parse(const char *topic, topic_path *path)
 {
-	if (topic == NULL) {
-		log_debug("topic is NULL");
-		return NULL;
+	size_t count = 2; // First level and terminator.
+	const char *end = topic;
+	while (*end != '\0') {
+		if (*end++ == '/') {
+			count++;
+		}
+	}
+	size_t len = (size_t) (end - topic) + 1;
+	char **levels = path->levels;
+	char  *text = path->text;
+	path->storage = NULL;
+	if (count > NNI_NUM_ELEMENTS(path->levels) || len > sizeof(path->text)) {
+		if (count > (SIZE_MAX - len) / sizeof(*levels)) {
+			return NULL;
+		}
+		path->size = count * sizeof(*levels) + len;
+		if ((path->storage = nni_alloc(path->size)) == NULL) {
+			return NULL;
+		}
+		levels = path->storage;
+		text = (char *) (levels + count);
 	}
 
-	int   row   = 0;
-	int   len   = 2;
-	char *b_pos = topic;
-	char *pos   = NULL;
-
-	int cnt = topic_count(topic);
-
-	// Here we will get (cnt + 1) memory, one for NULL end
-	char **topic_queue = (char **) nni_zalloc(sizeof(char *) * (cnt + 1));
-
-	while ((pos = strchr(b_pos, '/')) != NULL) {
-
-		len              = pos - b_pos + 1;
-		topic_queue[row] = (char *) nni_zalloc(sizeof(char) * len);
-		memcpy(topic_queue[row], b_pos, (len - 1));
-		topic_queue[row][len - 1] = '\0';
-		b_pos                     = pos + 1;
-		row++;
+	// A private copy preserves leading, trailing and adjacent empty levels
+	// without modifying the caller's topic or a borrowed index key.
+	memcpy(text, topic, len);
+	size_t n = 0;
+	levels[n++] = text;
+	while ((text = strchr(text, '/')) != NULL) {
+		*text++ = '\0';
+		levels[n++] = text;
 	}
-
-	len = strlen(b_pos);
-
-	topic_queue[row] = (char *) nni_zalloc(sizeof(char) * (len + 1));
-	memcpy(topic_queue[row], b_pos, (len));
-	topic_queue[row][len] = '\0';
-	topic_queue[++row]    = NULL;
-
-	return topic_queue;
+	levels[n] = NULL;
+	return levels;
 }
-
-/**
- * @brief topic_queue_free - Free topic queue memory.
- * @param topic_queue - topic array
- * @return void
- */
 
 static void
-topic_queue_free(char **topic_queue)
+topic_path_fini(topic_path *path)
 {
-	char * t  = NULL;
-	char **tt = topic_queue;
-
-	while (*topic_queue) {
-		t = *topic_queue;
-		topic_queue++;
-		nni_free(t, 0);
-		t = NULL;
-	}
-
-	if (tt) {
-		nni_free(tt, 0);
+	if (path->storage != NULL) {
+		nni_free(path->storage, path->size);
 	}
 }
 
@@ -376,7 +338,10 @@ dbtree_node_new(char *topic)
 	if (node == NULL) {
 		return NULL;
 	}
-	node->topic = nni_strdup(topic);
+	if ((node->topic = nni_strdup(topic)) == NULL) {
+		nni_free(node, sizeof(*node));
+		return NULL;
+	}
 	log_debug("New node: [%s]", node->topic);
 
 	node->retain  = NULL;
@@ -384,8 +349,6 @@ dbtree_node_new(char *topic)
 	node->clients = NULL;
 	node->well    = -1;
 	node->plus    = -1;
-
-	nni_rwlock_init(&node->rwlock);
 	return node;
 }
 
@@ -403,7 +366,6 @@ dbtree_node_free(dbtree_node *node)
 			nni_strfree(node->topic);
 			node->topic = NULL;
 		}
-		nni_rwlock_fini(&node->rwlock);
 		nni_free(node, sizeof(dbtree_node));
 		node = NULL;
 	}
@@ -456,11 +418,14 @@ dbtree_node_destroy_tree(dbtree_node *root)
 void
 dbtree_create(dbtree **db)
 {
-	*db = (dbtree *) nni_zalloc(sizeof(dbtree));
-	memset(*db, 0, sizeof(dbtree));
-
-	dbtree_node *node = dbtree_node_new("\0");
-	(*db)->root       = node;
+	if ((*db = nni_zalloc(sizeof(dbtree))) == NULL) {
+		return;
+	}
+	if (((*db)->root = dbtree_node_new("")) == NULL) {
+		nni_free(*db, sizeof(dbtree));
+		*db = NULL;
+		return;
+	}
 	nni_rwlock_init(&(*db)->rwlock);
 #ifdef RANDOM
 	srand(time(NULL));
@@ -488,30 +453,20 @@ dbtree_destory(dbtree *db)
 	// nni_rwlock_destroy(&(db->rwlock_session));
 }
 
-/**
- * @brief insert_client_cb - insert a client on the right position
- * @param node - dbtree_node
- * @param pipe_id - pipe id
- * @return
- */
-static void *
-insert_client_cb(dbtree_node *node, void *pipe_id)
+static int
+insert_client(dbtree_node *node, uint32_t id)
 {
-	nni_rwlock_wrlock(&(node->rwlock));
-	size_t index = 0;
-	if (false ==
-	    binary_search_uint32(
-	        node->clients, 0, &index, *(uint32_t *) pipe_id, ids_cmp)) {
-		if (index == cvector_size(node->clients)) {
-			cvector_push_back(
-			    node->clients, *(uint32_t *) pipe_id);
-		} else {
-			cvector_insert(
-			    node->clients, index, *(uint32_t *) pipe_id);
-		}
+	size_t pos = 0;
+	if (binary_search_uint32(node->clients, 0, &pos, id, ids_cmp)) {
+		return 0;
 	}
-	nni_rwlock_unlock(&(node->rwlock));
-	return NULL;
+	uint32_t *clients = cvector_try_insert(
+	    node->clients, pos, &id, sizeof(id));
+	if (clients == NULL) {
+		return NNG_ENOMEM;
+	}
+	node->clients = clients;
+	return 0;
 }
 
 /**
@@ -543,167 +498,126 @@ is_plus(char *topic_data)
 	return !strcmp(topic_data, "+");
 }
 
-/**
- * @brief dbtree_node_insert - insert node until topic_queue is NULL
- * @param node - dbtree_node
- * @param topic_queue - topic queue position
- * @param client - client info
- * @return void
- */
+// Wildcards occupy the first slots. Ordinary children are sorted after them.
 static dbtree_node *
-dbtree_node_insert(dbtree_node *node, char **topic_queue)
+find_child(dbtree_node *node, char *level, size_t *pos)
 {
-	if (node == NULL || topic_queue == NULL) {
-		log_warn("node or topic_queue is NULL");
+	*pos = 0;
+	if (is_well(level)) {
+		return node->well < 0 ? NULL : node->child[node->well];
+	}
+	if (is_plus(level)) {
+		return node->plus < 0 ? NULL : node->child[node->plus];
+	}
+	int first = skip_wildcard(node);
+	if ((size_t) first == cvector_size(node->child)) {
+		*pos = (size_t) first;
 		return NULL;
 	}
-
-	while (*topic_queue) {
-		dbtree_node *new_node = NULL;
-		if (is_well(*topic_queue)) {
-			if (node->well != -1) {
-				new_node = node->child[node->well];
-			} else {
-				if (node->plus == 0) {
-					node->plus = 1;
-				}
-
-				node->well = 0;
-				new_node   = dbtree_node_new(*topic_queue);
-				cvector_insert(node->child,
-				    (size_t) node->well, new_node);
-			}
-
-		} else if (is_plus(*topic_queue)) {
-			if (node->plus != -1) {
-				new_node = node->child[node->plus];
-			} else {
-				if (node->well == 0) {
-					node->well = 1;
-				}
-
-				node->plus = 0;
-				new_node   = dbtree_node_new(*topic_queue);
-				cvector_insert(node->child,
-				    (size_t) node->plus, new_node);
-			}
-		} else {
-			size_t l = skip_wildcard(node);
-			if (l == cvector_size(node->child)) {
-				new_node = dbtree_node_new(*topic_queue);
-				cvector_push_back(node->child, new_node);
-
-			} else {
-				size_t index = 0;
-				if (false ==
-				    binary_search((void **) node->child, l,
-				        &index, *topic_queue, node_cmp)) {
-					new_node =
-					    dbtree_node_new(*topic_queue);
-
-					//  TODO
-					if (index ==
-					    cvector_size(node->child)) {
-						cvector_push_back(
-						    node->child, new_node);
-					} else {
-						cvector_insert(node->child,
-						    index, new_node);
-					}
-				} else {
-					new_node = node->child[index];
-				}
-			}
-		}
-
-		topic_queue++;
-		node = new_node;
-	}
-
-	return node;
+	return binary_search((void **) node->child, first, pos, level, node_cmp)
+	    ? node->child[*pos] : NULL;
 }
 
-/**
- * @brief search_insert_node - check if this
- * topic and client id is exist on the tree, if
- * there is not exist, this func will insert
- * related node and client on the tree
- * @param dbtree - dbtree_node
- * @param topic - topic
- * @param client - client
- * @return
- */
-static void *
-search_insert_node(dbtree *db, char *topic, void *args,
-    void *(*inserter)(dbtree_node *node, void *args))
+static int
+insert_child(dbtree_node *parent, size_t pos, dbtree_node *child)
 {
-	if (db == NULL || topic == NULL) {
-		log_warn("db or topic is NULL");
-		return NULL;
+	dbtree_node **children = cvector_try_insert(
+	    parent->child, pos, &child, sizeof(child));
+	if (children == NULL) {
+		return NNG_ENOMEM;
 	}
-
-	char **topic_queue = topic_parse(topic);
-	char **for_free    = topic_queue;
-
-	nni_rwlock_wrlock(&(db->rwlock));
-	dbtree_node *node = db->root;
-	// while dbtree is NULL, we will insert directly.
-
-	if (!(node->child && *node->child)) {
-		node = dbtree_node_insert(node, topic_queue);
-	} else {
-
-		while (*topic_queue && node->child && *node->child) {
-			dbtree_node *node_t = *node->child;
-			log_debug("topic is: %s, node->topic is: %s",
-			    *topic_queue, node_t->topic);
-			if (strcmp(node_t->topic, *topic_queue)) {
-				bool   equal = false;
-				size_t index = 0;
-
-				node_t = find_next(
-				    node, &equal, topic_queue, &index);
-				if (equal == false) {
-					/*
-					 ** If no node is matched with topic
-					 ** insert node until topic_queue
-					 ** is NULL
-					 */
-					log_debug("searching unequal");
-					node = dbtree_node_insert(
-					    node_t, topic_queue);
-					break;
-				}
-			}
-
-			if (node_t->child && *node_t->child &&
-			    *(topic_queue + 1)) {
-				topic_queue++;
-				node = node_t;
-			} else if (*(topic_queue + 1) == NULL) {
-				log_debug("Search and insert client");
-				node = node_t;
-				break;
-			} else {
-				log_debug("Insert node and client");
-				node = dbtree_node_insert(
-				    node_t, topic_queue + 1);
-				break;
-			}
+	parent->child = children;
+	if (is_well(child->topic)) {
+		parent->well = 0;
+		if (parent->plus == 0) {
+			parent->plus = 1;
+		}
+	} else if (is_plus(child->topic)) {
+		parent->plus = 0;
+		if (parent->well == 0) {
+			parent->well = 1;
 		}
 	}
+	return 0;
+}
 
-	void *ret = inserter(node, args);
-	nni_rwlock_unlock(&(db->rwlock));
-	topic_queue_free(for_free);
-	return ret;
+// Build the missing suffix off-tree and publish it in one step. The private
+// branch is a chain, so even rollback during allocation failure needs no stack
+// or further allocations. Existing clients and retained messages stay intact.
+static int
+search_insert_node(dbtree *db, char *topic, const uint32_t *id, nng_msg **retain)
+{
+	if (db == NULL || topic == NULL) {
+		return NNG_EINVAL;
+	}
+	topic_path path;
+	char **level = topic_parse(topic, &path);
+	if (level == NULL) {
+		return NNG_ENOMEM;
+	}
+
+	nni_rwlock_wrlock(&db->rwlock);
+	dbtree_node *node = db->root;
+	dbtree_node *branch = NULL;
+	dbtree_node *parent = NULL;
+	size_t pos = 0;
+	int rv = NNG_ENOMEM;
+	for (; *level != NULL; level++) {
+		dbtree_node *child;
+		if (branch == NULL && (child = find_child(node, *level, &pos)) != NULL) {
+			node = child;
+			continue;
+		}
+		if ((child = dbtree_node_new(*level)) == NULL) {
+			goto done;
+		}
+		if (branch == NULL) {
+			parent = node;
+			branch = child;
+		} else if (insert_child(node, 0, child) != 0) {
+			dbtree_node_free(child);
+			goto done;
+		}
+		node = child;
+	}
+	if (id != NULL && insert_client(node, *id) != 0) {
+		goto done;
+	}
+	if (branch != NULL && insert_child(parent, pos, branch) != 0) {
+		goto done;
+	}
+	branch = NULL;
+	if (retain != NULL) {
+		nng_msg *old = node->retain;
+		node->retain = *retain;
+		*retain = old;
+	}
+	rv = 0;
+
+done:
+	nni_rwlock_unlock(&db->rwlock);
+	while (branch != NULL) {
+		dbtree_node *next = branch->child ? branch->child[0] : NULL;
+		cvector_free(branch->child);
+		cvector_free(branch->clients);
+		dbtree_node_free(branch);
+		branch = next;
+	}
+	topic_path_fini(&path);
+	return rv;
+}
+
+int
+dbtree_insert_client_checked(dbtree *db, char *topic, uint32_t pipe_id)
+{
+	return search_insert_node(db, topic, &pipe_id, NULL);
 }
 
 void *
 dbtree_insert_client(dbtree *db, char *topic, uint32_t pipe_id)
 {
-	return search_insert_node(
-	    db, topic, (void *) &pipe_id, insert_client_cb);
+	(void) dbtree_insert_client_checked(db, topic, pipe_id);
+	return NULL;
 }
 
 // Collect matching nodes with subscribers. Keep each client list and its
@@ -818,26 +732,12 @@ shared_index(dbtree_node *node)
 		return 0;
 	}
 
-	// The tree read lock pins the client list. Serialize only the cursor
-	// for this filter so offline gaps do not skew round robin.
-	nni_rwlock_wrlock(&node->rwlock);
 #ifdef RANDOM
-	size_t start = (size_t) rand() % n;
-#elif defined(ROUND_ROBIN)
-	size_t start = node->shared_next % n;
+	size_t start = (size_t) rand();
+	return nni_pipe_select_online(node->clients, n, &start);
+#else
+	return nni_pipe_select_online(node->clients, n, &node->shared_next);
 #endif
-	size_t i = start;
-	while (!nni_pipe_is_online(node->clients[i])) {
-		if (++i == n) {
-			i = 0;
-		}
-		if (i == start) {
-			break;
-		}
-	}
-	node->shared_next = i + 1;
-	nni_rwlock_unlock(&node->rwlock);
-	return i;
 }
 
 // Deduplicate across matching filters, selecting one member per shared filter.
@@ -873,8 +773,11 @@ search_client(dbtree *db, char *topic)
 		return NULL;
 	}
 
-	char **   topic_queue = topic_parse(topic);
-	char **   for_free    = topic_queue;
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		return NULL;
+	}
 	uint32_t *ret         = NULL;
 
 	nni_rwlock_rdlock(&(db->rwlock));
@@ -907,7 +810,7 @@ search_client(dbtree *db, char *topic)
 	ret = iterate_client(matches, false);
 
 	nni_rwlock_unlock(&(db->rwlock));
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	cvector_free(nodes);
 	cvector_free(nodes_t);
 	cvector_free(matches);
@@ -934,7 +837,6 @@ delete_dbtree_client(dbtree_node *node, uint32_t pipe_id)
 	size_t index = 0;
 	void * ctxt  = NULL;
 
-	nni_rwlock_wrlock(&(node->rwlock));
 	if (true ==
 	    binary_search_uint32(node->clients, 0, &index, pipe_id, ids_cmp)) {
 		cvector_erase(node->clients, (size_t) index);
@@ -955,7 +857,6 @@ delete_dbtree_client(dbtree_node *node, uint32_t pipe_id)
 		}
 	}
 
-	nni_rwlock_unlock(&(node->rwlock));
 	return ctxt;
 }
 
@@ -968,7 +869,6 @@ delete_dbtree_client(dbtree_node *node, uint32_t pipe_id)
 static int
 delete_dbtree_node(dbtree_node *node, size_t index)
 {
-	nni_rwlock_wrlock(&(node->rwlock));
 	dbtree_node *node_t = node->child[index];
 	// TODO plus && well
 
@@ -1006,7 +906,6 @@ delete_dbtree_node(dbtree_node *node, size_t index)
 		node->child = NULL;
 	}
 
-	nni_rwlock_unlock(&(node->rwlock));
 	return 0;
 }
 
@@ -1018,10 +917,13 @@ dbtree_delete_client(dbtree *db, char *topic, uint32_t pipe_id)
 		return NULL;
 	}
 
-	nni_rwlock_wrlock(&(db->rwlock));
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		return NULL;
+	}
 
-	char **       topic_queue = topic_parse(topic);
-	char **       for_free    = topic_queue;
+	nni_rwlock_wrlock(&(db->rwlock));
 	dbtree_node * node        = db->root;
 	dbtree_node **node_buf    = NULL;
 	int *         vec         = NULL;
@@ -1089,35 +991,18 @@ dbtree_delete_client(dbtree *db, char *topic, uint32_t pipe_id)
 	}
 
 mem_free:
+	nni_rwlock_unlock(&db->rwlock);
 	cvector_free(node_buf);
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	cvector_free(vec);
-	nni_rwlock_unlock(&(db->rwlock));
 
 	return NULL;
-}
-
-static void *
-insert_dbtree_retain(dbtree_node *node, void *args)
-{
-	nng_msg *retain = (nng_msg *) args;
-	void *             ret    = NULL;
-	nni_rwlock_wrlock(&(node->rwlock));
-	if (node->retain != NULL) {
-		ret = node->retain;
-	}
-
-	node->retain = retain;
-
-	nni_rwlock_unlock(&(node->rwlock));
-
-	return ret;
 }
 
 nng_msg *
 dbtree_insert_retain(dbtree *db, char *topic, nng_msg *ret_msg)
 {
-	return search_insert_node(db, topic, ret_msg, insert_dbtree_retain);
+	return search_insert_node(db, topic, NULL, &ret_msg) == 0 ? ret_msg : NULL;
 }
 
 static bool is_duplicate_in_vec(void **vec, nng_msg *msg);
@@ -1306,21 +1191,22 @@ dbtree_find_retain(dbtree *db, char *topic, nng_msg ***rets)
 		log_error("db or topic is NULL");
 		return NULL;
 	}
-	char **topic_queue = topic_parse(topic);
-	char **for_free    = topic_queue;
-
+	nni_rwlock_rdlock(&db->rwlock);
+	dbtree_node *node = db->root;
+	if (node->child == NULL || *node->child == NULL) {
+		nni_rwlock_unlock(&db->rwlock);
+		return rets;
+	}
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		nni_rwlock_unlock(&db->rwlock);
+		return rets;
+	}
 	cvector(char *) expired_topics = NULL;
-
-	nni_rwlock_rdlock(&(db->rwlock));
-
-	dbtree_node *node              = db->root;
-	// cvector(nng_msg *) rets        = NULL;
 	cvector(dbtree_node *) nodes   = NULL;
 	cvector(dbtree_node *) nodes_t = NULL;
-
-	if (node->child && *node->child) {
-		cvector_push_back(nodes, node);
-	}
+	cvector_push_back(nodes, node);
 
 	while (*topic_queue && (!cvector_empty(nodes))) {
 
@@ -1345,7 +1231,7 @@ dbtree_find_retain(dbtree *db, char *topic, nng_msg ***rets)
 		}
 		cvector_free(expired_topics);
 	}
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	cvector_free(nodes);
 	cvector_free(nodes_t);
 
@@ -1375,10 +1261,13 @@ dbtree_delete_retain(dbtree *db, char *topic)
 		log_debug("db or topic is NULL");
 		return NULL;
 	}
-	nni_rwlock_wrlock(&(db->rwlock));
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		return NULL;
+	}
 
-	char **       topic_queue = topic_parse(topic);
-	char **       for_free    = topic_queue;
+	nni_rwlock_wrlock(&(db->rwlock));
 	dbtree_node * node        = db->root;
 	dbtree_node **node_buf    = NULL;
 	int *         vec         = NULL;
@@ -1436,10 +1325,10 @@ dbtree_delete_retain(dbtree *db, char *topic)
 	}
 
 mem_free:
+	nni_rwlock_unlock(&db->rwlock);
 	cvector_free(node_buf);
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	cvector_free(vec);
-	nni_rwlock_unlock(&(db->rwlock));
 	
 	return ret;
 }
@@ -1447,6 +1336,9 @@ mem_free:
 uint32_t *
 dbtree_find_shared_clients(dbtree *db, char *topic)
 {
+	if (db == NULL || topic == NULL) {
+		return NULL;
+	}
 	cvector(dbtree_node *) matches = NULL;
 	cvector(dbtree_node *) nodes_p = NULL;
 	cvector(dbtree_node *) nodes_q = NULL;
@@ -1471,8 +1363,12 @@ dbtree_find_shared_clients(dbtree *db, char *topic)
 
 	dbtree_node **nlist = shared->child;
 
-	char **topic_queue = topic_parse(topic);
-	char **for_free    = topic_queue;
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		nni_rwlock_unlock(&db->rwlock);
+		return NULL;
+	}
 
 	// Push all shared child.
 	for (size_t i = 0; i < cvector_size(nlist); i++) {
@@ -1504,7 +1400,7 @@ dbtree_find_shared_clients(dbtree *db, char *topic)
 
 	uint32_t *ret = iterate_client(matches, true);
 	nni_rwlock_unlock(&(db->rwlock));
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	cvector_free(nodes_p);
 	cvector_free(nodes_q);
 	cvector_free(matches);

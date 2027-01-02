@@ -824,74 +824,44 @@ nmq_connack_session(nng_msg *msg, bool session)
 	}
 }
 
-static void
-conn_param_init(conn_param *cparam)
-{
-	cparam->pro_ver         = 0;
-	cparam->con_flag        = 0;
-	cparam->pro_name.len    = 0;
-	cparam->pro_name.body   = NULL;
-	cparam->clientid.len    = 0;
-	cparam->clientid.body   = NULL;
-	cparam->will_flag       = 0;
-	cparam->will_qos        = 0;
-	cparam->will_retain     = 0;
-	cparam->will_topic.body = NULL;
-	cparam->will_topic.len  = 0;
-	cparam->will_msg.body   = NULL;
-	cparam->will_msg.len    = 0;
-	cparam->username.body   = NULL;
-	cparam->username.len    = 0;
-	cparam->password.body   = NULL;
-	cparam->password.len    = 0;
-	cparam->assignedid      = false;
-
-	memset(cparam->ip_addr_v4, '\0', 16);
-	memset(cparam->server_port, '\0', 8);
-	cparam->tls_peer_cn = NULL;
-	cparam->tls_subject = NULL;
-	cparam->mount_point = NULL;
-
-	// MQTT_v5 Variable header
-	cparam->session_expiry_interval = 0;
-	cparam->rx_max                  = 65535;
-	cparam->max_packet_size         = 0;
-	cparam->topic_alias_max         = 0;
-	cparam->req_resp_info           = 0;
-	cparam->req_problem_info        = 1;
-	cparam->auth_method             = NULL;
-	cparam->auth_data               = NULL;
-	cparam->user_property           = NULL;
-
-	// MQTT_v5 Will property ralation
-	cparam->will_delay_interval      = 0;
-	cparam->will_delay_seconds       = 0;
-	cparam->payload_format_indicator = 0;
-	cparam->msg_expiry_interval      = 0;
-	cparam->content_type             = NULL;
-	cparam->resp_topic               = NULL;
-	cparam->corr_data                = NULL;
-	cparam->payload_user_property    = NULL;
-
-	cparam->prop_len        = 0;
-	cparam->properties      = NULL;
-	cparam->will_prop_len   = 0;
-	cparam->will_properties = NULL;
-	cparam->nano_qos_db     = NULL;
-}
-
 int
 conn_param_alloc(conn_param **cparamp)
 {
-	conn_param *new_cp;
-	if ((new_cp = nng_alloc(sizeof(conn_param))) == NULL) {
-		return (NNG_ENOMEM);
+	return nni_mqtt_conn_param_alloc(cparamp);
+}
+
+// Only the ordered PUBLISH receive path uses this map. A resumed session
+// gets a new conn_param, so it never observes the previous wire's aliases.
+int
+conn_param_set_topic_alias(conn_param *cp, uint16_t alias, const char *topic)
+{
+	if (cp == NULL || alias == 0 || topic == NULL || topic[0] == 0) {
+		return NNG_EINVAL;
 	}
-	nni_atomic_init(&new_cp->refcnt);
-	nni_atomic_set(&new_cp->refcnt, 1);
-	conn_param_init(new_cp);
-	*cparamp = new_cp;
+	if (cp->topic_aliases == NULL) {
+		if ((cp->topic_aliases = NNI_ALLOC_STRUCT(cp->topic_aliases)) == NULL) {
+			return NNG_ENOMEM;
+		}
+		nni_id_map_init(cp->topic_aliases, 1, UINT16_MAX, false);
+	}
+	char *old = nni_id_get(cp->topic_aliases, alias);
+	char *copy = nni_strdup(topic);
+	if (copy == NULL || nni_id_set(cp->topic_aliases, alias, copy) != 0) {
+		nni_strfree(copy);
+		return NNG_ENOMEM;
+	}
+	nni_strfree(old);
 	return 0;
+}
+
+char *
+conn_param_get_topic_alias(conn_param *cp, uint16_t alias)
+{
+	if (cp == NULL || cp->topic_aliases == NULL) {
+		return NULL;
+	}
+	const char *topic = nni_id_get(cp->topic_aliases, alias);
+	return topic == NULL ? NULL : nni_strdup(topic);
 }
 
 void
@@ -904,6 +874,15 @@ conn_param_free(conn_param *cparam)
 		return;
 	}
 	log_trace("destroy conn param %p", cparam);
+	if (cparam->topic_aliases != NULL) {
+		uint32_t cursor = 0;
+		void    *topic;
+		while (nni_id_visit(cparam->topic_aliases, NULL, &topic, &cursor)) {
+			nni_strfree(topic);
+		}
+		nni_id_map_fini(cparam->topic_aliases);
+		NNI_FREE_STRUCT(cparam->topic_aliases);
+	}
 	nng_free(cparam->pro_name.body, cparam->pro_name.len);
 	nng_free(cparam->clientid.body, cparam->clientid.len);
 	nng_free(cparam->will_topic.body, cparam->will_topic.len);
@@ -1759,6 +1738,23 @@ nmq_parse_filters(nng_msg *msg, uint8_t ver, enum filter_action action,
 	return count;
 }
 
+int
+nni_mqtt_receive_filters(nni_pipe *pipe, nni_msg *msg, bool subscribe)
+{
+	conn_param *cp = pipe->conn_param;
+	if (!cp->broker_subscriptions) {
+		// Standalone NNG users have no broker subscription callback.
+		return subscribe
+		    ? nmq_subinfo_decode(msg, pipe->subinfol, cp->pro_ver)
+		    : nmq_unsubinfo_decode(msg, pipe->subinfol, cp->pro_ver);
+	}
+	// The broker can still reject this request or lose ownership of the
+	// session. Check every filter now, without mutating delivery options.
+	mqtt_buf first;
+	return nmq_parse_filters(msg, cp->pro_ver,
+	    subscribe ? FILTER_COLLECT : FILTER_UNSUBSCRIBE, &first, NULL);
+}
+
 // Call only for subsequent filters counted by nmq_parse_filters.
 static void
 nmq_next_filter(mqtt_buf *filter, bool subscribe)
@@ -1864,6 +1860,108 @@ nmq_subinfo_set(subinfo *sn, uint32_t subid, uint8_t opt)
 	sn->no_local        = (opt & 0x04) >> 2;
 	sn->rap             = (opt & 0x08) >> 3;
 	sn->retain_handling = (opt & 0x30) >> 4;
+}
+
+int
+nmq_subscription_apply(nmq_subscription_batch *batch, char *key,
+    const topic_node *filter, uint8_t cmd, uint32_t subid, bool *existed)
+{
+	struct dbtree *db = batch->db;
+	uint32_t id = batch->id;
+	conn_param *cp = batch->cp;
+	bool subscribe = cmd == CMD_SUBSCRIBE;
+	if (filter == NULL || key == NULL || db == NULL ||
+	    (subscribe && existed == NULL) || (!subscribe && cmd != CMD_UNSUBSCRIBE)) {
+		return NNG_EINVAL;
+	}
+	if (cp == NULL || !cp->broker_subscriptions) {
+		return subscribe
+		    ? dbhash_subscribe(db, id, cp, key, filter->qos, existed)
+		    : dbhash_unsubscribe(db, id, cp, key);
+	}
+	if (filter->topic.body == NULL || filter->topic.len <= 0 ||
+	    filter->topic.len > UINT16_MAX) {
+		return NNG_EINVAL;
+	}
+
+	nni_pipe *pipe = batch->pipe;
+	if (pipe == NULL) {
+		if (nni_pipe_find(&pipe, id) != 0) {
+			return NNG_ECLOSED;
+		}
+		if (pipe->conn_param != cp || pipe->sub_lock == NULL) {
+			nni_pipe_rele(pipe);
+			return NNG_ECLOSED;
+		}
+		// A reference pins storage only. The table still checks retirement
+		// for each filter, including a handoff between calls.
+		batch->pipe = pipe;
+	}
+
+	// A filter may be mounted in the tree but must match the unmounted
+	// topic on this transport. UNSUBSCRIBE supplies a counted span.
+	mqtt_buf wire = {
+		.buf = (uint8_t *) filter->topic.body,
+		.length = (uint32_t) filter->topic.len,
+	};
+	int rv = NNG_ECLOSED;
+	nni_mtx_lock(pipe->sub_lock);
+	nni_list *list = pipe->subinfol;
+	if (list == NULL) {
+		goto done;
+	}
+	subinfo *sn = nmq_subinfo_find(list, &wire);
+	if (!subscribe) {
+		rv = dbhash_unsubscribe(db, id, cp, key);
+		if (rv == 0 && sn != NULL) {
+			nmq_subinfo_free(list, sn);
+		}
+		goto done;
+	}
+
+	// Reserve storage before changing either index. A session handoff
+	// seals the old connection under the table lock before moving the list.
+	bool fresh = sn == NULL;
+	if (fresh && (sn = nmq_subinfo_new(&wire)) == NULL) {
+		rv = NNG_ENOMEM;
+		goto done;
+	}
+	rv = dbhash_subscribe(db, id, cp, key, filter->qos, existed);
+	if (rv != 0) {
+		if (fresh) {
+			nni_free(sn, sizeof(*sn) + sn->topic_len + 1);
+		}
+		goto done;
+	}
+	if (!fresh) {
+		nni_list_remove(list, sn);
+	}
+	nmq_subinfo_set(sn, subid, filter->qos | (filter->no_local << 2) |
+	        (filter->rap << 3) | (filter->retain_handling << 4));
+	nni_list_append(list, sn);
+done:
+	nni_mtx_unlock(pipe->sub_lock);
+	return rv;
+}
+
+void
+nmq_subscription_finish(nmq_subscription_batch *batch)
+{
+	if (batch->pipe != NULL) {
+		nni_pipe_rele(batch->pipe);
+		batch->pipe = NULL;
+	}
+}
+
+int
+nmq_apply_subscription(struct dbtree *db, uint32_t id, conn_param *cp,
+    char *key, const topic_node *filter, uint8_t cmd, uint32_t subid,
+    bool *existed)
+{
+	nmq_subscription_batch batch = { .db = db, .id = id, .cp = cp };
+	int rv = nmq_subscription_apply(&batch, key, filter, cmd, subid, existed);
+	nmq_subscription_finish(&batch);
+	return rv;
 }
 
 // Changed nodes form a suffix in wire order. Remember each node's first
