@@ -25,6 +25,7 @@ typedef struct {
 	unsigned    submissions;
 	unsigned    wire_closes;
 	unsigned    final_closes;
+	bool        closed_on_entry;
 	nni_pipe   *resume_on_close;
 	nni_mtx     lock;
 	nni_list    filters;
@@ -77,6 +78,9 @@ source_init(void *arg, nni_pipe *pipe)
 {
 	source *src = arg;
 	src->pipe = pipe;
+	// A real listener holds the socket until its pipes have been reaped.
+	// Our synthetic listener is detached and a timer can queue a late reap.
+	nni_sock_hold(pipe->p_sock);
 	nni_mtx_init(&src->lock);
 	NNI_LIST_INIT(&src->filters, struct subinfo, node);
 	pipe->sub_lock = &src->lock;
@@ -127,7 +131,8 @@ source_close_cached(void *arg)
 {
 	source *src = arg;
 	src->wire_closes++;
-	NUTS_TRUE(nni_pipe_is_closed(src->pipe));
+	// The test harness's assertion counters are not thread safe.
+	src->closed_on_entry = nni_pipe_is_closed(src->pipe);
 	if (src->resume_on_close != NULL) {
 		nni_pipe *next = src->resume_on_close;
 		src->resume_on_close = NULL;
@@ -149,6 +154,7 @@ source_fini(void *arg)
 	if (src->pipe->nano_qos_db != NULL) {
 		nni_qos_db_fini_id_hash(src->pipe->nano_qos_db);
 	}
+	nni_sock_rele(src->pipe->p_sock);
 }
 
 static uint16_t
@@ -420,6 +426,7 @@ test_close_handoff(void)
 	source_start(next.pipe);
 	NUTS_ASSERT(pending_close == NULL);
 	nni_thr_fini(&closer);
+	NUTS_TRUE(old.wire_closes == 1 && old.closed_on_entry);
 	NUTS_PASS(nng_recvmsg(sock, &msg, 0));
 	NUTS_ASSERT(nng_msg_cmd_type(msg) == CMD_CONNACK);
 	NUTS_TRUE(*(uint8_t *) nng_msg_body(msg) == 1);
@@ -436,6 +443,7 @@ test_close_handoff(void)
 	conn_param_free(next.cp);
 	nni_sock_rele(listener.l_sock);
 	NUTS_CLOSE(sock);
+	NUTS_TRUE(old.final_closes == 1 && next.final_closes == 1);
 }
 
 static void
@@ -451,13 +459,13 @@ test_resume_during_wire_close(void)
 	source_create(&next, &listener, "wire-close", false);
 	old.resume_on_close = next.pipe;
 	nni_pipe_close(old.pipe);
-	NUTS_TRUE(old.wire_closes == 1);
+	NUTS_TRUE(old.wire_closes == 1 && old.closed_on_entry);
 	NUTS_TRUE(nni_pipe_is_closed(old.pipe));
 	check_connack(sock, &next);
 
 	nni_pipe_close(next.pipe);
 	nni_pipe_close(next.pipe);
-	NUTS_TRUE(next.wire_closes == 1);
+	NUTS_TRUE(next.wire_closes == 1 && next.closed_on_entry);
 	NUTS_TRUE(next.final_closes == 0);
 	nni_atomic_set_bool(&next.pipe->cache, false);
 	nni_pipe_close(next.pipe);
