@@ -35,6 +35,12 @@ NNG_DECL int nng_nmq_tcp0_open(nng_socket *);
 #define NMQ_OPT_MQTT_PIPE_SNAPSHOT "mqtt-clients-pipe-snapshot"
 #define NMQ_OPT_MQTT_QOS_DB "mqtt-clients-qos-db"
 
+// Boolean, false by default. Set after supplying conf.db_root and before
+// accepting connections. While enabled, the broker must apply every accepted
+// SUBSCRIBE and UNSUBSCRIBE filter as described in mqtt_parser.h. Changing
+// the mode with live or cached sessions returns NNG_EBUSY.
+#define NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS "mqtt-broker-subscriptions"
+
 typedef struct nng_mqtt_pipe_snapshot {
 	uint32_t *ids;
 	size_t    count;

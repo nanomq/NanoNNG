@@ -54,6 +54,7 @@ struct nano_ctx {
 struct nano_sock {
 	nni_mtx        lk;
 	nni_cv         session_cv;
+	bool           broker_subscriptions; // Explicit opt-in, under lk.
 	uint32_t       recv_backlog; // log sampling under lk
 	uint16_t       preset_id;    // packet IDs for preset sessions, under lk
 	nni_msg       *pingmsg;
@@ -539,6 +540,7 @@ nano_sock_init(void *arg, nni_sock *sock)
 
 	nni_mtx_init(&s->lk);
 	nni_cv_init(&s->session_cv, &s->lk);
+	s->broker_subscriptions = false;
 	s->preset_id = 1000;
 
 	nni_id_map_init(&s->pipes, 0, 0, false);
@@ -922,7 +924,7 @@ retry:
 #endif
 	p->admitted = true;
 	p->conn_param->broker_subscriptions =
-	    s->conf->db_root != NULL && npipe->sub_lock != NULL;
+	    s->broker_subscriptions && npipe->sub_lock != NULL;
 	nng_atomic_set(s->conf->lc, nni_id_count(&s->pipes));
 	p->conn_param->nano_qos_db = p->pipe->nano_qos_db;
 	p->nano_qos_db             = p->pipe->nano_qos_db;
@@ -1556,6 +1558,40 @@ end:
 }
 
 static int
+nano_sock_set_broker_subscriptions(void *arg, const void *buf, size_t sz,
+    nni_opt_type t)
+{
+	nano_sock *s = arg;
+	bool       enable;
+	int        rv;
+
+	if ((rv = nni_copyin_bool(&enable, buf, sz, t)) != 0) {
+		return rv;
+	}
+	nni_mtx_lock(&s->lk);
+	if (enable != s->broker_subscriptions && nni_id_count(&s->pipes) != 0) {
+		rv = NNG_EBUSY;
+	} else if (enable && s->conf->db_root == NULL) {
+		rv = NNG_EINVAL;
+	} else {
+		s->broker_subscriptions = enable;
+	}
+	nni_mtx_unlock(&s->lk);
+	return rv;
+}
+
+static int
+nano_sock_get_broker_subscriptions(void *arg, void *buf, size_t *szp,
+    nni_opt_type t)
+{
+	nano_sock *s = arg;
+	nni_mtx_lock(&s->lk);
+	bool enable = s->broker_subscriptions;
+	nni_mtx_unlock(&s->lk);
+	return nni_copyout_bool(enable, buf, szp, t);
+}
+
+static int
 nano_sock_set_max_ttl(void *arg, const void *buf, size_t sz, nni_opt_type t)
 {
 	nano_sock *s = arg;
@@ -1838,6 +1874,11 @@ static nni_proto_ctx_ops nano_ctx_ops = {
 };
 
 static nni_option nano_sock_options[] = {
+	{
+	    .o_name = NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS,
+	    .o_get  = nano_sock_get_broker_subscriptions,
+	    .o_set  = nano_sock_set_broker_subscriptions,
+	},
 	{
 	    .o_name = NNG_OPT_MAXTTL,
 	    .o_get  = nano_sock_get_max_ttl,

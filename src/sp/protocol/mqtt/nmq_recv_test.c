@@ -481,6 +481,59 @@ test_resume_during_wire_close(void)
 }
 
 static void
+test_transport_subscriptions(void)
+{
+	nni_listener listener = { 0 };
+	source       src = { 0 };
+	nng_socket   sock = open_broker(&listener);
+	dbtree      *tree;
+	bool         enabled;
+	nni_msg     *msg;
+
+	NUTS_TRUE(nng_socket_set_bool(sock,
+	              NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS, true) == NNG_EINVAL);
+	dbhash_init_pipe_table();
+	dbtree_create(&tree);
+	((conf *) sock.data)->db_root = tree;
+	NUTS_PASS(nng_socket_get_bool(
+	    sock, NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS, &enabled));
+	NUTS_TRUE(!enabled);
+	source_create(&src, &listener, "transport-sub", false);
+	source_start(src.pipe);
+	check_connack(sock, &src);
+
+	// A broker using only db_root relies on the transport to install and
+	// remove delivery options before handing each packet to the broker.
+	uint8_t body[] = { 0, 1, 0, 3, 'a', '/', 'b', 1 };
+	NUTS_PASS(nni_msg_alloc(&msg, 0));
+	NUTS_PASS(nni_msg_append(msg, body, sizeof(body)));
+	NUTS_TRUE(nni_mqtt_receive_filters(src.pipe, msg, true) == 1);
+	subinfo *sn = nni_list_first(src.pipe->subinfol);
+	NUTS_ASSERT(sn != NULL);
+	NUTS_TRUE(sn->qos == 1 && strcmp(sn->topic, "a/b") == 0);
+	NUTS_PASS(nni_msg_chop(msg, 1));
+	NUTS_TRUE(nni_mqtt_receive_filters(src.pipe, msg, false) == 1);
+	NUTS_TRUE(nni_list_empty(src.pipe->subinfol));
+	nni_msg_free(msg);
+
+	nni_aio *recv = src.recv;
+	src.recv = NULL;
+	nni_aio_finish_sync(recv, NNG_ECLOSED, 0);
+	NUTS_TRUE(nni_pipe_get_status(src.pipe));
+	NUTS_TRUE(nng_socket_set_bool(sock,
+	              NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS, true) == NNG_EBUSY);
+	nni_atomic_set_bool(&src.pipe->cache, false);
+	nni_pipe_close(src.pipe);
+	nni_pipe_rele(src.pipe);
+	nni_reap_drain();
+	conn_param_free(src.cp);
+	nni_sock_rele(listener.l_sock);
+	NUTS_CLOSE(sock);
+	dbtree_destory(tree);
+	dbhash_destroy_pipe_table();
+}
+
+static void
 test_timer_handoff(void)
 {
 	nni_listener listener = { 0 };
@@ -494,11 +547,22 @@ test_timer_handoff(void)
 	dbhash_init_pipe_table();
 	dbtree_create(&tree);
 	((conf *) sock.data)->db_root = tree;
+	NUTS_PASS(nng_socket_set_bool(
+	    sock, NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS, true));
 	source_create(&old, &listener, "receive-close", false);
 	capture_timer = &timer;
 	source_start(old.pipe);
 	NUTS_ASSERT(timer != NULL);
 	check_connack(sock, &old);
+	NUTS_TRUE(nng_socket_set_bool(sock,
+	              NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS, false) == NNG_EBUSY);
+	uint8_t body[] = { 0, 1, 0, 4, 'k', 'e', 'e', 'p', 1 };
+	nni_msg *sub;
+	NUTS_PASS(nni_msg_alloc(&sub, 0));
+	NUTS_PASS(nni_msg_append(sub, body, sizeof(body)));
+	NUTS_TRUE(nni_mqtt_receive_filters(old.pipe, sub, true) == 1);
+	NUTS_TRUE(nni_list_empty(old.pipe->subinfol));
+	nni_msg_free(sub);
 	uint32_t id = nni_pipe_id(old.pipe);
 	topic_node filter = { .qos = 1, .topic = { .body = "keep", .len = 4 } };
 	nmq_subscription_batch batch = { .db = tree, .id = id, .cp = old.cp };
@@ -688,6 +752,7 @@ test_shared_session(void)
 }
 
 NUTS_TESTS = {
+	{ "db_root preserves transport subscription handling", test_transport_subscriptions },
 	{ "close before SUBSCRIBE delivery", test_close },
 	{ "cache before queuing SUBSCRIBE", test_cache },
 	{ "cache during direct PUBLISH fanout", test_fanout },

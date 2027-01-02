@@ -160,8 +160,17 @@ NNG_DECL int  nmq_subtopic_decode(nng_msg *msg, uint8_t ver, topic_queue **ptq);
 NNG_DECL int  nmq_subinfo_decode(nng_msg *msg, void *l, uint8_t ver);
 NNG_DECL int  nmq_unsubinfo_decode(nng_msg *msg, void *l, uint8_t ver);
 
-// One packet, one pipe reference. Initialize db, id and cp, zero the rest
-// and call nmq_subscription_finish on every exit. No lock spans calls.
+// By default the transport updates its delivery options when it receives
+// a subscription packet. Setting conf.db_root alone preserves this behavior.
+// With NMQ_OPT_MQTT_BROKER_SUBSCRIPTIONS enabled, TCP, TLS and WebSocket
+// only validate the filters. After authorization, call nmq_subscription_apply
+// or nmq_apply_subscription in wire order for every accepted SUBSCRIBE and
+// UNSUBSCRIBE filter before acknowledging success. Pass the original filter
+// and its mounted routing key. Updating the hash and tree alone leaves the
+// transport without the corresponding delivery options.
+//
+// Use one batch per packet. Initialize db, id and cp, zero the rest and
+// call nmq_subscription_finish on every exit. No lock spans calls.
 typedef struct {
 	struct dbtree *db;
 	uint32_t       id;
