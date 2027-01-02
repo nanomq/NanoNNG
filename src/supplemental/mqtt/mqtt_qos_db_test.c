@@ -295,6 +295,47 @@ test_qos_db_remove_by_pipe(void)
 }
 
 static void
+test_ack_shared_payload(void)
+{
+	sqlite3 *db = NULL;
+	nni_mqtt_qos_db_init(&db, NULL, test_db, true);
+	const uint32_t a = 0xf0000003, b = 0xf0000004;
+	nni_mqtt_qos_db_set_pipe(db, a, "ack-a");
+	nni_mqtt_qos_db_set_pipe(db, b, "ack-b");
+	nni_msg *msg;
+	NUTS_PASS(nni_msg_alloc(&msg, 0));
+	NUTS_PASS(nni_msg_header_append(msg, "header", 6));
+	NUTS_PASS(nni_msg_append(msg, "fanout", 6));
+	nni_msg_set_timestamp(msg, 2000);
+	nni_mqtt_qos_db_set(db, a, 1, msg);
+	nni_mqtt_qos_db_set(db, a, 2, msg);
+	nni_mqtt_qos_db_set(db, b, 1, msg);
+
+	// An ACK for a single delivery must leave both other references intact.
+	nni_mqtt_qos_db_remove_msg(db, msg);
+	nni_mqtt_qos_db_remove(db, a, 1);
+	NUTS_NULL(nni_mqtt_qos_db_get(db, a, 1));
+	nni_msg *other = nni_mqtt_qos_db_get(db, a, 2);
+	NUTS_ASSERT(other != NULL);
+	nni_msg_free(other);
+
+	// Reusing a packet ID also releases only the replaced reference.
+	nni_msg_set_timestamp(msg, 2001);
+	nni_mqtt_qos_db_set(db, a, 2, msg);
+	nni_msg_free(msg);
+	other = nni_mqtt_qos_db_get(db, b, 1);
+	NUTS_ASSERT(other != NULL);
+	NUTS_TRUE(memcmp(nni_msg_body(other), "fanout", 6) == 0);
+	nni_msg_free(other);
+	int changes = sqlite3_total_changes(db);
+	nni_mqtt_qos_db_remove(db, b, 1);
+	NUTS_TRUE(sqlite3_total_changes(db) - changes == 2);
+	nni_mqtt_qos_db_remove_pipe(db, a);
+	nni_mqtt_qos_db_remove_pipe(db, b);
+	nni_mqtt_qos_db_close(db);
+}
+
+static void
 test_session_expiry_shared_payload(void)
 {
 	sqlite3 *db = NULL;
@@ -1050,6 +1091,7 @@ TEST_LIST = {
 	{ "db_get_one_pipe_rebind", test_qos_db_get_one_pipe_rebind },
 	{ "db_remove_by_pipe", test_qos_db_remove_by_pipe },
 	{ "session expiry preserves shared payload", test_session_expiry_shared_payload },
+	{ "ACK and replacement preserve shared payload", test_ack_shared_payload },
 	{ "concurrent writes keep their own payload", test_parallel_deliveries },
 	{ "db_set_retain", test_set_retain_msg },
 	{ "db_get_retain", test_get_retain_msg },

@@ -128,15 +128,21 @@ create_main_table(sqlite3 *db)
 	             " );"
 	             "CREATE INDEX IF NOT EXISTS idx_main_pipe ON " table_main " (p_id, packet_id);"
 	             "CREATE INDEX IF NOT EXISTS idx_main_msg ON " table_main " (m_id);"
-	             // Retire the session in one statement. Other subscribers
-	             // may still reference the same serialized PUBLISH.
+	             // A session owns deliveries. A payload can be shared by
+	             // multiple sessions and by multiple packet IDs.
 	             "CREATE TEMP TRIGGER IF NOT EXISTS expire_session "
 	             "AFTER DELETE ON " table_pipe_client " BEGIN "
-	             "DELETE FROM " table_msg " WHERE id IN "
-	             "(SELECT m_id FROM " table_main " WHERE p_id = OLD.id) "
-	             "AND NOT EXISTS (SELECT 1 FROM " table_main
-	             " WHERE m_id = " table_msg ".id AND p_id <> OLD.id);"
 	             "DELETE FROM " table_main " WHERE p_id = OLD.id;"
+	             "END;"
+	             "CREATE TEMP TRIGGER IF NOT EXISTS release_delivery "
+	             "AFTER DELETE ON " table_main " BEGIN "
+	             "DELETE FROM " table_msg " WHERE id = OLD.m_id "
+	             "AND NOT EXISTS (SELECT 1 FROM " table_main " WHERE m_id = OLD.m_id);"
+	             "END;"
+	             "CREATE TEMP TRIGGER IF NOT EXISTS replace_delivery "
+	             "AFTER UPDATE OF m_id ON " table_main " WHEN OLD.m_id <> NEW.m_id BEGIN "
+	             "DELETE FROM " table_msg " WHERE id = OLD.m_id "
+	             "AND NOT EXISTS (SELECT 1 FROM " table_main " WHERE m_id = OLD.m_id);"
 	             "END;";
 
 	return sqlite3_exec(db, sql, 0, 0, 0);
@@ -188,9 +194,14 @@ nni_mqtt_qos_db_init(sqlite3 **db, const char *user_path, const char *db_name, b
 	char db_path[1024] = { 0 };
 
 	int rv = 0;
+	// Broker pipes share one handle. set_main relies on its recursive mutex.
+	int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+	if (is_broker) {
+		flags |= SQLITE_OPEN_FULLMUTEX;
+	}
 
 	if (NULL != get_db_path(db_path, user_path, db_name) &&
-	    ((rv = sqlite3_open(db_path, db)) != 0)) {
+	    ((rv = sqlite3_open_v2(db_path, db, flags, NULL)) != 0)) {
 		nni_panic("Can't open database %s: %s\n", db_path,
 		    sqlite3_errmsg(*db));
 		return;
@@ -489,7 +500,9 @@ void
 nni_mqtt_qos_db_remove_msg(sqlite3 *db, nni_msg *msg)
 {
 	sqlite3_stmt *stmt;
-	char *        sql = "DELETE FROM " table_msg " WHERE data = ?";
+	char sql[] = "DELETE FROM " table_msg " WHERE data = ? "
+	             "AND NOT EXISTS (SELECT 1 FROM " table_main
+	             " WHERE m_id = " table_msg ".id)";
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
@@ -515,24 +528,7 @@ nni_mqtt_qos_db_remove_all_msg(sqlite3 *db)
 void
 nni_mqtt_qos_db_check_remove_msg(sqlite3 *db, nni_msg *msg)
 {
-	sqlite3_stmt *stmt;
-	// remove the msg if it was not referenced by table `t_main`
-	char sql[] = "DELETE FROM " table_msg " AS msg WHERE "
-	             "( SELECT COUNT(main.id) FROM " table_main " AS main  "
-	             "WHERE  m_id = "
-	             "( SELECT msg.id FROM t_msg "
-	             "AS msg WHERE data = ? )) = 0 AND msg.data = ?";
-	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
-	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
-	sqlite3_reset(stmt);
-	size_t   len  = 0;
-	uint8_t *blob = nni_msg_serialize(msg, &len);
-	sqlite3_bind_blob64(stmt, 1, blob, len, SQLITE_TRANSIENT);
-	sqlite3_bind_blob64(stmt, 2, blob, len, SQLITE_TRANSIENT);
-	sqlite3_step(stmt);
-	sqlite3_finalize(stmt);
-	nng_free(blob, len);
-	sqlite3_exec(db, "COMMIT;", 0, 0, 0);
+	nni_mqtt_qos_db_remove_msg(db, msg);
 }
 
 void
@@ -702,9 +698,9 @@ void
 nni_mqtt_qos_db_remove(sqlite3 *db, uint32_t pipe_id, uint16_t packet_id)
 {
 	sqlite3_stmt *stmt;
-	char *sql = "DELETE FROM " table_main " AS main WHERE main.p_id = "
-	            "(SELECT pipe.id FROM " table_pipe_client ""
-	            " AS pipe where  pipe.pipe_id = ? AND packet_id = ?)";
+	char *sql = "DELETE FROM " table_main " WHERE p_id = "
+	            "(SELECT id FROM " table_pipe_client " WHERE pipe_id = ?) "
+	            "AND packet_id = ?";
 	sqlite3_exec(db, "BEGIN;", 0, 0, 0);
 	sqlite3_prepare_v2(db, sql, strlen(sql), &stmt, 0);
 	sqlite3_reset(stmt);
