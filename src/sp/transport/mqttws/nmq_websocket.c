@@ -714,11 +714,8 @@ done:
 			}
 			ack_cmd = CMD_PUBCOMP;
 		} else if (cmd == CMD_SUBSCRIBE || cmd == CMD_UNSUBSCRIBE) {
-			nni_list *list = p->npipe->subinfol;
-			uint8_t   ver  = p->ws_param->pro_ver;
-			int count = cmd == CMD_SUBSCRIBE
-			    ? nmq_subinfo_decode(vmsg, list, ver)
-			    : nmq_unsubinfo_decode(vmsg, list, ver);
+			int count = nni_mqtt_receive_filters(
+			    p->npipe, vmsg, cmd == CMD_SUBSCRIBE);
 			if (count < 0) {
 				p->err_code = PROTOCOL_ERROR;
 				if (smsg == NULL) {
@@ -1575,6 +1572,7 @@ wstran_pipe_init(void *arg, nni_pipe *pipe)
 	// sth wrong with negotiation, close it
 	log_trace(" ************ wstran_pipe_init [%p] ************ ", arg);
 	nni_pipe_set_conn_param(pipe, p->ws_param);
+	pipe->sub_lock = &p->mtx;
 	p->npipe      = pipe;
 
 	p->gotrxhead  = 0;

@@ -254,6 +254,9 @@ nni_mqtt_msg_set_sub_retain_bool(nni_msg *msg, bool retain)
 bool
 nni_mqtt_msg_get_sub_retain_bool(nni_msg *msg)
 {
+	if (nni_msg_get_proto_ops(msg) != &proto_msg_ops) {
+		return false;
+	}
 	nni_mqtt_proto_data *proto_data = nni_msg_get_proto_data(msg);
 	if (proto_data != NULL)
 		return proto_data->sub_retain;

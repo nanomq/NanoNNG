@@ -384,6 +384,10 @@ nano_ctx_send(void *arg, nni_aio *aio)
 		return;
 	}
 
+	// Retained replies are addressed to the SUBSCRIBE connection. Other
+	// PUBLISHes carry the publisher's identity and can cross a handoff.
+	bool publish = nni_msg_get_type(msg) == CMD_PUBLISH;
+	bool reply   = !publish || nni_mqtt_msg_get_sub_retain_bool(msg);
 	log_trace(" #### nano_ctx_send with ctx %p msg type %x #### ", ctx,
 	    nni_msg_get_type(msg));
 
@@ -409,7 +413,7 @@ nano_ctx_send(void *arg, nni_aio *aio)
 		}
 #endif
 		if (qos_db != NULL) {
-			if (nano_is_qos_publish(msg)) {
+			if (!reply && nano_is_qos_publish(msg)) {
 				nni_msg_clone(msg);
 				nni_qos_db_set(is_sqlite, qos_db,
 				    pipe, tmp_id, msg);
@@ -432,12 +436,13 @@ nano_ctx_send(void *arg, nni_aio *aio)
 	// 2 locks here cause performance degradation
 	nni_mtx_lock(&p->lk);
 	nni_mtx_unlock(&s->lk);
-	// Replies belong to the requesting connection. Fanout PUBLISHes
-	// carry the publisher's connection instead.
-	if (nni_msg_get_type(msg) != CMD_PUBLISH &&
-	    nni_msg_get_conn_param(msg) != NULL &&
+	if (reply && nni_msg_get_conn_param(msg) != NULL &&
 	    nni_msg_get_conn_param(msg) != p->conn_param) {
 		goto drop;
+	}
+	if (reply && publish) {
+		// The private retained copy may outlive its SUBSCRIBE worker.
+		nni_msg_set_conn_param(msg, NULL);
 	}
 	if (p->disconnect_pending &&
 	    (!nano_is_qos_publish(msg) || !nano_session_persistent(p->conn_param))) {
@@ -861,6 +866,11 @@ retry:
 		}
 		// The transport moves the subscription list and QoS state together
 		// under its lock. The new pipe has not started receiving yet.
+		// Seal the old worker before the move, including one that already
+		// holds a pipe reference but is still waiting for the transport.
+		if (s->conf->db_root != NULL) {
+			dbhash_retire_subscriptions(NULL, p->id, old->conn_param);
+		}
 		void *empty_db = npipe->nano_qos_db;
 		old->pipe->tpipe = npipe;
 		int err = nni_pipe_peer(old->pipe);
@@ -881,9 +891,6 @@ retry:
 		// Only the retired connection should suppress its disconnect event.
 		nmq_connack_session(msg, true);
 		old->event = false;
-		if (s->conf->db_root != NULL) {
-			dbhash_retire_subscriptions(NULL, p->id, old->conn_param);
-		}
 		// A Will already due belongs to the old connection. A future
 		// one is cancelled by resumption when we retire its timer.
 		nano_will_due(old, nni_clock());
@@ -897,6 +904,8 @@ retry:
 	// pipe_id is just random value of id_dyn_val with self-increment.
 	nni_id_set(&s->pipes, p->id, p);
 	p->admitted = true;
+	p->conn_param->broker_subscriptions =
+	    s->conf->db_root != NULL && npipe->sub_lock != NULL;
 	nng_atomic_set(s->conf->lc, nni_id_count(&s->pipes));
 	p->conn_param->nano_qos_db = p->pipe->nano_qos_db;
 	p->nano_qos_db             = p->pipe->nano_qos_db;
@@ -1152,6 +1161,16 @@ nano_cancel_recv(nni_aio *aio, void *arg, int rv)
 	nni_mtx_unlock(&s->lk);
 }
 
+// The next packet on this connection must observe the broker's subscription
+// decision, including a rejected update, before starting its own work.
+static bool
+nano_ordered_receive(nano_pipe *p, uint8_t type)
+{
+	return type == CMD_PUBLISH ||
+	    (p->conn_param->broker_subscriptions &&
+	        (type == CMD_SUBSCRIBE || type == CMD_UNSUBSCRIBE));
+}
+
 static void
 nano_ctx_recv(void *arg, nni_aio *aio)
 {
@@ -1214,8 +1233,7 @@ again:
 	nni_aio_set_msg(&p->aio_recv, NULL);
 	nni_list_remove(&s->recvpipes, p);
 	ctx->pipe_id = nni_pipe_id(p->pipe);
-	if (nni_msg_get_type(msg) != CMD_PUBLISH) {
-		// Control packets retain their asynchronous completion semantics.
+	if (!nano_ordered_receive(p, nni_msg_cmd_type(msg))) {
 		nni_pipe_recv(p->pipe, &p->aio_recv);
 		ctx->recv_active = false;
 		nni_mtx_unlock(&s->lk);
@@ -1497,20 +1515,24 @@ nano_pipe_recv_cb(void *arg)
 	ctx->pipe_id = p->id;
 	log_trace("currently processing pipe_id: %d", p->id);
 	nni_mtx_unlock(&s->lk);
-	if (type != CMD_PUBLISH) {
+	bool ordered = nano_ordered_receive(p, type);
+	if (!ordered) {
 		// schedule another receive
 		nni_pipe_recv(p->pipe, &p->aio_recv);
 	}
-	// The broker must fan out PUBLISH synchronously before this returns.
-	// Starting the next receive before completion would let another worker
-	// overtake it, even though this completion itself is synchronous.
-	// nano_ctx_recv applies the same ordering to backlogged PUBLISH.
+	// nano_ctx_recv applies the same ordering to backlogged packets.
 	nni_aio_set_msg(aio, msg);
 	nni_aio_finish_sync(aio, 0, nni_msg_len(msg));
 	if (type == CMD_PUBLISH && !nni_atomic_get_bool(&p->closed)) {
-		// The active receive callback protects p until we return. Rearm
-		// outside the socket lock, so independent publishers stay parallel.
+		// The active receive callback pins the pipe through this rearm.
 		nni_pipe_recv(p->pipe, &p->aio_recv);
+	} else if (ordered && type != CMD_PUBLISH) {
+		nni_mtx_lock(&p->lk);
+		if (!p->disconnect_pending && !nni_pipe_is_closed(p->pipe) &&
+		    !nni_atomic_get_bool(&p->closed)) {
+			nni_pipe_recv(p->pipe, &p->aio_recv);
+		}
+		nni_mtx_unlock(&p->lk);
 	}
 	log_trace("end of nano_pipe_recv_cb %p", ctx);
 	return;

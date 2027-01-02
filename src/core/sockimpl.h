@@ -146,6 +146,7 @@ struct nni_pipe {
 	void     *tpipe;		   // Target pipe to replace
 	uint16_t  packet_id;
 	nni_list *subinfol; // additional info for sub
+	nni_mtx  *sub_lock; // Transport lock protecting subinfol.
 	nni_atomic_bool cache;
 };
 

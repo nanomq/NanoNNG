@@ -159,6 +159,12 @@ NNG_DECL void      property_append(property *prop_list, property *last);
 NNG_DECL int  nmq_subtopic_decode(nng_msg *msg, uint8_t ver, topic_queue **ptq);
 NNG_DECL int  nmq_subinfo_decode(nng_msg *msg, void *l, uint8_t ver);
 NNG_DECL int  nmq_unsubinfo_decode(nng_msg *msg, void *l, uint8_t ver);
+
+// Commit a validated wire filter and its mounted routing key together.
+// For UNSUBSCRIBE, subid is zero and existed may be NULL.
+NNG_DECL int nmq_apply_subscription(struct dbtree *db, uint32_t id,
+    conn_param *cp, char *key, const topic_node *filter, uint8_t cmd,
+    uint32_t subid, bool *existed);
 NNG_DECL bool topic_filter(const char *origin, const char *input);
 NNG_DECL bool topic_filtern(const char *origin, const char *input, size_t n);
 NNG_DECL const char *shared_filter_skip(const char *filter);

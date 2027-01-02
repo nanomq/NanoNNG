@@ -1738,6 +1738,23 @@ nmq_parse_filters(nng_msg *msg, uint8_t ver, enum filter_action action,
 	return count;
 }
 
+int
+nni_mqtt_receive_filters(nni_pipe *pipe, nni_msg *msg, bool subscribe)
+{
+	conn_param *cp = pipe->conn_param;
+	if (!cp->broker_subscriptions) {
+		// Standalone NNG users have no broker subscription callback.
+		return subscribe
+		    ? nmq_subinfo_decode(msg, pipe->subinfol, cp->pro_ver)
+		    : nmq_unsubinfo_decode(msg, pipe->subinfol, cp->pro_ver);
+	}
+	// The broker can still reject this request or lose ownership of the
+	// session. Check every filter now, without mutating delivery options.
+	mqtt_buf first;
+	return nmq_parse_filters(msg, cp->pro_ver,
+	    subscribe ? FILTER_COLLECT : FILTER_UNSUBSCRIBE, &first, NULL);
+}
+
 // Call only for subsequent filters counted by nmq_parse_filters.
 static void
 nmq_next_filter(mqtt_buf *filter, bool subscribe)
@@ -1843,6 +1860,82 @@ nmq_subinfo_set(subinfo *sn, uint32_t subid, uint8_t opt)
 	sn->no_local        = (opt & 0x04) >> 2;
 	sn->rap             = (opt & 0x08) >> 3;
 	sn->retain_handling = (opt & 0x30) >> 4;
+}
+
+int
+nmq_apply_subscription(struct dbtree *db, uint32_t id, conn_param *cp,
+    char *key, const topic_node *filter, uint8_t cmd, uint32_t subid,
+    bool *existed)
+{
+	bool subscribe = cmd == CMD_SUBSCRIBE;
+	if (filter == NULL || key == NULL || db == NULL ||
+	    (subscribe && existed == NULL) || (!subscribe && cmd != CMD_UNSUBSCRIBE)) {
+		return NNG_EINVAL;
+	}
+	if (cp == NULL || !cp->broker_subscriptions) {
+		return subscribe
+		    ? dbhash_subscribe(db, id, cp, key, filter->qos, existed)
+		    : dbhash_unsubscribe(db, id, cp, key);
+	}
+	if (filter->topic.body == NULL || filter->topic.len <= 0 ||
+	    filter->topic.len > UINT16_MAX) {
+		return NNG_EINVAL;
+	}
+
+	nni_pipe *pipe;
+	if (nni_pipe_find(&pipe, id) != 0) {
+		return NNG_ECLOSED;
+	}
+	if (pipe->conn_param != cp || pipe->sub_lock == NULL) {
+		nni_pipe_rele(pipe);
+		return NNG_ECLOSED;
+	}
+
+	// A filter may be mounted in the tree but must match the unmounted
+	// topic on this transport. UNSUBSCRIBE supplies a counted span.
+	mqtt_buf wire = {
+		.buf = (uint8_t *) filter->topic.body,
+		.length = (uint32_t) filter->topic.len,
+	};
+	int rv = NNG_ECLOSED;
+	nni_mtx_lock(pipe->sub_lock);
+	nni_list *list = pipe->subinfol;
+	if (list == NULL) {
+		goto done;
+	}
+	subinfo *sn = nmq_subinfo_find(list, &wire);
+	if (!subscribe) {
+		rv = dbhash_unsubscribe(db, id, cp, key);
+		if (rv == 0 && sn != NULL) {
+			nmq_subinfo_free(list, sn);
+		}
+		goto done;
+	}
+
+	// Reserve storage before changing either index. A session handoff
+	// seals the old connection under the table lock before moving the list.
+	bool fresh = sn == NULL;
+	if (fresh && (sn = nmq_subinfo_new(&wire)) == NULL) {
+		rv = NNG_ENOMEM;
+		goto done;
+	}
+	rv = dbhash_subscribe(db, id, cp, key, filter->qos, existed);
+	if (rv != 0) {
+		if (fresh) {
+			nni_free(sn, sizeof(*sn) + sn->topic_len + 1);
+		}
+		goto done;
+	}
+	if (!fresh) {
+		nni_list_remove(list, sn);
+	}
+	nmq_subinfo_set(sn, subid, filter->qos | (filter->no_local << 2) |
+	        (filter->rap << 3) | (filter->retain_handling << 4));
+	nni_list_append(list, sn);
+done:
+	nni_mtx_unlock(pipe->sub_lock);
+	nni_pipe_rele(pipe);
+	return rv;
 }
 
 // Changed nodes form a suffix in wire order. Remember each node's first

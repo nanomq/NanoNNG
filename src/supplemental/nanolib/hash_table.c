@@ -588,25 +588,25 @@ dbhash_insert_topic(uint32_t id, char *val, uint8_t qos)
 	nni_rwlock_unlock(&pipe_lock);
 }
 
-static bool
-has_topic(uint32_t id, const char *val)
+static topic_queue *
+find_topic(uint32_t id, const char *val)
 {
 	khint_t k = kh_get(pipe_table, ph, id);
 	if (k != kh_end(ph)) {
 		for (topic_queue *t = kh_val(ph, k); t != NULL; t = t->next) {
 			if (strcmp(t->topic, val) == 0) {
-				return true;
+				return t;
 			}
 		}
 	}
-	return false;
+	return NULL;
 }
 
 bool
 dbhash_check_topic(uint32_t id, char *val)
 {
 	nni_rwlock_rdlock(&pipe_lock);
-	bool found = has_topic(id, val);
+	bool found = find_topic(id, val) != NULL;
 	nni_rwlock_unlock(&pipe_lock);
 	return found;
 }
@@ -621,8 +621,11 @@ dbhash_subscribe(dbtree *db, uint32_t id, conn_param *cp, char *topic,
 		return NNG_ECLOSED;
 	}
 	int rv = 0;
-	*existed = has_topic(id, topic);
-	if (!*existed && (rv = insert_topic(id, new_topic_queue(topic, qos))) == 0) {
+	topic_queue *current = find_topic(id, topic);
+	*existed = current != NULL;
+	if (current != NULL) {
+		current->qos = qos;
+	} else if ((rv = insert_topic(id, new_topic_queue(topic, qos))) == 0) {
 		dbtree_insert_client(db, topic, id);
 	}
 	nni_rwlock_unlock(&pipe_lock);

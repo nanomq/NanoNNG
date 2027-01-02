@@ -13,6 +13,7 @@
 #include "nng/protocol/mqtt/nmq_mqtt.h"
 #include "nng/supplemental/nanolib/hash_table.h"
 #include "nng/supplemental/nanolib/mqtt_db.h"
+#include "supplemental/mqtt/mqtt_msg.h"
 #include "supplemental/mqtt/mqtt_qos_db_api.h"
 #include <nuts.h>
 
@@ -24,6 +25,8 @@ typedef struct {
 	unsigned    wire_closes;
 	unsigned    final_closes;
 	nni_pipe   *resume_on_close;
+	nni_mtx     lock;
+	nni_list    filters;
 } source;
 
 // Only interrupt the injecting thread. Both nano_sock and nano_pipe start
@@ -73,6 +76,10 @@ source_init(void *arg, nni_pipe *pipe)
 {
 	source *src = arg;
 	src->pipe = pipe;
+	nni_mtx_init(&src->lock);
+	NNI_LIST_INIT(&src->filters, struct subinfo, node);
+	pipe->sub_lock = &src->lock;
+	pipe->subinfol = &src->filters;
 	nni_pipe_set_conn_param(pipe, src->cp);
 	conn_param_clone(src->cp);
 	return 0;
@@ -127,6 +134,8 @@ static void
 source_fini(void *arg)
 {
 	source *src = arg;
+	nni_mqtt_subinfo_clear(src->pipe->subinfol);
+	nni_mtx_fini(&src->lock);
 	if (src->pipe->nano_qos_db != NULL) {
 		nni_qos_db_fini_id_hash(src->pipe->nano_qos_db);
 	}
@@ -138,6 +147,7 @@ source_peer(void *arg)
 	source   *src  = arg;
 	nni_pipe *next = src->pipe->tpipe;
 
+	nni_mqtt_subinfo_move(&next->subinfol, &src->pipe->subinfol);
 	next->nano_qos_db      = src->pipe->nano_qos_db;
 	src->pipe->nano_qos_db = NULL;
 	nni_atomic_set_bool(&src->pipe->cache, false);
@@ -404,8 +414,19 @@ test_timer_handoff(void)
 	NUTS_ASSERT(timer != NULL);
 	check_connack(sock, &old);
 	uint32_t id = nni_pipe_id(old.pipe);
-	NUTS_PASS(dbhash_subscribe(tree, id, old.cp, "keep", 1, &existed));
+	topic_node filter = { .qos = 1, .topic = { .body = "keep", .len = 4 } };
+	NUTS_PASS(nmq_apply_subscription(tree, id, old.cp, "keep", &filter,
+	    CMD_SUBSCRIBE, 0, &existed));
 	NUTS_TRUE(!existed);
+	// A valid UNSUBSCRIBE can still be overtaken before the broker runs.
+	nni_msg *unsub;
+	NUTS_PASS(nni_msg_alloc(&unsub, 0));
+	NUTS_PASS(nng_msg_append_u16(unsub, 1));
+	NUTS_PASS(nng_msg_append_u16(unsub, 4));
+	NUTS_PASS(nni_msg_append(unsub, "keep", 4));
+	NUTS_TRUE(nni_mqtt_receive_filters(old.pipe, unsub, false) == 1);
+	nni_msg_free(unsub);
+	NUTS_TRUE(!nni_list_empty(old.pipe->subinfol));
 	recv     = old.recv;
 	old.recv = NULL;
 	nni_aio_finish_sync(recv, NNG_ECLOSED, 0);
@@ -432,10 +453,21 @@ test_timer_handoff(void)
 	NUTS_TRUE(dbhash_subscribe(tree, id, old.cp, "late", 1, &existed) ==
 	    NNG_ECLOSED);
 	NUTS_TRUE(dbhash_unsubscribe(tree, id, old.cp, "keep") == NNG_ECLOSED);
+	NUTS_TRUE(nmq_apply_subscription(tree, id, old.cp, "keep", &filter,
+	    CMD_UNSUBSCRIBE, 0, NULL) == NNG_ECLOSED);
 	NUTS_TRUE(dbhash_check_topic(id, "keep"));
 	NUTS_TRUE(!dbhash_check_topic(id, "late"));
-	NUTS_PASS(dbhash_subscribe(tree, id, next.cp, "keep", 1, &existed));
+	struct subinfo *sn = nni_list_first(next.pipe->subinfol);
+	NUTS_ASSERT(sn != NULL && sn->qos == 1);
+	filter.qos = 2;
+	filter.no_local = 1;
+	NUTS_PASS(nmq_apply_subscription(tree, id, next.cp, "keep", &filter,
+	    CMD_SUBSCRIBE, 42, &existed));
 	NUTS_TRUE(existed);
+	NUTS_TRUE(sn->qos == 2 && sn->no_local && sn->subid == 42);
+	topic_queue *topics = dbhash_copy_topic_queue(id);
+	NUTS_ASSERT(topics != NULL && topics->qos == 2);
+	topic_queue_release(topics);
 
 	nni_pipe_close(old.pipe);
 	nni_pipe_close(next.pipe);
