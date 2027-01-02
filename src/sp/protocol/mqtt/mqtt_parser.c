@@ -1863,10 +1863,12 @@ nmq_subinfo_set(subinfo *sn, uint32_t subid, uint8_t opt)
 }
 
 int
-nmq_apply_subscription(struct dbtree *db, uint32_t id, conn_param *cp,
-    char *key, const topic_node *filter, uint8_t cmd, uint32_t subid,
-    bool *existed)
+nmq_subscription_apply(nmq_subscription_batch *batch, char *key,
+    const topic_node *filter, uint8_t cmd, uint32_t subid, bool *existed)
 {
+	struct dbtree *db = batch->db;
+	uint32_t id = batch->id;
+	conn_param *cp = batch->cp;
 	bool subscribe = cmd == CMD_SUBSCRIBE;
 	if (filter == NULL || key == NULL || db == NULL ||
 	    (subscribe && existed == NULL) || (!subscribe && cmd != CMD_UNSUBSCRIBE)) {
@@ -1882,13 +1884,18 @@ nmq_apply_subscription(struct dbtree *db, uint32_t id, conn_param *cp,
 		return NNG_EINVAL;
 	}
 
-	nni_pipe *pipe;
-	if (nni_pipe_find(&pipe, id) != 0) {
-		return NNG_ECLOSED;
-	}
-	if (pipe->conn_param != cp || pipe->sub_lock == NULL) {
-		nni_pipe_rele(pipe);
-		return NNG_ECLOSED;
+	nni_pipe *pipe = batch->pipe;
+	if (pipe == NULL) {
+		if (nni_pipe_find(&pipe, id) != 0) {
+			return NNG_ECLOSED;
+		}
+		if (pipe->conn_param != cp || pipe->sub_lock == NULL) {
+			nni_pipe_rele(pipe);
+			return NNG_ECLOSED;
+		}
+		// A reference pins storage only. The table still checks retirement
+		// for each filter, including a handoff between calls.
+		batch->pipe = pipe;
 	}
 
 	// A filter may be mounted in the tree but must match the unmounted
@@ -1934,7 +1941,26 @@ nmq_apply_subscription(struct dbtree *db, uint32_t id, conn_param *cp,
 	nni_list_append(list, sn);
 done:
 	nni_mtx_unlock(pipe->sub_lock);
-	nni_pipe_rele(pipe);
+	return rv;
+}
+
+void
+nmq_subscription_finish(nmq_subscription_batch *batch)
+{
+	if (batch->pipe != NULL) {
+		nni_pipe_rele(batch->pipe);
+		batch->pipe = NULL;
+	}
+}
+
+int
+nmq_apply_subscription(struct dbtree *db, uint32_t id, conn_param *cp,
+    char *key, const topic_node *filter, uint8_t cmd, uint32_t subid,
+    bool *existed)
+{
+	nmq_subscription_batch batch = { .db = db, .id = id, .cp = cp };
+	int rv = nmq_subscription_apply(&batch, key, filter, cmd, subid, existed);
+	nmq_subscription_finish(&batch);
 	return rv;
 }
 

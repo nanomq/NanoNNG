@@ -501,9 +501,11 @@ test_timer_handoff(void)
 	check_connack(sock, &old);
 	uint32_t id = nni_pipe_id(old.pipe);
 	topic_node filter = { .qos = 1, .topic = { .body = "keep", .len = 4 } };
-	NUTS_PASS(nmq_apply_subscription(tree, id, old.cp, "keep", &filter,
-	    CMD_SUBSCRIBE, 0, &existed));
+	nmq_subscription_batch batch = { .db = tree, .id = id, .cp = old.cp };
+	NUTS_PASS(nmq_subscription_apply(
+	    &batch, "keep", &filter, CMD_SUBSCRIBE, 0, &existed));
 	NUTS_TRUE(!existed);
+	NUTS_TRUE(batch.pipe == old.pipe);
 	// A valid UNSUBSCRIBE can still be overtaken before the broker runs.
 	nni_msg *unsub;
 	NUTS_PASS(nni_msg_alloc(&unsub, 0));
@@ -538,6 +540,14 @@ test_timer_handoff(void)
 	NUTS_TRUE(dbhash_subscribe(tree, id, old.cp, "late", 1, &existed) ==
 	    NNG_ECLOSED);
 	NUTS_TRUE(dbhash_unsubscribe(tree, id, old.cp, "keep") == NNG_ECLOSED);
+	// The old packet still pins its transport across the handoff.
+	filter.qos = 0;
+	NUTS_TRUE(nmq_subscription_apply(&batch, "keep", &filter,
+	              CMD_SUBSCRIBE, 7, &existed) == NNG_ECLOSED);
+	NUTS_TRUE(nmq_subscription_apply(&batch, "keep", &filter,
+	              CMD_UNSUBSCRIBE, 0, NULL) == NNG_ECLOSED);
+	nmq_subscription_finish(&batch);
+	NUTS_NULL(batch.pipe);
 	NUTS_TRUE(nmq_apply_subscription(tree, id, old.cp, "keep", &filter,
 	    CMD_UNSUBSCRIBE, 0, NULL) == NNG_ECLOSED);
 	NUTS_TRUE(dbhash_check_topic(id, "keep"));
