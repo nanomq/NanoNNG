@@ -21,6 +21,7 @@ typedef struct {
 	nni_pipe   *pipe;
 	conn_param *cp;
 	nni_aio    *recv;
+	nni_aio    *send;
 	unsigned    submissions;
 	unsigned    wire_closes;
 	unsigned    final_closes;
@@ -93,6 +94,15 @@ source_recv(void *arg, nni_aio *aio)
 	if (nni_aio_begin(aio) == 0) {
 		src->recv = aio;
 	}
+}
+
+static void
+source_send(void *arg, nni_aio *aio)
+{
+	source *src = arg;
+	NUTS_ASSERT(src->send == NULL);
+	NUTS_PASS(nni_aio_begin(aio));
+	src->send = aio;
 }
 
 static void
@@ -178,6 +188,7 @@ open_broker(nni_listener *listener)
 	static nni_sp_pipe_ops ops = {
 		.p_init = source_init, .p_fini = source_fini,
 		.p_close = source_close, .p_recv = source_recv,
+		.p_send = source_send,
 		.p_close_cached = source_close_cached,
 		.p_getopt = source_getopt, .p_peer = source_peer,
 	};
@@ -309,6 +320,73 @@ check_receive(bool cache, bool fanout)
 static void test_close(void) { check_receive(false, false); }
 static void test_cache(void) { check_receive(true, false); }
 static void test_fanout(void) { check_receive(true, true); }
+
+static void
+fail_send_during_close(nni_pipe *pipe)
+{
+	source  *src = pipe->p_tran_data;
+	nni_aio *send = src->send;
+
+	NUTS_ASSERT(nni_pipe_is_closed(pipe) && !nni_pipe_get_status(pipe));
+	src->send = NULL;
+	nni_aio_finish_sync(send, NNG_ECLOSED, 0);
+	// The close owner has not yet acquired the broker lock. The callback
+	// must return without sending the queued PUBLISH on the failed wire.
+	NUTS_TRUE(src->send == NULL);
+}
+
+static void
+test_send_during_close(void)
+{
+	nni_listener listener = { 0 };
+	source       src = { 0 };
+	nng_socket   sock = open_broker(&listener);
+	nng_ctx      ctx;
+	nng_aio     *aio;
+	nng_msg     *msg;
+
+	source_create(&src, &listener, "send-close", false);
+	source_start(src.pipe);
+	uint32_t id = nni_pipe_id(src.pipe);
+	NUTS_PASS(nng_ctx_open(&ctx, sock));
+	NUTS_PASS(nng_aio_alloc(&aio, NULL, NULL));
+	NUTS_PASS(nng_recvmsg(sock, &msg, 0));
+	NUTS_ASSERT(nng_msg_cmd_type(msg) == CMD_CONNACK);
+	conn_param_free(nng_msg_get_conn_param(msg));
+	nng_aio_set_prov_data(aio, &id);
+	nng_aio_set_msg(aio, msg);
+	nng_ctx_send(ctx, aio);
+	NUTS_ASSERT(src.send != NULL && nni_aio_get_msg(src.send) == msg);
+
+	uint8_t header[] = { CMD_PUBLISH | 2, 0 };
+	NUTS_PASS(nng_msg_alloc(&msg, 0));
+	NUTS_PASS(nng_msg_header_append(msg, header, sizeof(header)));
+	nng_msg_set_cmd_type(msg, CMD_PUBLISH);
+	nng_aio_set_prov_data(aio, &id);
+	nng_aio_set_msg(aio, msg);
+	nng_ctx_send(ctx, aio);
+	NUTS_ASSERT(nng_aio_get_msg(aio) == NULL);
+	hook.pipe   = src.pipe;
+	hook.action = fail_send_during_close;
+	hook.lock   = nni_sock_proto_data(listener.l_sock);
+	nni_pipe_close(src.pipe);
+	NUTS_ASSERT(hook.lock == NULL && nni_pipe_get_status(src.pipe));
+	NUTS_ASSERT(src.send != NULL && nni_aio_get_msg(src.send) == msg);
+	nni_aio_set_msg(src.send, NULL);
+	nng_msg_free(msg);
+	nni_aio_finish_sync(src.send, 0, 0);
+	src.send = NULL;
+
+	nng_aio_free(aio);
+	NUTS_PASS(nng_ctx_close(ctx));
+	nni_atomic_set_bool(&src.pipe->cache, false);
+	nni_pipe_close(src.pipe);
+	nni_pipe_rele(src.pipe);
+	nni_reap_drain();
+	conn_param_free(src.cp);
+	nni_sock_rele(listener.l_sock);
+	NUTS_CLOSE(sock);
+}
 
 // CONNECT now holds the broker lock. Let the real close take over from
 // the simulated exchange so that it also performs the core close epilogue.
@@ -597,6 +675,7 @@ NUTS_TESTS = {
 	{ "cache before queuing SUBSCRIBE", test_cache },
 	{ "cache during direct PUBLISH fanout", test_fanout },
 	{ "CONNECT overtakes a close in progress", test_close_handoff },
+	{ "failed send yields queued QoS to the close owner", test_send_during_close },
 	{ "resume before cached transport close returns", test_resume_during_wire_close },
 	{ "old timer completes during session handoff", test_timer_handoff },
 	{ "shared dispatch prefers online sessions", test_shared_session },

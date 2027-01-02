@@ -86,7 +86,7 @@ struct nano_pipe {
 	uint16_t    keepalive;
 	uint16_t 	ka_refresh; // ka_refresh count how many times the keepalive
 	                     	// timer has been triggered
-	bool          busy;
+	enum { SEND_IDLE, SEND_ACTIVE, SEND_WAIT_CLOSE } sender; // under lk
 	bool          disconnect_pending; // packet rejected, no more input
 	bool          event; // indicates if exposure disconnect event is valid
 	bool          offline_posted; // Cached connection already reported offline.
@@ -202,6 +202,15 @@ nano_session_retire(nano_pipe *p)
 	nano_session_remove(p, true);
 }
 
+// Caller holds p->lk. A single sender owns both the wire and offline queue.
+static void
+nano_send_start(nano_pipe *p, nni_msg *msg)
+{
+	p->sender = SEND_ACTIVE;
+	nni_aio_set_msg(&p->aio_send, msg);
+	nni_pipe_send(p->pipe, &p->aio_send);
+}
+
 static void
 nano_pipe_timer_cb(void *arg)
 {
@@ -278,7 +287,7 @@ nano_pipe_timer_cb(void *arg)
 	}
 	p->ka_refresh++;
 
-	if (!p->busy && p->connacked) {
+	if (p->sender == SEND_IDLE && p->connacked) {
 		nmq_req req;
 		uint16_t       pid = p->rid;
 		req.packet_id  = pid;
@@ -290,14 +299,12 @@ nano_pipe_timer_cb(void *arg)
 			nni_msg *rmsg = req.msg;
 			uint16_t real_pid  = req.packet_id;
 			p->rid        = real_pid == 0xFFFF ? 1 : real_pid + 1;
-			p->busy       = true;
 			nano_msg_set_dup(rmsg);
 			nni_aio_set_prov_data(
 			    &p->aio_send, (void *) (uintptr_t) real_pid);
-			nni_aio_set_msg(&p->aio_send, rmsg);
 			log_info("resending qos msg id %u to pipe %u",
 				pid, p->id);
-			nni_pipe_send(p->pipe, &p->aio_send);
+			nano_send_start(p, rmsg);
 		}
 	}
 	nni_sleep_aio(qos_duration * 1000, &p->aio_timer);
@@ -451,10 +458,8 @@ nano_ctx_send(void *arg, nni_aio *aio)
 	}
 	if (nni_msg_cmd_type(msg) == CMD_CONNACK)
 		p->connacked = true;
-	if (!p->busy && p->connacked == true) {
-		p->busy = true;
-		nni_aio_set_msg(&p->aio_send, msg);
-		nni_pipe_send(p->pipe, &p->aio_send);
+	if (p->sender == SEND_IDLE && p->connacked) {
+		nano_send_start(p, msg);
 		nni_mtx_unlock(&p->lk);
 		nni_aio_set_msg(aio, NULL);
 		return;
@@ -1003,6 +1008,25 @@ nano_post_offline(nano_pipe *p, uint8_t type)
 	return msg != NULL && nano_event_post(p, msg, type);
 }
 
+// Caller holds only p->lk. Cached sends can access storage.
+static void
+nano_send_next(nano_pipe *p)
+{
+	nni_msg *msg;
+
+	nni_aio_set_prov_data(&p->aio_send, NULL);
+	while (p->connacked && nni_lmq_get(&p->rlmq, &msg) == 0) {
+		if (nni_atomic_get_bool(&p->closed) &&
+		    (!nni_pipe_get_status(p->pipe) || !nano_is_qos_publish(msg))) {
+			nni_msg_free(msg);
+			continue;
+		}
+		nano_send_start(p, msg);
+		return;
+	}
+	p->sender = SEND_IDLE;
+}
+
 static int
 nano_pipe_close(void *arg)
 {
@@ -1039,8 +1063,11 @@ nano_pipe_close(void *arg)
 	close_pipe(p);
 	nni_cv_wake(&s->session_cv);
 	if (nni_atomic_get_bool(&npipe->cache)) {
-		nni_mtx_unlock(&p->lk);
 		nni_mtx_unlock(&s->lk);
+		if (p->sender == SEND_WAIT_CLOSE) {
+			nano_send_next(p);
+		}
+		nni_mtx_unlock(&p->lk);
 		return NNI_PIPE_CLOSE_CACHED;
 	}
 	nni_aio_close(&p->aio_send);
@@ -1077,7 +1104,7 @@ nano_pipe_disconnect(nano_pipe *p, uint8_t reason)
 	p->ka_refresh = 0;
 	nni_atomic_set(&p->reason_code, reason);
 	if (p->connacked && p->conn_param->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
-	    (!p->busy || !nni_lmq_full(&p->rlmq))) {
+	    (p->sender == SEND_IDLE || !nni_lmq_full(&p->rlmq))) {
 		msg = nano_dismsg_composer(reason, NULL, NULL, NULL);
 	}
 	if (msg == NULL) {
@@ -1086,13 +1113,11 @@ nano_pipe_disconnect(nano_pipe *p, uint8_t reason)
 		return;
 	}
 
-	if (p->busy) {
+	if (p->sender != SEND_IDLE) {
 		// Keep the final reply behind the replies already in flight.
 		nni_lmq_put(&p->rlmq, msg);
 	} else {
-		p->busy = true;
-		nni_aio_set_msg(&p->aio_send, msg);
-		nni_pipe_send(p->pipe, &p->aio_send);
+		nano_send_start(p, msg);
 	}
 	nni_mtx_unlock(&p->lk);
 }
@@ -1132,42 +1157,17 @@ nano_pipe_send_cb(void *arg)
 		// DISCONNECT completes with ECLOSED. Keep the MQTT reason.
 		nni_atomic_cas(&p->reason_code, NANO_REASON_UNSET, rv);
 		nni_pipe_close(p->pipe);
-		if (!nni_atomic_get_bool(&p->closed)) {
-			// Another thread owns close but has not decided whether to
-			// cache yet. Returning here would strand a busy offline sender.
-			nano_sock *s = p->broker;
-			nni_mtx_lock(&s->lk);
-			while (!nni_atomic_get_bool(&p->closed)) {
-				nni_cv_wait(&s->session_cv);
-			}
-			nni_mtx_unlock(&s->lk);
-		}
-		if (!nni_atomic_get_bool(&p->pipe->cache)) {
-			return;
-		}
-		// Cached sessions still need this sender for offline QoS.
 	}
-	// The active callback pins p. Handoff and retirement both take
-	// p->lk before moving its queue or disabling cache writes.
+	// The active callback pins p. Close and handoff both take p->lk.
 	nni_mtx_lock(&p->lk);
-
-	nni_aio_set_prov_data(&p->aio_send, 0);
-	while (p->connacked && nni_lmq_get(&p->rlmq, &msg) == 0) {
-		if (nni_atomic_get_bool(&p->closed) &&
-		    (!nni_atomic_get_bool(&p->pipe->cache) ||
-		        !nano_is_qos_publish(msg))) {
-			nni_msg_free(msg);
-			continue;
-		}
-		nni_aio_set_msg(&p->aio_send, msg);
-		nni_pipe_send(p->pipe, &p->aio_send);
-		nni_mtx_unlock(&p->lk);
-		return;
+	if (rv != 0 && !nni_atomic_get_bool(&p->closed)) {
+		// Another thread owns close. Leave the queue to that thread
+		// instead of blocking a callback until it decides on caching.
+		p->sender = SEND_WAIT_CLOSE;
+	} else {
+		nano_send_next(p);
 	}
-
-	p->busy = false;
 	nni_mtx_unlock(&p->lk);
-	return;
 }
 
 static void
@@ -1350,10 +1350,8 @@ nano_pipe_recv_cb(void *arg)
 	}
 	p->ka_refresh = 0;
 	if (ack_msg  != NULL) {
-		if (!p->busy) {
-			p->busy = true;
-			nni_aio_set_msg(&p->aio_send, ack_msg);
-			nni_pipe_send(p->pipe, &p->aio_send);
+		if (p->sender == SEND_IDLE) {
+			nano_send_start(p, ack_msg);
 		} else {
 			if (0 != nni_lmq_put(&p->rlmq, ack_msg)) {
 				log_warn("Warning! ack msg lost due to busy socket");
@@ -1450,7 +1448,7 @@ nano_pipe_recv_cb(void *arg)
 		NNI_GET16(ptr, ackid);
 		p->rid = ackid == UINT16_MAX ? 1 : ackid + 1;
 		// resend QoS cache msg if in batch mode
-		if (s->conf->batch_resend && !p->busy) {
+		if (s->conf->batch_resend && p->sender == SEND_IDLE) {
 			nmq_req req;
 			uint16_t       pid = p->rid;
 			req.packet_id  = pid;
@@ -1463,15 +1461,13 @@ nano_pipe_recv_cb(void *arg)
 				uint16_t real_pid  = req.packet_id;
 				// Packet ID is lost if put it to lmq
 				// only resend when pipe is free
-				p->busy = true;
 				nano_msg_set_dup(rmsg);
 				p->rid = real_pid == 0xFFFF ? 1 : real_pid + 1;
 				nni_aio_set_prov_data(&p->aio_send,
 					(void *) (uintptr_t) real_pid);
-				nni_aio_set_msg(&p->aio_send, rmsg);
 				log_info("resending qos msg id %u to "
 							"pipe %u", pid, p->id);
-				nni_pipe_send(p->pipe, &p->aio_send);
+				nano_send_start(p, rmsg);
 			}
 		}
 		nni_mtx_unlock(&p->lk);
@@ -1483,10 +1479,8 @@ nano_pipe_recv_cb(void *arg)
 		goto drop;
 	case CMD_PINGREQ:
 		nni_msg_clone(s->pingmsg);
-		if (!p->busy) {
-			p->busy = true;
-			nni_aio_set_msg(&p->aio_send, s->pingmsg);
-			nni_pipe_send(p->pipe, &p->aio_send);
+		if (p->sender == SEND_IDLE) {
+			nano_send_start(p, s->pingmsg);
 		} else {
 			if (nni_lmq_put(&p->rlmq, s->pingmsg) != 0) {
 				nni_msg_free(s->pingmsg);
