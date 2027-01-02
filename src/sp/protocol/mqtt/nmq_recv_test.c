@@ -510,9 +510,8 @@ test_timer_handoff(void)
 	nni_aio_finish_sync(recv, NNG_ECLOSED, 0);
 	NUTS_ASSERT(nni_atomic_get_bool(&old.pipe->cache));
 
-	// Let the old timer read success, then resume the same client before
-	// it gets the pipe lock. Aborting an already completed tick cannot
-	// change the result the callback has read.
+	// Resume the same client after the old timer has fired but before it
+	// gets the pipe lock. Closing the timer cannot dispatch a second tick.
 	source_create(&next, &listener, "receive-close", false);
 	next.cp->pro_ver = MQTT_PROTOCOL_VERSION_v5;
 	next.cp->session_expiry_interval = 0;

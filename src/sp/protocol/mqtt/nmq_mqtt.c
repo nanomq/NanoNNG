@@ -40,8 +40,6 @@ static inline void close_pipe(nano_pipe *p);
 static uint8_t     nano_pipe_peer_cert_as_username(
     nano_pipe *p, nng_pipe np, bool *cert_auth);
 
-static uint16_t tmp_id = 1000;
-static uint32_t rotate = 0, rotate2 = 0;
 struct nano_ctx {
 	nano_sock *sock;
 	uint32_t   pipe_id;
@@ -56,6 +54,8 @@ struct nano_ctx {
 struct nano_sock {
 	nni_mtx        lk;
 	nni_cv         session_cv;
+	uint32_t       recv_backlog; // log sampling under lk
+	uint16_t       preset_id;    // packet IDs for preset sessions, under lk
 	nni_msg       *pingmsg;
 	nni_atomic_int ttl;
 	nni_id_map     pipes; // Both live and cached sessions, keyed by client ID.
@@ -78,6 +78,7 @@ struct nano_pipe {
 	nano_sock  *broker;
 	conn_param *conn_param;
 	nni_lmq     rlmq; // only for sending cache
+	uint32_t    send_drops; // log sampling under lk
 	// disconnect reason; set from cb threads, read while closing
 	nni_atomic_int reason_code;
 	nni_time    expires_at; // session deadline while cached, under broker->lk
@@ -219,14 +220,10 @@ nano_pipe_timer_cb(void *arg)
 	uint32_t   qos_duration = sock->conf->qos_duration;
 	float      qos_backoff  = sock->conf->backoff;
 	nni_pipe  *npipe = p->pipe;
-	int        rv = nni_aio_result(&p->aio_timer);
 
-	if (rv != 0) {
-		if (rv == NNG_ECONNABORTED) {
-			nni_pipe_close(npipe);
-		}
-		return;
-	}
+	// Expiry, wire close and handoff all wake the same timer. A wakeup
+	// can race an already dispatched tick. Decide from session ownership
+	// under the locks, without reading a concurrently aborted AIO result.
 	nni_mtx_lock(&p->lk);
 	if (nni_atomic_get_bool(&p->closed)) {
 		nni_mtx_unlock(&p->lk);
@@ -424,8 +421,7 @@ nano_ctx_send(void *arg, nni_aio *aio)
 			if (!reply && nano_is_qos_publish(msg)) {
 				nni_msg_clone(msg);
 				nni_qos_db_set(is_sqlite, qos_db,
-				    pipe, tmp_id, msg);
-				tmp_id ++;
+				    pipe, s->preset_id++, msg);
 				log_info("msg cached for preset session %u", pipe);
 			}
 		}
@@ -485,11 +481,8 @@ nano_ctx_send(void *arg, nni_aio *aio)
 				nni_msg_free(old);
 			}
 		} else {
-			rotate2 ++;
-			// Warning msg lost due to reach the limit of lmq
-			if (rotate2 >> LOG_REDUCE_FACTOR & 0x01) {
-				log_warn("Warning: msg lost due to reach the limit of lmq");
-				rotate2 = rotate2 >> LOG_REDUCE_FACTOR;
+			if (++p->send_drops % (1u << LOG_REDUCE_FACTOR) == 0) {
+				log_warn("Send queue full on pipe %u, dropping message", p->id);
 			}
 
 			goto drop;
@@ -545,6 +538,7 @@ nano_sock_init(void *arg, nni_sock *sock)
 
 	nni_mtx_init(&s->lk);
 	nni_cv_init(&s->session_cv, &s->lk);
+	s->preset_id = 1000;
 
 	nni_id_map_init(&s->pipes, 0, 0, false);
 	nni_lmq_init(&s->waitlmq, 256);
@@ -907,13 +901,15 @@ retry:
 		nano_session_retire(old);
 		log_info("cleaning session %u from cache", p->pipe->p_id);
 	}
+	if (old != NULL) {
+		// The old session has moved or ended. Its last tick will see
+		// the new owner (or no owner) after we release the broker lock.
+		nni_aio_close(&old->aio_timer);
+	}
 	// Replacing a resumed session uses its existing slot. A fresh session
 	// can still fail to grow the map. Never acknowledge an unreachable pipe.
 	int map_rv = nni_id_set(&s->pipes, p->id, p);
 	if (map_rv != 0) {
-		if (old != NULL) {
-			nni_aio_abort(&old->aio_timer, NNG_ECONNABORTED);
-		}
 		nni_mtx_unlock(&s->lk);
 		conn_param_free(p->conn_param);
 		nni_msg_free(msg);
@@ -944,12 +940,6 @@ retry:
 		nng_id_remove(s->conf->ext_qos_db, p->pipe->p_id);
 	}
 
-	// close old one (bool to prevent disconnect_ev)
-	// check if pointer is different later
-	if (old) {
-		// Try aio abort to close old pipe due to data racing in reaper.
-		nni_aio_abort(&old->aio_timer, NNG_ECONNABORTED);
-	}
 end:
 	if (rv == 0) {
 		nni_sleep_aio(s->conf->qos_duration * 1500, &p->aio_timer);
@@ -1516,12 +1506,10 @@ nano_pipe_recv_cb(void *arg)
 			    type == CMD_CONNACK || type == CMD_PUBLISH)
 				conn_param_free(cparam);
 		}
+		bool warn = ++s->recv_backlog % (1u << LOG_REDUCE_FACTOR) == 0;
 		nni_mtx_unlock(&s->lk);
-		// this gonna cause broker lagging, so we reduce outputs 1 in 256
-		rotate ++;
-		if (rotate >> LOG_REDUCE_FACTOR & 0x01) {
-			log_warn("no ctx found!! create more ctxs!");
-			rotate  = rotate >> LOG_REDUCE_FACTOR;
+		if (warn) {
+			log_warn("No broker context available to receive");
 		}
 		return;
 	}
