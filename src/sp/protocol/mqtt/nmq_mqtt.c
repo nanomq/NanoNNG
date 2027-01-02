@@ -715,7 +715,9 @@ nano_pipe_start(void *arg)
 
 	log_trace(" ########## nano_pipe_start ########## ");
 
-	nni_msg_alloc(&msg, 0);
+	if (nni_msg_alloc(&msg, 0) != 0) {
+		return NNG_ENOMEM;
+	}
 	conn_param_clone(p->conn_param);
 
 #ifdef NNG_SUPP_SQLITE
@@ -828,7 +830,7 @@ retry:
 	nni_mtx_lock(&s->lk);
 	p->id = nni_pipe_id(npipe);
 	// A pipe cannot own a cached session before admission.
-	if (nni_pipe_is_closed(npipe)) {
+	if (nni_pipe_is_closed(npipe) || nni_sock_is_closing(npipe->p_sock)) {
 		nni_mtx_unlock(&s->lk);
 		conn_param_free(p->conn_param);
 		nni_msg_free(msg);
@@ -898,11 +900,21 @@ retry:
 		nano_session_retire(old);
 		log_info("cleaning session %u from cache", p->pipe->p_id);
 	}
+	// Replacing a resumed session uses its existing slot. A fresh session
+	// can still fail to grow the map. Never acknowledge an unreachable pipe.
+	int map_rv = nni_id_set(&s->pipes, p->id, p);
+	if (map_rv != 0) {
+		if (old != NULL) {
+			nni_aio_abort(&old->aio_timer, NNG_ECONNABORTED);
+		}
+		nni_mtx_unlock(&s->lk);
+		conn_param_free(p->conn_param);
+		nni_msg_free(msg);
+		return map_rv;
+	}
 #ifdef NNG_SUPP_SQLITE
 	nni_qos_db_set_pipe(is_sqlite, p->pipe->nano_qos_db, p->id, clientid);
 #endif
-	// pipe_id is just random value of id_dyn_val with self-increment.
-	nni_id_set(&s->pipes, p->id, p);
 	p->admitted = true;
 	p->conn_param->broker_subscriptions =
 	    s->conf->db_root != NULL && npipe->sub_lock != NULL;
@@ -1771,6 +1783,14 @@ bool
 nmq_session_compare(conn_param *old_cp, conn_param *new_cp)
 {
 	if (old_cp == NULL || new_cp == NULL) {
+		return false;
+	}
+
+	// The 32-bit routing key alone does not establish session identity.
+	if (old_cp->clientid.body == NULL || new_cp->clientid.body == NULL ||
+	    old_cp->clientid.len != new_cp->clientid.len ||
+	    memcmp(old_cp->clientid.body, new_cp->clientid.body,
+	        old_cp->clientid.len) != 0) {
 		return false;
 	}
 
