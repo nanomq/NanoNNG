@@ -88,7 +88,7 @@ struct nano_pipe {
 	uint16_t 	ka_refresh; // ka_refresh count how many times the keepalive
 	                     	// timer has been triggered
 	enum { SEND_IDLE, SEND_ACTIVE, SEND_WAIT_CLOSE } sender; // under lk
-	bool          disconnect_pending; // packet rejected, no more input
+	nni_atomic_bool disconnect_pending; // packet rejected, no more input
 	bool          event; // indicates if exposure disconnect event is valid
 	bool          offline_posted; // Cached connection already reported offline.
 	bool          connacked; // indicates if broker has replied CONNACK
@@ -258,7 +258,7 @@ nano_pipe_timer_cb(void *arg)
 		return;
 	}
 	// Bound a blocked final reply even when Keep Alive is disabled.
-	if (p->disconnect_pending) {
+	if (nni_atomic_get_bool(&p->disconnect_pending)) {
 		bool expired = p->ka_refresh++ != 0;
 		// A cached session still needs the next tick for expiry.
 		nni_sleep_aio(qos_duration * 1000, &p->aio_timer);
@@ -448,7 +448,7 @@ nano_ctx_send(void *arg, nni_aio *aio)
 		// The private retained copy may outlive its SUBSCRIBE worker.
 		nni_msg_set_conn_param(msg, NULL);
 	}
-	if (p->disconnect_pending &&
+	if (nni_atomic_get_bool(&p->disconnect_pending) &&
 	    (!nano_is_qos_publish(msg) || !nano_session_persistent(p->conn_param))) {
 		goto drop;
 	}
@@ -472,7 +472,8 @@ nano_ctx_send(void *arg, nni_aio *aio)
 			if ((rv = nni_lmq_resize(
 			         &p->rlmq, nni_lmq_cap(&p->rlmq) * 2)) != 0) {
 				log_warn("warning msg dropped!");
-				if (p->disconnect_pending || nni_lmq_empty(&p->rlmq)) {
+				if (nni_atomic_get_bool(&p->disconnect_pending) ||
+				    nni_lmq_empty(&p->rlmq)) {
 					// Never evict the final reply.
 					goto drop;
 				}
@@ -666,6 +667,7 @@ nano_pipe_init(void *arg, nni_pipe *pipe, void *s)
 	nni_atomic_init(&p->reason_code);
 	nni_atomic_set(&p->reason_code, NANO_REASON_UNSET);
 	nni_atomic_init_bool(&p->closed);
+	nni_atomic_init_bool(&p->disconnect_pending);
 	p->broker      = s;
 	p->ka_refresh  = 0;
 	p->event       = true;
@@ -1079,18 +1081,24 @@ nano_pipe_close(void *arg)
 	return 0;
 }
 
+static bool
+nano_can_receive(nano_pipe *p)
+{
+	return !nni_atomic_get_bool(&p->disconnect_pending) &&
+	    !nni_pipe_is_closed(p->pipe) && !nni_atomic_get_bool(&p->closed);
+}
+
 static void
 nano_pipe_disconnect(nano_pipe *p, uint8_t reason)
 {
 	nni_msg *msg = NULL;
 
 	nni_mtx_lock(&p->lk);
-	if (p->disconnect_pending || nni_pipe_is_closed(p->pipe) ||
-	    nni_atomic_get_bool(&p->closed)) {
+	if (!nano_can_receive(p)) {
 		nni_mtx_unlock(&p->lk);
 		return;
 	}
-	p->disconnect_pending = true;
+	nni_atomic_set_bool(&p->disconnect_pending, true);
 	p->ka_refresh = 0;
 	nni_atomic_set(&p->reason_code, reason);
 	if (p->connacked && p->conn_param->pro_ver == MQTT_PROTOCOL_VERSION_v5 &&
@@ -1275,8 +1283,7 @@ again:
 		// without s->lk so a busy transport cannot stall other publishers.
 		nni_mtx_lock(&p->lk);
 		nni_mtx_unlock(&s->lk);
-		if (!nni_pipe_is_closed(p->pipe) && !p->disconnect_pending &&
-		    !nni_atomic_get_bool(&p->closed)) {
+		if (nano_can_receive(p)) {
 			nni_pipe_recv(p->pipe, &p->aio_recv);
 		}
 		nni_mtx_unlock(&p->lk);
@@ -1325,7 +1332,8 @@ nano_pipe_recv_cb(void *arg)
 	nni_aio_set_prov_data(&p->aio_recv, NULL);
 	// Do not set aio_recv msg NULL here, breaks CI.
 	// nng_ctx_recv could get msg from aio_recv directly
-	if (p->disconnect_pending || nni_atomic_get_bool(&p->closed)) {
+	if (nni_atomic_get_bool(&p->disconnect_pending) ||
+	    nni_atomic_get_bool(&p->closed)) {
 		// The application no longer accepts packets from this pipe.
 		if (msg) {
 			nni_aio_set_msg(&p->aio_recv, NULL);
@@ -1530,16 +1538,11 @@ nano_pipe_recv_cb(void *arg)
 	// nano_ctx_recv applies the same ordering to backlogged packets.
 	nni_aio_set_msg(aio, msg);
 	nni_aio_finish_sync(aio, 0, nni_msg_len(msg));
-	if (type == CMD_PUBLISH && !nni_atomic_get_bool(&p->closed)) {
-		// The active receive callback pins the pipe through this rearm.
+	// This callback pins the source through rearm. Close may still race
+	// submission, just as for PUBLISH. The receive callback also checks
+	// the stop flags before handing any more packets to the application.
+	if (ordered && nano_can_receive(p)) {
 		nni_pipe_recv(p->pipe, &p->aio_recv);
-	} else if (ordered && type != CMD_PUBLISH) {
-		nni_mtx_lock(&p->lk);
-		if (!p->disconnect_pending && !nni_pipe_is_closed(p->pipe) &&
-		    !nni_atomic_get_bool(&p->closed)) {
-			nni_pipe_recv(p->pipe, &p->aio_recv);
-		}
-		nni_mtx_unlock(&p->lk);
 	}
 	log_trace("end of nano_pipe_recv_cb %p", ctx);
 	return;
