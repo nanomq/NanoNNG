@@ -81,94 +81,59 @@ print_client(uint32_t *v)
 #endif
 }
 
-/**
- * @brief topic_count - Count how many levels.
- * @param topic - original topic
- * @return topic level
- */
-static int
-topic_count(char *topic)
-{
-	int   cnt = 0;
-	char *t   = topic;
+// A path lives only for one tree operation. Nodes copy their own labels.
+// Keep short paths on the stack and store larger ones in one allocation.
+typedef struct {
+	char  *levels[9]; // Eight levels and a NULL terminator.
+	char   text[128];
+	void  *storage;
+	size_t size;
+} topic_path;
 
-	while (t) {
-		// log_debug("%s", t);
-		t = strchr(t, '/');
-		cnt++;
-		if (t == NULL) {
-			break;
-		}
-		t++;
-	}
-
-	return cnt;
-}
-
-/**
- * @brief topic_parse - Parsing topic to topic queue.
- * @param topic - original topic
- * @return topic queue
- */
 static char **
-topic_parse(char *topic)
+topic_parse(const char *topic, topic_path *path)
 {
-	if (topic == NULL) {
-		log_debug("topic is NULL");
-		return NULL;
+	size_t count = 2; // First level and terminator.
+	const char *end = topic;
+	while (*end != '\0') {
+		if (*end++ == '/') {
+			count++;
+		}
+	}
+	size_t len = (size_t) (end - topic) + 1;
+	char **levels = path->levels;
+	char  *text = path->text;
+	path->storage = NULL;
+	if (count > NNI_NUM_ELEMENTS(path->levels) || len > sizeof(path->text)) {
+		if (count > (SIZE_MAX - len) / sizeof(*levels)) {
+			return NULL;
+		}
+		path->size = count * sizeof(*levels) + len;
+		if ((path->storage = nni_alloc(path->size)) == NULL) {
+			return NULL;
+		}
+		levels = path->storage;
+		text = (char *) (levels + count);
 	}
 
-	int   row   = 0;
-	int   len   = 2;
-	char *b_pos = topic;
-	char *pos   = NULL;
-
-	int cnt = topic_count(topic);
-
-	// Here we will get (cnt + 1) memory, one for NULL end
-	char **topic_queue = (char **) nni_zalloc(sizeof(char *) * (cnt + 1));
-
-	while ((pos = strchr(b_pos, '/')) != NULL) {
-
-		len              = pos - b_pos + 1;
-		topic_queue[row] = (char *) nni_zalloc(sizeof(char) * len);
-		memcpy(topic_queue[row], b_pos, (len - 1));
-		topic_queue[row][len - 1] = '\0';
-		b_pos                     = pos + 1;
-		row++;
+	// A private copy preserves leading, trailing and adjacent empty levels
+	// without modifying the caller's topic or a borrowed index key.
+	memcpy(text, topic, len);
+	size_t n = 0;
+	levels[n++] = text;
+	while ((text = strchr(text, '/')) != NULL) {
+		*text++ = '\0';
+		levels[n++] = text;
 	}
-
-	len = strlen(b_pos);
-
-	topic_queue[row] = (char *) nni_zalloc(sizeof(char) * (len + 1));
-	memcpy(topic_queue[row], b_pos, (len));
-	topic_queue[row][len] = '\0';
-	topic_queue[++row]    = NULL;
-
-	return topic_queue;
+	levels[n] = NULL;
+	return levels;
 }
-
-/**
- * @brief topic_queue_free - Free topic queue memory.
- * @param topic_queue - topic array
- * @return void
- */
 
 static void
-topic_queue_free(char **topic_queue)
+topic_path_fini(topic_path *path)
 {
-	char * t  = NULL;
-	char **tt = topic_queue;
-
-	while (*topic_queue) {
-		t = *topic_queue;
-		topic_queue++;
-		nni_free(t, 0);
-		t = NULL;
-	}
-
-	if (tt) {
-		nni_free(tt, 0);
+	if (path->storage != NULL) {
+		nni_free(path->storage, path->size);
 	}
 }
 
@@ -634,8 +599,11 @@ search_insert_node(dbtree *db, char *topic, void *args,
 		return NULL;
 	}
 
-	char **topic_queue = topic_parse(topic);
-	char **for_free    = topic_queue;
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		return NULL;
+	}
 
 	nni_rwlock_wrlock(&(db->rwlock));
 	dbtree_node *node = db->root;
@@ -687,7 +655,7 @@ search_insert_node(dbtree *db, char *topic, void *args,
 
 	void *ret = inserter(node, args);
 	nni_rwlock_unlock(&(db->rwlock));
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	return ret;
 }
 
@@ -851,8 +819,11 @@ search_client(dbtree *db, char *topic)
 		return NULL;
 	}
 
-	char **   topic_queue = topic_parse(topic);
-	char **   for_free    = topic_queue;
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		return NULL;
+	}
 	uint32_t *ret         = NULL;
 
 	nni_rwlock_rdlock(&(db->rwlock));
@@ -885,7 +856,7 @@ search_client(dbtree *db, char *topic)
 	ret = iterate_client(matches, false);
 
 	nni_rwlock_unlock(&(db->rwlock));
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	cvector_free(nodes);
 	cvector_free(nodes_t);
 	cvector_free(matches);
@@ -992,10 +963,13 @@ dbtree_delete_client(dbtree *db, char *topic, uint32_t pipe_id)
 		return NULL;
 	}
 
-	nni_rwlock_wrlock(&(db->rwlock));
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		return NULL;
+	}
 
-	char **       topic_queue = topic_parse(topic);
-	char **       for_free    = topic_queue;
+	nni_rwlock_wrlock(&(db->rwlock));
 	dbtree_node * node        = db->root;
 	dbtree_node **node_buf    = NULL;
 	int *         vec         = NULL;
@@ -1063,10 +1037,10 @@ dbtree_delete_client(dbtree *db, char *topic, uint32_t pipe_id)
 	}
 
 mem_free:
+	nni_rwlock_unlock(&db->rwlock);
 	cvector_free(node_buf);
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	cvector_free(vec);
-	nni_rwlock_unlock(&(db->rwlock));
 
 	return NULL;
 }
@@ -1277,21 +1251,22 @@ dbtree_find_retain(dbtree *db, char *topic, nng_msg ***rets)
 		log_error("db or topic is NULL");
 		return NULL;
 	}
-	char **topic_queue = topic_parse(topic);
-	char **for_free    = topic_queue;
-
+	nni_rwlock_rdlock(&db->rwlock);
+	dbtree_node *node = db->root;
+	if (node->child == NULL || *node->child == NULL) {
+		nni_rwlock_unlock(&db->rwlock);
+		return rets;
+	}
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		nni_rwlock_unlock(&db->rwlock);
+		return rets;
+	}
 	cvector(char *) expired_topics = NULL;
-
-	nni_rwlock_rdlock(&(db->rwlock));
-
-	dbtree_node *node              = db->root;
-	// cvector(nng_msg *) rets        = NULL;
 	cvector(dbtree_node *) nodes   = NULL;
 	cvector(dbtree_node *) nodes_t = NULL;
-
-	if (node->child && *node->child) {
-		cvector_push_back(nodes, node);
-	}
+	cvector_push_back(nodes, node);
 
 	while (*topic_queue && (!cvector_empty(nodes))) {
 
@@ -1316,7 +1291,7 @@ dbtree_find_retain(dbtree *db, char *topic, nng_msg ***rets)
 		}
 		cvector_free(expired_topics);
 	}
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	cvector_free(nodes);
 	cvector_free(nodes_t);
 
@@ -1346,10 +1321,13 @@ dbtree_delete_retain(dbtree *db, char *topic)
 		log_debug("db or topic is NULL");
 		return NULL;
 	}
-	nni_rwlock_wrlock(&(db->rwlock));
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		return NULL;
+	}
 
-	char **       topic_queue = topic_parse(topic);
-	char **       for_free    = topic_queue;
+	nni_rwlock_wrlock(&(db->rwlock));
 	dbtree_node * node        = db->root;
 	dbtree_node **node_buf    = NULL;
 	int *         vec         = NULL;
@@ -1407,10 +1385,10 @@ dbtree_delete_retain(dbtree *db, char *topic)
 	}
 
 mem_free:
+	nni_rwlock_unlock(&db->rwlock);
 	cvector_free(node_buf);
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	cvector_free(vec);
-	nni_rwlock_unlock(&(db->rwlock));
 	
 	return ret;
 }
@@ -1418,6 +1396,9 @@ mem_free:
 uint32_t *
 dbtree_find_shared_clients(dbtree *db, char *topic)
 {
+	if (db == NULL || topic == NULL) {
+		return NULL;
+	}
 	cvector(dbtree_node *) matches = NULL;
 	cvector(dbtree_node *) nodes_p = NULL;
 	cvector(dbtree_node *) nodes_q = NULL;
@@ -1442,8 +1423,12 @@ dbtree_find_shared_clients(dbtree *db, char *topic)
 
 	dbtree_node **nlist = shared->child;
 
-	char **topic_queue = topic_parse(topic);
-	char **for_free    = topic_queue;
+	topic_path path;
+	char **topic_queue = topic_parse(topic, &path);
+	if (topic_queue == NULL) {
+		nni_rwlock_unlock(&db->rwlock);
+		return NULL;
+	}
 
 	// Push all shared child.
 	for (size_t i = 0; i < cvector_size(nlist); i++) {
@@ -1475,7 +1460,7 @@ dbtree_find_shared_clients(dbtree *db, char *topic)
 
 	uint32_t *ret = iterate_client(matches, true);
 	nni_rwlock_unlock(&(db->rwlock));
-	topic_queue_free(for_free);
+	topic_path_fini(&path);
 	cvector_free(nodes_p);
 	cvector_free(nodes_q);
 	cvector_free(matches);
