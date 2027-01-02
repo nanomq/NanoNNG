@@ -24,6 +24,7 @@
 #include "supplemental/mqtt/mqtt_qos_db_api.h"
 
 #define DB_NAME "nano_qos_db.db"
+#define NANO_REASON_UNSET (-1) // Zero is a valid normal DISCONNECT.
 
 typedef struct nano_pipe   nano_pipe;
 typedef struct nano_sock   nano_sock;
@@ -664,6 +665,7 @@ nano_pipe_init(void *arg, nni_pipe *pipe, void *s)
 	p->rid         = 1;
 	p->pipe        = pipe;
 	nni_atomic_init(&p->reason_code);
+	nni_atomic_set(&p->reason_code, NANO_REASON_UNSET);
 	nni_atomic_init_bool(&p->closed);
 	p->broker      = s;
 	p->ka_refresh  = 0;
@@ -995,8 +997,9 @@ close_pipe(nano_pipe *p)
 static bool
 nano_post_offline(nano_pipe *p, uint8_t type)
 {
+	int reason = nni_atomic_get(&p->reason_code);
 	nni_msg *msg = nano_msg_notify(p->conn_param,
-	    (uint8_t) nni_atomic_get(&p->reason_code), 0, false);
+	    reason == NANO_REASON_UNSET ? 0 : (uint8_t) reason, 0, false);
 	return msg != NULL && nano_event_post(p, msg, type);
 }
 
@@ -1127,8 +1130,18 @@ nano_pipe_send_cb(void *arg)
 		nni_msg_free(msg);
 		nni_aio_set_msg(&p->aio_send, NULL);
 		// DISCONNECT completes with ECLOSED. Keep the MQTT reason.
-		nni_atomic_cas(&p->reason_code, 0, rv);
+		nni_atomic_cas(&p->reason_code, NANO_REASON_UNSET, rv);
 		nni_pipe_close(p->pipe);
+		if (!nni_atomic_get_bool(&p->closed)) {
+			// Another thread owns close but has not decided whether to
+			// cache yet. Returning here would strand a busy offline sender.
+			nano_sock *s = p->broker;
+			nni_mtx_lock(&s->lk);
+			while (!nni_atomic_get_bool(&p->closed)) {
+				nni_cv_wait(&s->session_cv);
+			}
+			nni_mtx_unlock(&s->lk);
+		}
 		if (!nni_atomic_get_bool(&p->pipe->cache)) {
 			return;
 		}
@@ -1310,7 +1323,7 @@ nano_pipe_recv_cb(void *arg)
 		if (rv == PROTOCOL_ERROR) {
 			nano_pipe_disconnect(p, rv);
 		} else {
-			nni_atomic_cas(&p->reason_code, 0, rv);
+			nni_atomic_cas(&p->reason_code, NANO_REASON_UNSET, rv);
 			nni_pipe_close(p->pipe);
 		}
 		return;
