@@ -121,13 +121,16 @@ tcptran_fini(void)
 }
 
 static void
+tcptran_pipe_close_cached(void *arg)
+{
+	tcptran_pipe *p = arg;
+	nng_stream_close(p->conn);
+}
+
+static void
 tcptran_pipe_close(void *arg)
 {
 	tcptran_pipe *p = arg;
-	if (nni_atomic_get_bool(&p->npipe->cache)) {
-		nng_stream_close(p->conn);
-		return;
-	}
 	nni_atomic_set_bool(&p->closed, true);
 	nni_mtx_lock(&p->mtx);
 	if (p->npipe->subinfol != NULL) {
@@ -2226,6 +2229,7 @@ static nni_sp_pipe_ops tcptran_pipe_ops = {
 	.p_send  = tcptran_pipe_send,
 	.p_recv  = tcptran_pipe_recv,
 	.p_close = tcptran_pipe_close,
+	.p_close_cached = tcptran_pipe_close_cached,
 	.p_peer  = tcptran_pipe_peer,
 	.p_getopt = tcptran_pipe_getopt,
 };

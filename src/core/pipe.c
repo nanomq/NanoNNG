@@ -158,20 +158,42 @@ nni_pipe_close(nni_pipe *p)
 		return; // We already did a close.
 	}
 
+	bool cached = nni_pipe_get_status(p);
 	if (p->p_proto_data != NULL) {
 		rv = p->p_proto_ops.pipe_close(p->p_proto_data);
+	}
+
+	if (rv == NNI_PIPE_CLOSE_CACHED) {
+		// Use the protocol's decision for this close. A handoff can
+		// already have cleared cache by the time we reach the transport.
+		if (!cached && p->p_tran_data != NULL) {
+			if (p->p_tran_ops.p_close_cached != NULL) {
+				p->p_tran_ops.p_close_cached(p->p_tran_data);
+			} else {
+				p->p_tran_ops.p_close(p->p_tran_data);
+			}
+		}
+
+		// Pin before reopening the close gate. A retirement or socket
+		// shutdown that lost the exchange above still needs a final close.
+		nni_mtx_lock(&pipes_lk);
+		p->p_ref++;
+		nni_mtx_unlock(&pipes_lk);
+		nni_atomic_swap_bool(&p->p_closed, false);
+		if (!nni_pipe_get_status(p) || nni_sock_is_closing(p->p_sock)) {
+			nni_pipe_close(p);
+		}
+		nni_pipe_rele(p);
+		return;
 	}
 
 	// Close the underlying transport.
 	if (p->p_tran_data != NULL) {
 		p->p_tran_ops.p_close(p->p_tran_data);
 	}
-	if (rv == -1) {
-		//-1 : Pipe cached, MQTT Session reserved
-		//0 : Normal disclose
-		return;
+	if (rv != NNI_PIPE_CLOSE_DEFERRED) {
+		nni_reap(&pipe_reap_list, p);
 	}
-	nni_reap(&pipe_reap_list, p);
 }
 
 bool

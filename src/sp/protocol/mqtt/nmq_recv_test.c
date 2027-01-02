@@ -21,6 +21,9 @@ typedef struct {
 	conn_param *cp;
 	nni_aio    *recv;
 	unsigned    submissions;
+	unsigned    wire_closes;
+	unsigned    final_closes;
+	nni_pipe   *resume_on_close;
 } source;
 
 // Only interrupt the injecting thread. Both nano_sock and nano_pipe start
@@ -86,13 +89,38 @@ source_recv(void *arg, nni_aio *aio)
 }
 
 static void
-source_close(void *arg)
+source_end_recv(source *src)
 {
-	source *src = arg;
 	if (src->recv != NULL) {
 		nni_aio_finish_error(src->recv, NNG_ECLOSED);
 		src->recv = NULL;
 	}
+}
+
+static void
+source_close(void *arg)
+{
+	source *src = arg;
+	src->final_closes++;
+	source_end_recv(src);
+}
+
+static void
+source_close_cached(void *arg)
+{
+	source *src = arg;
+	src->wire_closes++;
+	NUTS_TRUE(nni_pipe_is_closed(src->pipe));
+	if (src->resume_on_close != NULL) {
+		nni_pipe *next = src->resume_on_close;
+		src->resume_on_close = NULL;
+		NUTS_PASS(next->p_proto_ops.pipe_start(next->p_proto_data));
+		NUTS_TRUE(!nni_pipe_get_status(src->pipe));
+		// Simulate the aborted timer running before wire close returns.
+		nni_pipe_close(src->pipe);
+		NUTS_TRUE(src->final_closes == 0);
+	}
+	source_end_recv(src);
 }
 
 static void
@@ -140,6 +168,7 @@ open_broker(nni_listener *listener)
 	static nni_sp_pipe_ops ops = {
 		.p_init = source_init, .p_fini = source_fini,
 		.p_close = source_close, .p_recv = source_recv,
+		.p_close_cached = source_close_cached,
 		.p_getopt = source_getopt, .p_peer = source_peer,
 	};
 	static nni_sp_tran transport = { .tran_pipe = &ops };
@@ -271,13 +300,14 @@ static void test_close(void) { check_receive(false, false); }
 static void test_cache(void) { check_receive(true, false); }
 static void test_fanout(void) { check_receive(true, true); }
 
-// Resume nni_pipe_close just after its successful p_closed exchange.
+// CONNECT now holds the broker lock. Let the real close take over from
+// the simulated exchange so that it also performs the core close epilogue.
 static void
 finish_close(void *arg)
 {
 	nni_pipe *p = arg;
-	p->p_proto_ops.pipe_close(p->p_proto_data);
-	p->p_tran_ops.p_close(p->p_tran_data);
+	nni_atomic_set_bool(&p->p_closed, false);
+	nni_pipe_close(p);
 }
 
 static void
@@ -314,6 +344,40 @@ test_close_handoff(void)
 	nni_pipe_rele(old.pipe);
 	nni_pipe_rele(next.pipe);
 	nni_reap_drain();
+	conn_param_free(old.cp);
+	conn_param_free(next.cp);
+	nni_sock_rele(listener.l_sock);
+	NUTS_CLOSE(sock);
+}
+
+static void
+test_resume_during_wire_close(void)
+{
+	nni_listener listener = { 0 };
+	source       old = { 0 }, next = { 0 };
+	nng_socket   sock = open_broker(&listener);
+
+	source_create(&old, &listener, "wire-close", false);
+	source_start(old.pipe);
+	check_connack(sock, &old);
+	source_create(&next, &listener, "wire-close", false);
+	old.resume_on_close = next.pipe;
+	nni_pipe_close(old.pipe);
+	NUTS_TRUE(old.wire_closes == 1);
+	NUTS_TRUE(nni_pipe_is_closed(old.pipe));
+	check_connack(sock, &next);
+
+	nni_pipe_close(next.pipe);
+	nni_pipe_close(next.pipe);
+	NUTS_TRUE(next.wire_closes == 1);
+	NUTS_TRUE(next.final_closes == 0);
+	nni_atomic_set_bool(&next.pipe->cache, false);
+	nni_pipe_close(next.pipe);
+	nni_pipe_rele(old.pipe);
+	nni_pipe_rele(next.pipe);
+	nni_reap_drain();
+	NUTS_TRUE(old.final_closes == 1);
+	NUTS_TRUE(next.final_closes == 1);
 	conn_param_free(old.cp);
 	conn_param_free(next.cp);
 	nni_sock_rele(listener.l_sock);
@@ -501,6 +565,7 @@ NUTS_TESTS = {
 	{ "cache before queuing SUBSCRIBE", test_cache },
 	{ "cache during direct PUBLISH fanout", test_fanout },
 	{ "CONNECT overtakes a close in progress", test_close_handoff },
+	{ "resume before cached transport close returns", test_resume_during_wire_close },
 	{ "old timer completes during session handoff", test_timer_handoff },
 	{ "shared dispatch prefers online sessions", test_shared_session },
 	{ NULL, NULL },

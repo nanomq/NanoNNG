@@ -140,6 +140,10 @@ struct nni_sp_pipe_ops {
 	// p_getopt is used to obtain an option.  Pipes don't implement
 	// option setting.
 	int (*p_getopt)(void *, const char *, void *, size_t *, nni_type);
+
+	// Close only the wire of a persistent MQTT session. The session can
+	// move to a new pipe while this runs. p_close performs final teardown.
+	void (*p_close_cached)(void *);
 };
 
 // Transport implementation details.  Transports must implement the

@@ -1015,10 +1015,9 @@ nano_pipe_close(void *arg)
 	close_pipe(p);
 	nni_cv_wake(&s->session_cv);
 	if (nni_atomic_get_bool(&npipe->cache)) {
-		nni_atomic_set_bool(&npipe->p_closed, false);
 		nni_mtx_unlock(&p->lk);
 		nni_mtx_unlock(&s->lk);
-		return -1;
+		return NNI_PIPE_CLOSE_CACHED;
 	}
 	nni_aio_close(&p->aio_send);
 	nni_aio_close(&p->aio_recv);

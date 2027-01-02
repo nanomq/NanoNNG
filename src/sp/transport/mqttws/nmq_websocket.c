@@ -1640,13 +1640,16 @@ wstran_pipe_fini(void *arg)
 }
 
 static void
+wstran_pipe_close_cached(void *arg)
+{
+	ws_pipe *p = arg;
+	nng_stream_close(p->ws);
+}
+
+static void
 wstran_pipe_close(void *arg)
 {
 	ws_pipe *p = arg;
-	if (nni_atomic_get_bool(&p->npipe->cache)) {
-		nng_stream_close(p->ws);
-		return;
-	}
 	nni_atomic_set_bool(&p->closed, true);
 	nni_mtx_lock(&p->mtx);
 	if (p->npipe->subinfol != NULL) {
@@ -1865,6 +1868,7 @@ static nni_sp_pipe_ops ws_pipe_ops = {
 	.p_send   = wstran_pipe_send,
 	.p_recv   = wstran_pipe_recv,
 	.p_close  = wstran_pipe_close,
+	.p_close_cached = wstran_pipe_close_cached,
 	.p_peer   = wstran_pipe_peer,
 	.p_getopt = wstran_pipe_getopt,
 };

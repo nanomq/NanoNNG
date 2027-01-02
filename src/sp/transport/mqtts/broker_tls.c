@@ -127,14 +127,17 @@ tlstran_fini(void)
 }
 
 static void
+tlstran_pipe_close_cached(void *arg)
+{
+	tlstran_pipe *p = arg;
+	nng_stream_close(p->conn);
+}
+
+static void
 tlstran_pipe_close(void *arg)
 {
 	tlstran_pipe *p = arg;
 
-	if (nni_atomic_get_bool(&p->npipe->cache)) {
-		nng_stream_close(p->conn);
-		return;
-	}
 	nni_atomic_set_bool(&p->closed, true);
 	nni_mtx_lock(&p->mtx);
 	if (p->npipe->subinfol != NULL) {
@@ -2331,6 +2334,7 @@ static nni_sp_pipe_ops tlstran_pipe_ops = {
 	.p_send  = tlstran_pipe_send,
 	.p_recv  = tlstran_pipe_recv,
 	.p_close = tlstran_pipe_close,
+	.p_close_cached = tlstran_pipe_close_cached,
 	.p_peer   = tlstran_pipe_peer,
 	.p_getopt = tlstran_pipe_getopt,
 };
